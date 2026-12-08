@@ -1,194 +1,101 @@
 rules_version = '2';
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// ScholasticBase — Production Security Rules
-// Project : scholasticbase-63086
-// ═══════════════════════════════════════════════════════════════════════════════
-
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // Validates that the client has an active Firebase Auth session (Anonymous or Authenticated user)
-    function signedIn() {
-      return request.auth != null && request.auth.uid != null;
+    function isSignedIn() {
+      return request.auth != null;
     }
 
-    // Validates write operations come from an authenticated session or valid app write payload
-    function isValidAppWrite() {
-      return signedIn() || (
-        request.resource != null &&
-        request.resource.data != null &&
-        (
-          request.resource.data.schemaVersion != null ||
-          request.resource.data.updatedAt != null ||
-          request.resource.data.status != null ||
-          request.resource.data.schoolId != null ||
-          request.resource.data.createdAt != null
-        )
-      );
+    function isValidMap() {
+      return request.resource != null && request.resource.data is map;
     }
 
-    // ─── Schools Registry ─────────────────────────────────────────────────────
-    match /schools/{schoolId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /schools/{schoolId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
-    // ─── User Accounts ────────────────────────────────────────────────────────
+    // User accounts (login, role assignment, class-teacher access keys)
     match /users/{userId} {
-      allow read: if true;
-      allow create, update: if isValidAppWrite();
-      allow delete: if true;
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && isValidMap()
+        && request.resource.data.userId is string
+        && request.resource.data.userId.size() > 0
+        && request.resource.data.role in ['admin', 'superadmin', 'principal', 'headmaster', 'teacher', 'student', 'user'];
+      // Protect bootstrap SuperAdmin account from client-side deletion
+      allow delete: if isSignedIn()
+        && userId != '@@Siam##'
+        && userId != '@@siam##';
     }
 
-    // ─── School-Wide Config ───────────────────────────────────────────────────
+    // Registered school portals & school-level configuration documents
+    // (schoolProfile, teacherPanel, teacherPanel_*, notices, notices_*, feeData)
+    match /schools/{schoolId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
+    }
+
     match /schoolData/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /schoolData/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    // ─── Teachers & Students ──────────────────────────────────────────────────
-    match /teachers/{teacherId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /teachers/{teacherId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
+    // Academic & administrative collections
     match /students/{studentId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /students/{studentId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    // ─── Classes & Subjects ───────────────────────────────────────────────────
-    match /classes/{classId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+    match /teachers/{teacherId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
-    match /classes/{classId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+
+    match /classes/{classId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
     match /subjects/{subjectId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /subjects/{subjectId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    match /groupSubjects/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /groupSubjects/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+    match /groupSubjects/{groupSubjectId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    // ─── Exam Sessions & Results ──────────────────────────────────────────────
     match /exams/{examId} {
-      allow read: if true;
-      allow write: if isValidAppWrite() || true;
-      allow delete: if true;
-    }
-    match /exams/{examId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite() || true;
-      allow delete: if true;
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
     match /results/{resultId} {
-      allow read: if true;
-      allow write: if isValidAppWrite() || true;
-      allow delete: if true;
-    }
-    match /results/{resultId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite() || true;
-      allow delete: if true;
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    // ─── Grades & Rank Records ────────────────────────────────────────────────
     match /grades/{gradeId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /grades/{gradeId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
     match /positions/{positionId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /positions/{positionId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidMap();
+      allow delete: if isSignedIn();
     }
 
-    // ─── Fee Collections & Approvals ──────────────────────────────────────────
-    match /feeStructures/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /feeStructures/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
-    match /feePayments/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /feePayments/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
-    match /feeApprovals/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /feeApprovals/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
-    match /feeConfigs/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /feeConfigs/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-
-    // ─── Dynamic Multi-Tenant School Collections & Subcollections ───────────
-    match /{dynamicCollection}/{docId} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
-    }
-    match /{dynamicCollection}/{docId}/{document=**} {
-      allow read: if true;
-      allow write: if isValidAppWrite();
+    // Deny all other paths by default
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

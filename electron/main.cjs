@@ -1,32 +1,11 @@
 const { app, BrowserWindow, shell, Menu, ipcMain } = require('electron');
 const path = require('path');
 const url = require('url');
-const fs = require('fs');
 
-// Disable Windows 11 Modern XAML Print Dialog bugs and force classic/stable printer subsystem
-app.commandLine.appendSwitch('disable-features', 'PrintJobManagementApp,Win11ModernPrintDialog,PrintCompositorLPAC');
-app.commandLine.appendSwitch('disable-print-preview');
-
-// Ensure Windows uses the 100% stable classic Win32 print dialog
-if (process.platform === 'win32') {
-  try {
-    const { exec } = require('child_process');
-    exec('reg add "HKCU\\Software\\Microsoft\\Print\\UnifiedPrintDialog" /v "PreferLegacyPrintDialog" /t REG_DWORD /d 1 /f', (err) => {
-      if (err) console.warn('[Registry Setup] Notice:', err.message);
-    });
-  } catch (e) {
-    // Ignore
-  }
-}
-
-// Keep a global reference of windows to avoid garbage collection
+// Keep a global reference of the window object to avoid garbage collection
 let mainWindow;
 
 function createWindow() {
-  const iconPath = process.platform === 'win32' && fs.existsSync(path.join(__dirname, '../public/appicon.ico'))
-    ? path.join(__dirname, '../public/appicon.ico')
-    : path.join(__dirname, '../public/appicon.png');
-
   // Create the browser window
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -34,7 +13,7 @@ function createWindow() {
     minWidth: 960,
     minHeight: 600,
     title: 'ScholasticBase',
-    icon: iconPath,
+    icon: path.join(__dirname, '../public/appicon.png'),
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -80,60 +59,26 @@ function createWindow() {
 // ─────────────────────────────────────────────────────────────
 // IPC PRINT HANDLERS FOR ELECTRON DESKTOP EXECUTABLE
 // ─────────────────────────────────────────────────────────────
-
 ipcMain.on('print-window', (event, options = {}) => {
   const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   if (!win) return;
 
-  const printOptions = {
-    silent: options.silent || false,
-    printBackground: options.printBackground !== undefined ? options.printBackground : true,
-    color: options.color !== undefined ? options.color : true,
-    pageSize: options.pageSize || 'A4',
-    landscape: options.landscape || false,
-    margins: {
+  const defaultPrintOptions = {
+    silent: false,
+    printBackground: true,
+    color: true,
+    margin: {
       marginType: 'printableArea',
     },
     ...options,
   };
 
-  win.webContents.print(printOptions, (success, failureReason) => {
-    if (!success && failureReason && failureReason !== 'cancelled' && failureReason !== 'user initiated cancel') {
-      console.warn('[Electron Print] Print job status:', failureReason);
+  win.webContents.print(defaultPrintOptions, (success, failureReason) => {
+    if (!success) {
+      console.warn('[Electron Main] Native print failed or cancelled:', failureReason);
+    } else {
+      console.log('[Electron Main] Native print initiated successfully');
     }
-  });
-});
-
-// Return list of available system printers
-ipcMain.handle('get-printers', async (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-  if (!win) return [];
-  try {
-    return await win.webContents.getPrintersAsync();
-  } catch (err) {
-    console.error('[Electron Main] Failed to get printers:', err);
-    return [];
-  }
-});
-
-// Direct print to printer or system dialog
-ipcMain.handle('print-direct', async (event, options = {}) => {
-  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-  if (!win) return { success: false, error: 'No window available' };
-
-  return new Promise((resolve) => {
-    win.webContents.print(
-      {
-        silent: options.silent || false,
-        printBackground: true,
-        color: true,
-        deviceName: options.deviceName || '',
-        ...options,
-      },
-      (success, failureReason) => {
-        resolve({ success, error: failureReason });
-      }
-    );
   });
 });
 

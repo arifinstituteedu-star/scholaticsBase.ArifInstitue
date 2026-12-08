@@ -49,7 +49,7 @@
 
 - **Frontend**: React 18, Vite, React Router DOM
 - **Styling**: Vanilla CSS Design Tokens, Tailwind CSS, Responsive Flexbox & Grid Systems
-- **Backend & Database**: Firebase Firestore, Firebase Authentication, Firebase Storage
+- **Backend & Database**: PostgreSQL Database & PHP REST API
 - **Localization**: Multi-language support (English `en`, Bengali `bn`)
 
 ---

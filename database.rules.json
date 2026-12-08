@@ -1,39 +1,54 @@
 {
   "rules": {
-    ".read": true,
-    ".write": true,
+    ".read": false,
+    ".write": false,
     "users": {
-      ".indexOn": ["userId", "role", "schoolId", "email"]
-    },
-    "presence": {
-      ".indexOn": ["status", "lastSeen", "schoolId"]
-    },
-    "notifications": {
-      ".indexOn": ["timestamp", "read", "userId", "schoolId"]
-    },
-    "schoolSync": {
-      ".indexOn": ["schoolId", "updatedAt"]
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
     "schools": {
-      ".indexOn": ["schoolId", "eiinNumber", "schoolCode"]
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
     "schoolData": {
-      ".indexOn": ["schoolId", "updatedAt"]
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
-    "teacherPanel": {
-      ".indexOn": ["schoolId", "updatedAt"]
+    "students": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
-    "notices": {
-      ".indexOn": ["schoolId", "targetRole", "date", "createdAt"]
+    "teachers": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
-    "examSessions": {
-      ".indexOn": ["schoolId", "targetClass", "examId", "sessionName"]
+    "classes": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
-    "storedResults": {
-      ".indexOn": ["schoolId", "studentId", "class", "examId"]
+    "subjects": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     },
-    "feeRecords": {
-      ".indexOn": ["schoolId", "studentId", "status", "date"]
+    "groupSubjects": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "exams": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "results": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "grades": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "positions": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     }
   }
 }
