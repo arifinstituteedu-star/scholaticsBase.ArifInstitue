@@ -209,20 +209,22 @@
   background-color: rgba(148, 163, 184, 0.5) !important;
 }
 
-/* ── 4. GOLDEN-RATIO TYPOGRAPHY & LOGIN REFACTORING (PREMIUM NO-SCROLL THEME) ── */
+/* ── 4. GOLDEN-RATIO TYPOGRAPHY & LOGIN REFACTORING (SCROLL-SAFE THEME) ── */
 
 .login-page-container {
-  height: 100vh !important;
-  min-height: 100vh !important;
-  max-height: 100vh !important;
-  width: 100vw !important;
+  min-height: 100dvh !important;
+  height: auto !important;
+  max-height: none !important;
+  width: 100% !important;
   display: flex !important;
   flex-direction: column !important;
   align-items: center !important;
-  justify-content: center !important;
-  padding: 0 !important;
+  justify-content: flex-start !important;
+  padding: clamp(16px, 3vh, 32px) 14px 32px !important;
   box-sizing: border-box !important;
-  overflow: hidden !important; /* Freeze on 1 screen without page scroll */
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch !important;
 }
 
 /* Glassmorphic Ultra-Crisp Card */
@@ -236,7 +238,7 @@
   backdrop-filter: blur(20px) !important;
   -webkit-backdrop-filter: blur(20px) !important;
   border: 1.5px solid rgba(255, 255, 255, 0.9) !important;
-  margin: 0 auto !important;
+  margin: auto !important;
   box-sizing: border-box !important;
   transition: transform 0.3s ease, box-shadow 0.3s ease !important;
 }
@@ -1965,6 +1967,42 @@
   color: #2563eb !important;
   border-color: #bfdbfe !important;
   transform: translateX(3px) !important;
+}
+
+/* ── MOBILE BROWSER SCROLL UNLOCK SAFEGUARD ── */
+@media (max-width: 1023px) {
+  html,
+  body {
+    height: auto !important;
+    min-height: 100dvh !important;
+    max-height: none !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    touch-action: pan-x pan-y;
+  }
+
+  #root,
+  .tp-shell,
+  .tp-main,
+  .tp-content,
+  .sv-content-area,
+  .super-admin-layout,
+  .dashboard-wrapper {
+    height: auto !important;
+    max-height: none !important;
+    overflow-x: hidden !important;
+    overflow-y: visible !important;
+  }
+
+  .login-page-container {
+    min-height: 100dvh !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+  }
 }
 
 

@@ -9,7 +9,7 @@
 //   5. User Account Impersonation (visit any specific student/teacher account)
 // ─────────────────────────────────────────────────────────────
 
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useViewMode, VIEW_MODES } from '../context/ViewModeContext.jsx';
@@ -17,6 +17,36 @@ import { getAllStudents, getAllTeachers, readStorage, LOCAL_STORAGE_KEYS } from 
 import '../super-admin.css';
 
 const ACCENT_COLORS = ['#8b5cf6', '#2563eb', '#06b6d4', '#10b981', '#f59e0b', '#ec4899'];
+const BUBBLE_SIZE = 52;
+const EDGE_MARGIN = 12;
+const POS_STORAGE_KEY = 'sa_switcher_bubble_pos_v1';
+
+function clampBubblePos(x, y) {
+  if (typeof window === 'undefined') return { x: 12, y: 120 };
+  const maxX = Math.max(EDGE_MARGIN, window.innerWidth - BUBBLE_SIZE - EDGE_MARGIN);
+  const maxY = Math.max(EDGE_MARGIN, window.innerHeight - BUBBLE_SIZE - EDGE_MARGIN);
+  return {
+    x: Math.min(Math.max(EDGE_MARGIN, x), maxX),
+    y: Math.min(Math.max(EDGE_MARGIN, y), maxY),
+  };
+}
+
+function getInitialBubblePos() {
+  if (typeof window === 'undefined') return { x: 16, y: 120 };
+  try {
+    const raw = window.localStorage.getItem(POS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.x === 'number' && typeof parsed?.y === 'number') {
+        return clampBubblePos(parsed.x, parsed.y);
+      }
+    }
+  } catch {}
+  return clampBubblePos(
+    window.innerWidth - BUBBLE_SIZE - EDGE_MARGIN,
+    window.innerHeight - BUBBLE_SIZE - 88
+  );
+}
 
 function getInitials(name) {
   if (!name) return 'U';
@@ -42,9 +72,29 @@ export default function SuperAdminSwitcher() {
 
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pos, setPos] = useState(getInitialBubblePos);
+  const [isDragging, setIsDragging] = useState(false);
   const dropdownRef = useRef(null);
+  const dragRef = useRef({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
 
-  // Close dropdown on outside click
+  // Keep bubble clamped inside viewport on resize / rotation
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResize = () => {
+      setPos((prev) => clampBubblePos(prev.x, prev.y));
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  // Close dropdown on outside click / touch
   useEffect(() => {
     function handleClickOutside(event) {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
@@ -53,11 +103,74 @@ export default function SuperAdminSwitcher() {
     }
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('touchstart', handleClickOutside, { passive: true });
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('touchstart', handleClickOutside);
     };
   }, [isOpen]);
+
+  const handleDragStart = useCallback((e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pos.x,
+      origY: pos.y,
+    };
+    setIsDragging(true);
+  }, [pos.x, pos.y]);
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handlePointerMove = (e) => {
+      if (!dragRef.current.active) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
+        dragRef.current.moved = true;
+      }
+      if (dragRef.current.moved) {
+        setPos(clampBubblePos(dragRef.current.origX + dx, dragRef.current.origY + dy));
+      }
+    };
+
+    const handlePointerEnd = () => {
+      if (!dragRef.current.active) return;
+      const didMove = dragRef.current.moved;
+      dragRef.current.active = false;
+      setIsDragging(false);
+
+      if (didMove) {
+        // Snap bubble smoothly to nearest left or right screen edge (Messenger chat-head style)
+        setPos((prev) => {
+          const midX = typeof window !== 'undefined' ? window.innerWidth / 2 : 200;
+          const maxX = typeof window !== 'undefined' ? Math.max(EDGE_MARGIN, window.innerWidth - BUBBLE_SIZE - EDGE_MARGIN) : prev.x;
+          const snappedX = prev.x + BUBBLE_SIZE / 2 < midX ? EDGE_MARGIN : maxX;
+          const snapped = clampBubblePos(snappedX, prev.y);
+          try {
+            window.localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(snapped));
+          } catch {}
+          return snapped;
+        });
+      } else {
+        setIsOpen((prev) => !prev);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
+    };
+  }, [isDragging]);
 
   // Don't render floating window if user is not logged in or cannot switch view modes
   const currentUser = user || (() => {
@@ -174,8 +287,33 @@ export default function SuperAdminSwitcher() {
     navigate('/admin');
   };
 
+  const openLeft = typeof window !== 'undefined' ? pos.x + BUBBLE_SIZE / 2 >= window.innerWidth / 2 : true;
+  const openUp = typeof window !== 'undefined' ? pos.y + BUBBLE_SIZE / 2 >= window.innerHeight / 2 : false;
+
+  const availHeight = typeof window !== 'undefined'
+    ? (openUp ? pos.y - 22 : window.innerHeight - pos.y - BUBBLE_SIZE - 22)
+    : 460;
+
+  const dropdownPositionStyle = {
+    left: openLeft ? 'auto' : 0,
+    right: openLeft ? 0 : 'auto',
+    top: openUp ? 'auto' : 'calc(100% + 10px)',
+    bottom: openUp ? 'calc(100% + 10px)' : 'auto',
+    maxHeight: `${Math.min(480, Math.max(200, availHeight))}px`,
+    transformOrigin: `${openLeft ? 'right' : 'left'} ${openUp ? 'bottom' : 'top'}`,
+  };
+
   return (
-    <div className="sa-switcher" ref={dropdownRef}>
+    <div
+      className={`sa-switcher${isDragging ? ' sa-dragging' : ''}`}
+      ref={dropdownRef}
+      style={{
+        left: `${pos.x}px`,
+        top: `${pos.y}px`,
+        right: 'auto',
+        bottom: 'auto',
+      }}
+    >
       {/* Impersonation Banner if active */}
       {isImpersonating && (
         <div className="sa-impersonating-banner" style={{ display: 'none' }}>
@@ -186,29 +324,46 @@ export default function SuperAdminSwitcher() {
         </div>
       )}
 
-      {/* Floating Toggle Button */}
+      {/* Messenger-style Circular Floating Chat-Head Bubble */}
       <button
         type="button"
-        className="sa-toggle-btn"
-        onClick={() => setIsOpen(!isOpen)}
-        title="Admin View & Account Switcher Window"
+        className={`sa-toggle-btn sa-chathead-btn${isOpen ? ' sa-open' : ''}`}
+        onPointerDown={handleDragStart}
+        title={`${isImpersonating ? impersonatedUser?.name : activeModeObj.label} (Drag to move, tap to switch)`}
+        aria-label="Open Floating Role Switcher"
       >
+        <span className="sa-toggle-icon">{isImpersonating ? '🕵️' : activeModeObj.icon}</span>
         <span
-          className="sa-indicator-dot"
+          className="sa-indicator-dot sa-chathead-dot"
           style={{ backgroundColor: activeModeObj.color, color: activeModeObj.color }}
         />
-        <span className="sa-toggle-icon">{isImpersonating ? '🕵️' : activeModeObj.icon}</span>
-        <span className="sa-toggle-label">
-          {isImpersonating ? impersonatedUser?.name : activeModeObj.label}
-        </span>
-        <span className={`sa-toggle-chevron ${isOpen ? 'sa-open' : ''}`}>▼</span>
       </button>
 
-      {/* Dropdown Window */}
-      <div className={`sa-dropdown ${isOpen ? 'sa-visible' : ''}`}>
-        <div className="sa-dropdown-header">
-          <p className="sa-dropdown-title">⚡ Admin Floating Switcher</p>
-          <p className="sa-dropdown-subtitle">Visit any panel role or user account</p>
+      {/* Floating Dropdown Window (smartly opens up/down/left/right inside viewport) */}
+      <div
+        className={`sa-dropdown ${isOpen ? 'sa-visible' : ''}`}
+        style={dropdownPositionStyle}
+      >
+        <div
+          className="sa-dropdown-header"
+          onPointerDown={(e) => {
+            if (e.target.closest('button, input')) return;
+            handleDragStart(e);
+          }}
+          style={{ cursor: 'grab', touchAction: 'none', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        >
+          <div>
+            <p className="sa-dropdown-title">⚡ {isImpersonating ? impersonatedUser?.name : activeModeObj.label}</p>
+            <p className="sa-dropdown-subtitle">Drag bubble to move • Tap to switch panel</p>
+          </div>
+          <button
+            type="button"
+            className="sa-dropdown-close"
+            onClick={() => setIsOpen(false)}
+            aria-label="Close switcher"
+          >
+            ✕
+          </button>
         </div>
 
         {/* Panel Switcher Buttons */}

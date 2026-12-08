@@ -13,6 +13,7 @@ import {
   getDoc as fsGetDoc,
   getDocFromServer as fsGetDocFromServer,
   getDocs as fsGetDocs,
+  getDocsFromServer as fsGetDocsFromServer,
   setDoc as fsSetDoc,
   deleteDoc as fsDeleteDoc,
   onSnapshot as fsOnSnapshot,
@@ -161,17 +162,40 @@ function notifySubscribers(type, payload, shouldBroadcast = true) {
   }
 }
 
+function reportDbSyncError(err, operation = 'sync') {
+  if (typeof window === 'undefined' || !err) return;
+  try {
+    const code = String(err?.code || '').toLowerCase();
+    const msg = String(err?.message || '');
+    window.dispatchEvent(
+      new CustomEvent('scholastic_db_error', {
+        detail: {
+          code,
+          message: msg,
+          operation,
+          isPermissionError:
+            code.includes('permission-denied') ||
+            code.includes('unauthenticated') ||
+            msg.toLowerCase().includes('insufficient permissions'),
+        },
+      })
+    );
+  } catch {}
+}
+
+function reportDbSyncHealthy() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent('scholastic_db_healthy'));
+  } catch {}
+}
+
 /**
- * Fetch a single document from Firebase Firestore
+ * Fetch a single document directly from Firebase Firestore server (with offline fallback only)
  */
 export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !docId || !isFirebaseActive) return null;
   const cacheKey = `doc:${collection}:${docId}`;
-
-  const cached = readCache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
-    return cached.data;
-  }
 
   if (inFlightRequests.has(cacheKey)) {
     return inFlightRequests.get(cacheKey);
@@ -180,7 +204,19 @@ export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
   const fetchPromise = (async () => {
     try {
       await ensureFirebaseAnonymousAuth();
-      const snap = await fsGetDoc(fsDoc(firestoreDb, collection, String(docId)));
+      const docRef = fsDoc(firestoreDb, collection, String(docId));
+      let snap;
+      try {
+        snap = await fsGetDocFromServer(docRef);
+      } catch (serverErr) {
+        const code = String(serverErr?.code || '').toLowerCase();
+        if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          snap = await fsGetDoc(docRef);
+        } else {
+          throw serverErr;
+        }
+      }
+      reportDbSyncHealthy();
       if (snap.exists()) {
         const docData = { id: snap.id, ...snap.data() };
         readCache.set(cacheKey, { data: docData, time: Date.now() });
@@ -188,6 +224,7 @@ export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
       }
       return null;
     } catch (err) {
+      reportDbSyncError(err, `getDoc(${collection}/${docId})`);
       console.warn(`[Firebase Firestore getDoc warning (${collection}/${docId})]:`, err);
       return null;
     } finally {
@@ -231,16 +268,11 @@ export async function getDocFresh(collection, docId) {
 }
 
 /**
- * Fetch all documents in a collection from Firebase Firestore
+ * Fetch all documents in a collection directly from Firebase Firestore server (with offline fallback only)
  */
 export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !isFirebaseActive) return [];
   const cacheKey = `docs:${collection}:${schoolId}`;
-
-  const cached = readCache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
-    return cached.data;
-  }
 
   if (inFlightRequests.has(cacheKey)) {
     return inFlightRequests.get(cacheKey);
@@ -249,13 +281,26 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
   const fetchPromise = (async () => {
     try {
       await ensureFirebaseAnonymousAuth();
-      const snap = await fsGetDocs(fsCollection(firestoreDb, collection));
+      const colRef = fsCollection(firestoreDb, collection);
+      let snap;
+      try {
+        snap = await fsGetDocsFromServer(colRef);
+      } catch (serverErr) {
+        const code = String(serverErr?.code || '').toLowerCase();
+        if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          snap = await fsGetDocs(colRef);
+        } else {
+          throw serverErr;
+        }
+      }
+      reportDbSyncHealthy();
       const list = snap.docs
         .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
         .filter((item) => matchesSchoolScope(collection, item, schoolId));
       readCache.set(cacheKey, { data: list, time: Date.now() });
       return list;
     } catch (err) {
+      reportDbSyncError(err, `getDocs(${collection})`);
       console.warn(`[Firebase Firestore getDocs warning (${collection})]:`, err);
       return [];
     } finally {
@@ -283,9 +328,15 @@ export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAUL
     ...payloadData,
     schoolId: payloadData.schoolId || schoolId || 'PROGGA_DEFAULT',
   });
-  await fsSetDoc(fsDoc(firestoreDb, collection, String(docId)), firestorePayload, { merge: true });
-  notifySubscribers('save', { collection, docId: String(docId), schoolId, data: firestorePayload });
-  return true;
+  try {
+    await fsSetDoc(fsDoc(firestoreDb, collection, String(docId)), firestorePayload, { merge: true });
+    reportDbSyncHealthy();
+    notifySubscribers('save', { collection, docId: String(docId), schoolId, data: firestorePayload });
+    return true;
+  } catch (err) {
+    reportDbSyncError(err, `saveDoc(${collection}/${docId})`);
+    throw err;
+  }
 }
 
 /**
@@ -295,9 +346,15 @@ export async function deleteDoc(collection, docId, schoolId = null) {
   if (!collection || !docId || !isFirebaseActive) return false;
 
   await ensureFirebaseAnonymousAuth();
-  await fsDeleteDoc(fsDoc(firestoreDb, collection, String(docId)));
-  notifySubscribers('delete', { collection, docId: String(docId), schoolId });
-  return true;
+  try {
+    await fsDeleteDoc(fsDoc(firestoreDb, collection, String(docId)));
+    reportDbSyncHealthy();
+    notifySubscribers('delete', { collection, docId: String(docId), schoolId });
+    return true;
+  } catch (err) {
+    reportDbSyncError(err, `deleteDoc(${collection}/${docId})`);
+    throw err;
+  }
 }
 
 /**
@@ -372,6 +429,9 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
           fsDoc(firestoreDb, collection, safeDocId),
           (snap) => {
             if (!isSubscribed) return;
+            if (!snap.metadata?.fromCache) {
+              reportDbSyncHealthy();
+            }
             const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
             const serialized = JSON.stringify(data);
             if (serialized !== lastDataSerialized) {
@@ -380,6 +440,7 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
             }
           },
           (err) => {
+            reportDbSyncError(err, `subscribeToDoc(${collection}/${safeDocId})`);
             if (isSubscribed && onError) onError(err);
           }
         );
@@ -424,6 +485,9 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
           fsCollection(firestoreDb, collection),
           (snap) => {
             if (!isSubscribed) return;
+            if (!snap.metadata?.fromCache) {
+              reportDbSyncHealthy();
+            }
             const docs = snap.docs
               .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
               .filter((item) => matchesSchoolScope(collection, item, schoolId));
@@ -434,6 +498,7 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
             }
           },
           (err) => {
+            reportDbSyncError(err, `subscribeToCollection(${collection})`);
             if (isSubscribed && onError) onError(err);
           }
         );

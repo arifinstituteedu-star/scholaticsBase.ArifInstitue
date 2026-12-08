@@ -162,6 +162,27 @@ export function RealtimeSyncProvider({ children }) {
 
   // Version counter bumped whenever the users collection changes
   const [liveUsersVersion, setLiveUsersVersion] = useState(0);
+  const [syncError, setSyncError] = useState(null);
+  const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
+
+  useEffect(() => {
+    const handleDbError = (event) => {
+      const detail = event?.detail;
+      if (detail?.isPermissionError) {
+        setSyncError(detail);
+        setSyncErrorDismissed(false);
+      }
+    };
+    const handleDbHealthy = () => {
+      setSyncError(null);
+    };
+    window.addEventListener('scholastic_db_error', handleDbError);
+    window.addEventListener('scholastic_db_healthy', handleDbHealthy);
+    return () => {
+      window.removeEventListener('scholastic_db_error', handleDbError);
+      window.removeEventListener('scholastic_db_healthy', handleDbHealthy);
+    };
+  }, []);
 
   // Called by AuthProvider after login/logout to change active userId.
   const notifyUserChanged = useCallback((userId) => {
@@ -319,6 +340,8 @@ export function RealtimeSyncProvider({ children }) {
       liveSchoolProfile,
       /** Overall real-time sync status string (see SYNC_STATUS enum) */
       syncStatus,
+      /** Active Firebase permission/connection error detail, or null */
+      syncError,
       /**
        * Increments each time the Firestore users collection changes.
        * AdminDashboard watches this to know when to reload the accounts list.
@@ -335,11 +358,55 @@ export function RealtimeSyncProvider({ children }) {
        */
       notifyIsAdmin,
     }),
-    [liveUserAccount, liveSchoolProfile, syncStatus, liveUsersVersion, notifyUserChanged, notifyIsAdmin]
+    [liveUserAccount, liveSchoolProfile, syncStatus, syncError, liveUsersVersion, notifyUserChanged, notifyIsAdmin]
   );
 
   return (
     <RealtimeSyncContext.Provider value={value}>
+      {syncError && !syncErrorDismissed && (
+        <div
+          role="alert"
+          style={{
+            position: 'fixed',
+            bottom: 14,
+            right: 14,
+            zIndex: 99999,
+            maxWidth: 420,
+            background: '#7f1d1d',
+            color: '#fef2f2',
+            border: '1px solid #ef4444',
+            borderRadius: 10,
+            padding: '10px 14px',
+            fontSize: 12.5,
+            lineHeight: 1.45,
+            boxShadow: '0 10px 25px rgba(0,0,0,0.35)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 10,
+          }}
+        >
+          <span style={{ flex: 1 }}>
+            <strong>Firebase Sync Blocked ({syncError.code || 'permission-denied'}):</strong>{' '}
+            Changes are not reaching Firebase server. Enable <b>Anonymous Auth</b> and publish <b>firestore.rules</b> in Firebase Console.
+          </span>
+          <button
+            type="button"
+            onClick={() => setSyncErrorDismissed(true)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#fecaca',
+              cursor: 'pointer',
+              fontWeight: 700,
+              fontSize: 14,
+              padding: 0,
+            }}
+            aria-label="Dismiss sync warning"
+          >
+            ✕
+          </button>
+        </div>
+      )}
       {children}
     </RealtimeSyncContext.Provider>
   );
@@ -354,6 +421,7 @@ export function useRealtimeSyncContext() {
       liveUserAccount: null,
       liveSchoolProfile: null,
       syncStatus: SYNC_STATUS.IDLE,
+      syncError: null,
       liveUsersVersion: 0,
       notifyUserChanged: () => {},
       notifyIsAdmin: () => {},

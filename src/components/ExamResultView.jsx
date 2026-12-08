@@ -17,6 +17,26 @@ import './ExamResultView.css';
    ───────────────────────────────────────────────────────────── */
 const STUDENT_RESULTS_DATA = [];
 
+const extractGroupLabel = (g) => {
+  if (!g) return '';
+  if (typeof g === 'object') return String(g.name || g.label || g.title || g.id || '').trim();
+  return String(g).trim();
+};
+
+const normalizeGroupList = (groups) => {
+  if (!Array.isArray(groups)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const g of groups) {
+    const label = extractGroupLabel(g);
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out;
+};
+
 const ChevronLeft = () => (
   <svg width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24">
     <polyline points="15 18 9 12 15 6" />
@@ -579,8 +599,9 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const classOptions = useMemo(() => sortClasses(safeClasses.map(c => c?.className).filter(Boolean)), [safeClasses]);
   const selectedClassData = safeClasses.find(c => c?.className === entryMeta.class);
-  const selectedClassGroups = selectedClassData?.groups || [];
-  const searchClassGroups = safeClasses.find(c => c?.className === searchClass)?.groups || [];
+  const selectedClassGroups = useMemo(() => normalizeGroupList(selectedClassData?.groups), [selectedClassData]);
+  const searchClassObj = safeClasses.find(c => c?.className === searchClass);
+  const searchClassGroups = useMemo(() => normalizeGroupList(searchClassObj?.groups), [searchClassObj]);
   const entrySubjectOptions = useMemo(() => {
     const groupSubjects = selectedClassData?.groupSubjects?.[entryMeta.group] || [];
     const classSubjects = Object.values(selectedClassData?.groupSubjects || {}).flat();
@@ -598,7 +619,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     setEntryMeta(prev => ({
       ...prev,
       class: selectedClass,
-      group: classObject?.groups?.[0] || '',
+      group: extractGroupLabel(classObject?.groups?.[0]) || '',
     }));
   };
 
@@ -645,7 +666,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       fatherName: result.fatherName || '',
       motherName: result.motherName || '',
       studentId: result.studentId || '',
-      group: result.group || result.section || '',
+      group: extractGroupLabel(result.group || result.section) || '',
       profilePic: result.profilePic || '',
     });
     // Populate cqMarks/mcqMarks if available, otherwise put combined marks in cqMarks (legacy)
@@ -1131,7 +1152,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           fatherName: result?.fatherName || 'N/A',
           motherName: result?.motherName || 'N/A',
           studentId: result?.studentId || 'N/A',
-          group: result?.group || 'N/A',
+          group: extractGroupLabel(result?.group || result?.section) || 'N/A',
           profilePic: result?.profilePic || '',
           subjects: [],
           _resultOrder: sequence,
@@ -1195,7 +1216,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     return studentResults.filter(student => {
       const classMatch = !hasClassFilter || student.class.toLowerCase() === searchClass.toLowerCase();
       const rollMatch = !searchRoll || student.roll === searchRoll;
-      const groupMatch = !hasGroupFilter || student.group.toLowerCase() === searchGroup.toLowerCase();
+      const groupMatch = !hasGroupFilter || extractGroupLabel(student.group).toLowerCase() === searchGroup.toLowerCase();
       const subjectMatch = !searchSubject || (student.subjects || []).some((subject) => subject?.subject?.toLowerCase().includes(searchSubject.toLowerCase()));
       return classMatch && rollMatch && groupMatch && subjectMatch;
     });
@@ -2808,7 +2829,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       <span className="tp-badge-light">{row.class}</span>
                     </td>
                     <td className="tp-cell-nowrap tp-cell-center" style={{ padding: '12px 16px', color: '#1a2e4a', fontSize: '13.5px', fontWeight: '800' }}>{row.roll}</td>
-                    <td className="tp-cell-nowrap" style={{ padding: '12px 16px', color: '#475569', fontSize: '13px', fontWeight: '600' }}>{row.group || '—'}</td>
+                    <td className="tp-cell-nowrap" style={{ padding: '12px 16px', color: '#475569', fontSize: '13px', fontWeight: '600' }}>{extractGroupLabel(row.group) || '—'}</td>
                     {visibleSubjectColumns.map((subjectName) => {
                       const subject = row.subjectMap[subjectName];
                       if (!subject) {
@@ -3260,7 +3281,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       { label: 'Exam Name', value: activeExamName },
       { label: 'Class', value: selectedStudent.class },
       { label: 'Roll Number', value: selectedStudent.roll },
-      { label: 'Group / Section', value: selectedStudent.group || 'N/A' },
+      { label: 'Group / Section', value: extractGroupLabel(selectedStudent.group) || 'N/A' },
       { label: 'Academic Year', value: '2026-2027' },
       { label: "Father's Name", value: selectedStudent.fatherName || 'N/A' },
       { label: "Mother's Name", value: selectedStudent.motherName || 'N/A' },
@@ -4863,7 +4884,10 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
     if (!classObj) return [];
     const grpSet = new Set();
     if (Array.isArray(classObj.groups) && classObj.groups.length > 0) {
-      classObj.groups.forEach(g => g && grpSet.add(String(g).trim()));
+      classObj.groups.forEach(g => {
+        const label = extractGroupLabel(g);
+        if (label) grpSet.add(label);
+      });
     }
     if (classObj.groupSubjects) {
       Object.keys(classObj.groupSubjects).forEach(g => g && grpSet.add(String(g).trim()));
@@ -5050,7 +5074,7 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
       branchKey: selectedBranch,
       name: name.trim(),
       targetClass,
-      targetGroup: targetGroup || 'General',
+      targetGroup: extractGroupLabel(targetGroup) || 'General',
       subjectRules: activeRules,
     });
   };

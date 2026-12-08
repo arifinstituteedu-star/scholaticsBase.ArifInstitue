@@ -15,16 +15,16 @@ button, a, input, select, textarea, label, [role="button"], [role="tab"] {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* GPU-accelerate scrollable containers */
+/* GPU-accelerate scrollable containers without trapping parent scroll */
 .overflow-y-auto,
-[class*="-panel"],
-[class*="-content"],
 [class*="-scroll"],
-[class*="-body"],
-[class*="-drawer"],
-[class*="-sidebar"],
-[class*="-main"] {
+.tp-drawer,
+.tp-modal-body {
   -webkit-overflow-scrolling: touch;
+}
+
+.tp-drawer,
+.tp-modal-body {
   overscroll-behavior-y: contain;
 }
 
@@ -62,6 +62,9 @@ html {
 body {
   min-width: 320px;
   overflow-x: hidden;
+  overflow-y: auto;
+  height: auto;
+  -webkit-overflow-scrolling: touch;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -117,13 +120,17 @@ label {
    ───────────────────────────────────── */
 .tp-shell {
   min-height: 100dvh;
+  height: auto;
   overflow-x: hidden;
+  overflow-y: visible;
 }
 
 .tp-main {
   min-width: 0;
   width: 100%;
+  height: auto;
   overflow-x: hidden;
+  overflow-y: visible;
 }
 
 /* Smooth momentum scrolling on iOS */
@@ -1452,32 +1459,47 @@ label {
 
   .routine-header {
     flex-direction: column !important;
-    align-items: flex-start !important;
-    gap: 12px;
+    align-items: stretch !important;
+    gap: 12px !important;
     padding: 14px !important;
+    width: 100% !important;
+    max-width: 100% !important;
   }
 
   .routine-header h2 {
     font-size: clamp(18px, 5vw, 22px) !important;
   }
 
-  .routine-tab-container {
-    width: 100%;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+  .routine-header-actions {
+    width: 100% !important;
+    max-width: 100% !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 10px !important;
   }
 
-  .routine-tab-container::-webkit-scrollbar {
-    display: none;
+  .routine-header-actions .routine-toolbtn {
+    width: 100% !important;
+    justify-content: center !important;
+  }
+
+  .routine-tab-container {
+    width: 100% !important;
+    max-width: 100% !important;
+    display: flex !important;
+    gap: 4px !important;
+    overflow: hidden !important;
   }
 
   .routine-tab {
-    flex-shrink: 0;
-    min-width: 90px;
-    text-align: center;
-    padding: 9px 12px !important;
-    font-size: 13px !important;
+    flex: 1 1 0% !important;
+    min-width: 0 !important;
+    text-align: center !important;
+    padding: 8px 8px !important;
+    font-size: 12px !important;
+    line-height: 1.25 !important;
+    white-space: normal !important;
+    word-break: break-word !important;
   }
 
   .routine-selector-row {

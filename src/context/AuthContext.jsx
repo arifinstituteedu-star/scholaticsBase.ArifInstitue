@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, useMemo, useCallback } from 'react';
-import { deleteUserAccount, getUserAccount, getUserAccountFresh, saveUserAccount, fetchSchoolProfileByEiin } from '../api/dataSchema.js';
+import { deleteUserAccount, getUserAccount, getUserAccountFresh, saveUserAccount, fetchSchoolProfileByEiin, getTeacherPanelData } from '../api/dataSchema.js';
+import { getDocs as dbGetDocs, getDoc as dbGetDoc } from '../api/firebaseDb.js';
 import { findRegisteredSchoolByEiin, registerSchoolInRegistry, getAllStudents } from '../utils/schoolData.js';
 import { useNavigate } from 'react-router-dom';
 import { useRealtimeSyncContext } from './RealtimeSyncContext.jsx';
@@ -349,12 +350,39 @@ export function AuthProvider({ children }) {
     const isSuperAdmin = !!(account && account.isSuperAdmin);
 
     if (!account) {
-      // Dynamic Student Account Lookup from student records
-      const studentProfiles = getAllStudents();
-      
-      const matchedStudent = studentProfiles.find(
+      // Dynamic Student Account Lookup from local student records, or remote Firestore when on a new device
+      let studentProfiles = getAllStudents();
+      let matchedStudent = studentProfiles.find(
         (s) => String(s.id || s.userId || '').trim().toLowerCase() === trimmedUserId.toLowerCase()
       );
+
+      if (!matchedStudent && isOnline) {
+        try {
+          const activeSid = window.localStorage.getItem('schoolId') || 'PROGGA_DEFAULT';
+          const remoteStudents = await dbGetDocs('students', activeSid).catch(() => []);
+          matchedStudent = (remoteStudents || []).find(
+            (s) => String(s?.id || s?.userId || s?.studentId || '').trim().toLowerCase() === trimmedUserId.toLowerCase()
+          );
+
+          if (!matchedStudent) {
+            const panelData = await getTeacherPanelData(activeSid).catch(() => null);
+            const panelClasses = Array.isArray(panelData?.classes) ? panelData.classes : [];
+            for (const cls of panelClasses) {
+              const found = (cls?.students || []).find(
+                (s) => String(s?.id || s?.userId || s?.studentId || '').trim().toLowerCase() === trimmedUserId.toLowerCase()
+              );
+              if (found) {
+                matchedStudent = {
+                  ...found,
+                  className: found.className || cls.className || '',
+                  classNum: found.classNum || cls.classNum || '',
+                };
+                break;
+              }
+            }
+          }
+        } catch {}
+      }
 
       if (matchedStudent) {
         // Verify if entered password matches matchedStudent.roll or matchedStudent.password
@@ -548,6 +576,10 @@ export function AuthProvider({ children }) {
     try {
       await saveUserAccount(newUser);
     } catch (err) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code.includes('permission-denied') || code.includes('unauthenticated')) {
+        throw new Error('Firebase Database permission denied. Enable Anonymous Auth and publish firestore.rules in Firebase Console.');
+      }
       console.warn('Could not sync account to Firebase:', err?.message || err);
     }
 
@@ -585,6 +617,10 @@ export function AuthProvider({ children }) {
     try {
       await saveUserAccount(updatedAccount);
     } catch (err) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code.includes('permission-denied') || code.includes('unauthenticated')) {
+        throw new Error('Firebase Database permission denied. Password was not synced to cloud.');
+      }
       console.warn('Could not sync password update to Firestore:', err?.message || err);
     }
 

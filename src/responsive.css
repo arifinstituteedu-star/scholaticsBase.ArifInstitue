@@ -55,7 +55,8 @@ textarea {
   min-height: 100dvh;
   width: 100%;
   position: relative;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: visible;
   background: #F9F8EE;
 }
 

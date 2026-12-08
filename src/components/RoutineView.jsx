@@ -57,15 +57,18 @@ const ROUTINE_STYLES = `
 }
 
 @media (max-width: 768px) {
-  .routine-main-container { padding: 10px !important; min-height: 100vh !important; min-height: 100dvh !important; display: flex !important; flex-direction: column !important; }
-  .routine-header { flex-direction: column; align-items: flex-start !important; gap: 14px; padding: 16px !important; }
-  .routine-header h2 { font-size: 21px !important; }
-  .routine-tab-container { width: 100%; justify-content: space-between; }
-  .routine-tab { flex: 1; text-align: center; padding: 9px 10px !important; font-size: 13px !important; }
-  .routine-fade { width: 100%; }
-  .routine-selector-row { flex-direction: column; align-items: flex-start !important; gap: 8px; }
-  .routine-selector-row select { width: 100%; }
-  .routine-table-container table { font-size: 11.5px !important; min-width: 640px !important; }
+  .routine-main-container { padding: 10px !important; min-height: auto !important; display: flex !important; flex-direction: column !important; width: 100% !important; max-width: 100% !important; overflow-x: hidden !important; }
+  .routine-header { flex-direction: column !important; align-items: stretch !important; gap: 12px !important; padding: 14px !important; width: 100% !important; max-width: 100% !important; }
+  .routine-header h2 { font-size: clamp(18px, 5vw, 22px) !important; word-break: break-word; }
+  .routine-header-actions { width: 100% !important; max-width: 100% !important; flex-direction: column !important; align-items: stretch !important; gap: 10px !important; }
+  .routine-header-actions .routine-toolbtn { width: 100% !important; justify-content: center; text-align: center; }
+  .routine-tab-container { width: 100% !important; max-width: 100% !important; display: flex !important; flex-wrap: nowrap !important; gap: 4px; }
+  .routine-tab { flex: 1 1 0% !important; min-width: 0 !important; text-align: center; padding: 8px 8px !important; font-size: 12px !important; line-height: 1.25 !important; white-space: normal !important; word-break: break-word !important; }
+  .routine-fade { width: 100%; max-width: 100%; }
+  .routine-selector-row { flex-direction: column !important; align-items: stretch !important; gap: 8px !important; width: 100% !important; }
+  .routine-selector-row select { width: 100% !important; min-width: 0 !important; max-width: 100% !important; }
+  .routine-table-container { width: 100% !important; max-width: 100% !important; overflow-x: auto !important; }
+  .routine-table-container table { font-size: 11.5px !important; min-width: 600px !important; }
   .routine-table-container th, .routine-table-container td { padding: 5px 3px !important; }
   .routine-table-container input { font-size: 11.5px !important; }
 }
@@ -469,9 +472,9 @@ export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly =
 
   return (
     <div className="routine-fade printable-area">
-      <div style={{ marginBottom: 18, background: '#EAF4FE', padding: '14px 16px', borderRadius: 10, border: `1px solid #C7DEF7`, display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ marginBottom: 18, background: '#EAF4FE', padding: '14px 16px', borderRadius: 10, border: `1px solid #C7DEF7`, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
         <div style={{ width: 38, height: 38, borderRadius: 10, background: TOKENS.indigo, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, flexShrink: 0 }}>👨‍🏫</div>
-        <div style={{ flex: 1 }}>
+        <div style={{ flex: '1 1 180px', minWidth: 0 }}>
           <h3 className="routine-display" style={{ fontWeight: 700, color: TOKENS.indigo, fontSize: 18, margin: 0 }}>{teacherName}</h3>
           <p style={{ fontSize: 13.5, color: '#3B5B85', margin: '2px 0 0' }}>{readOnly ? 'শিক্ষকের জন্য ক্লাস এবং বিষয় দেখুন।' : 'এখানে শিক্ষকের জন্য ক্লাস এবং বিষয় নির্ধারণ করুন।'}</p>
         </div>
@@ -666,7 +669,7 @@ export const ClassRoutineManager = ({
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 16 }}>
+        <div className="routine-class-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))', gap: 16 }}>
           {classList.map((cls) => (
             <div
               key={`class-${cls.id}`}
@@ -765,7 +768,7 @@ export const ClassRoutineManager = ({
           </button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 16 }}>
+        <div className="routine-class-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 200px), 1fr))', gap: 16 }}>
           {selectedClass.groups.map((g) => (
             <div
               key={`group-${g.id}`}
@@ -853,7 +856,7 @@ export const ClassRoutineManager = ({
           <h3 className="routine-display" style={{ fontWeight: 700, color: TOKENS.forestDeep, fontSize: 18, margin: 0 }}>{selectedClass.name} ({selectedGroup.name})</h3>
           <p style={{ fontSize: 13.5, color: '#2E6B4A', margin: '2px 0 0' }}>{effectiveReadOnly ? 'এই গ্রুপের রুটিন দেখুন।' : 'এই গ্রুপের রুটিন পরিবর্তন বা আপডেট করুন।'}</p>
         </div>
-        <div className="routine-print-hide" style={{ display: 'flex', gap: 10 }}>
+        <div className="routine-print-hide" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, maxWidth: '100%' }}>
           <button
             onClick={() => setSelectedGroupId(null)}
             className="routine-backbtn"
@@ -1273,23 +1276,23 @@ const SchoolRoutineManager = ({
       <style>{ROUTINE_STYLES}</style>
 
       {/* Header */}
-      <div className="routine-header" style={{ background: `linear-gradient(135deg, ${TOKENS.indigo}, ${TOKENS.indigoDeep})`, borderRadius: 14, padding: '20px 24px', marginBottom: 22, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14, boxShadow: '0 8px 20px -8px rgba(20,27,48,0.45)' }}>
-        <div>
+      <div className="routine-header" style={{ background: `linear-gradient(135deg, ${TOKENS.indigo}, ${TOKENS.indigoDeep})`, borderRadius: 14, padding: '20px 24px', marginBottom: 22, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14, width: '100%', maxWidth: '100%', boxShadow: '0 8px 20px -8px rgba(20,27,48,0.45)' }}>
+        <div style={{ minWidth: 0, maxWidth: '100%' }}>
           <div style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: 1.6, color: TOKENS.marigold, textTransform: 'uppercase', marginBottom: 4 }}>{t('routine.title')}</div>
           <h2 className="routine-display" style={{ fontSize: 25, fontWeight: 700, color: '#fff', margin: 0 }}>{t('routine.title')}</h2>
         </div>
 
-        <div className="routine-print-hide" style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+        <div className="routine-print-hide routine-header-actions" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', maxWidth: '100%' }}>
           {!readOnly && (
             <button
               onClick={() => setShowTimeCustomizer(!showTimeCustomizer)}
               className="routine-toolbtn"
-              style={{ padding: '9px 16px', borderRadius: 8, fontWeight: 600, fontSize: 13.5, border: `1px solid ${showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.25)'}`, cursor: 'pointer', background: showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.08)', color: showTimeCustomizer ? TOKENS.indigoDeep : '#fff' }}
+              style={{ padding: '9px 16px', borderRadius: 8, fontWeight: 600, fontSize: 13.5, border: `1px solid ${showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.25)'}`, cursor: 'pointer', background: showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.08)', color: showTimeCustomizer ? TOKENS.indigoDeep : '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, maxWidth: '100%' }}
             >
               ⏱️ সময় পরিবর্তন
             </button>
           )}
-          <div className="routine-tab-container" style={{ display: 'flex', background: 'rgba(255,255,255,0.1)', borderRadius: 10, padding: 4 }}>
+          <div className="routine-tab-container" style={{ display: 'flex', background: 'rgba(255,255,255,0.1)', borderRadius: 10, padding: 4, maxWidth: '100%' }}>
             <button
               onClick={() => setActiveTab('teacher')}
               className="routine-tab"
@@ -1332,7 +1335,7 @@ const SchoolRoutineManager = ({
               )}
             </div>
           </h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 12, marginBottom: 18 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 130px), 1fr))', gap: 12, marginBottom: 18 }}>
             {tempTimeSlots.map((time, idx) => (
               <div key={`time-input-${idx}`} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <label style={{ fontSize: 11.5, fontWeight: 700, color: TOKENS.muted, letterSpacing: 0.3 }}>পিরিয়ড {idx + 1}</label>
@@ -1377,7 +1380,7 @@ const SchoolRoutineManager = ({
                 value={selectedTeacher || ''}
                 onChange={(e) => setSelectedTeacher(e.target.value)}
                 className="routine-select"
-                style={{ padding: '9px 12px', border: `1px solid ${TOKENS.line}`, borderRadius: 8, outline: 'none', fontSize: 14, background: TOKENS.paper, minWidth: 200 }}
+                style={{ padding: '9px 12px', border: `1px solid ${TOKENS.line}`, borderRadius: 8, outline: 'none', fontSize: 14, background: TOKENS.paper, minWidth: 0, width: '100%', maxWidth: '100%' }}
               >
                 <option value="">-- শিক্ষক নির্বাচন করুন --</option>
                 {teacherNames.map(name => (

@@ -14,9 +14,8 @@
         touch-action: manipulation;
     }
 
-    .overflow-y-auto, .overflow-x-auto, [class*="-container"], [class*="-scroll"], [class*="-panel"] {
+    .overflow-y-auto, .overflow-x-auto, [class*="-scroll"] {
         -webkit-overflow-scrolling: touch;
-        overscroll-behavior-y: contain;
     }
 }
 
@@ -196,13 +195,14 @@ select {
 }
 
 .login-page-container {
-    min-height: 100vh;
-    width: 100vw;
+    min-height: 100dvh;
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
     position: relative;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
     font-family: Inter, sans-serif;
     background-size: cover;
     background-position: center;
@@ -5158,6 +5158,84 @@ h6,
 
 .tp-notif-mark-btn:hover {
     background: #dbeafe;
+}
+
+.tp-notif-close-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    color: #475569;
+    font-size: 13px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+
+.tp-notif-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.42);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    z-index: 1000000;
+}
+
+@media (max-width: 768px) {
+    .tp-notif-popover.tp-notif-popover-mobile {
+        position: fixed !important;
+        top: 66px !important;
+        left: 12px !important;
+        right: 12px !important;
+        width: auto !important;
+        max-width: calc(100vw - 24px) !important;
+        max-height: calc(100dvh - 84px) !important;
+        display: flex !important;
+        flex-direction: column !important;
+        z-index: 1000001 !important;
+        border-radius: 16px !important;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-header {
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 12px 14px;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-list {
+        max-height: calc(100dvh - 150px) !important;
+        flex: 1 1 auto !important;
+        overflow-y: auto !important;
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior-y: contain;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-item {
+        padding: 13px 14px;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-item-top {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 3px;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-item-title {
+        font-size: 14px;
+        word-break: break-word;
+    }
+
+    .tp-notif-popover.tp-notif-popover-mobile .tp-notif-item-snippet {
+        display: block !important;
+        -webkit-line-clamp: unset !important;
+        overflow: visible !important;
+        font-size: 13px;
+        line-height: 1.45;
+        word-break: break-word;
+    }
 }
 
 .tp-notif-list {

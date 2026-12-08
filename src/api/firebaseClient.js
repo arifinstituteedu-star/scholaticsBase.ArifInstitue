@@ -3,8 +3,7 @@ import { getAnalytics, isSupported as isAnalyticsSupported } from 'firebase/anal
 import {
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
 } from 'firebase/firestore';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import { getStorage } from 'firebase/storage';
@@ -66,9 +65,7 @@ if (isFirebaseConfigured) {
 
     try {
       db = initializeFirestore(firebaseApp, {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+        localCache: memoryLocalCache(),
       });
     } catch {
       db = getFirestore(firebaseApp);

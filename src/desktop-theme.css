@@ -1075,6 +1075,10 @@
 
   .tp-shell {
     display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow-x: hidden !important;
+    overflow-y: visible !important;
     background: var(--ah-shell-bg) !important;
   }
 
@@ -1091,6 +1095,10 @@
   /* Main content */
   .tp-main {
     width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow-x: hidden !important;
+    overflow-y: visible !important;
     padding: 0 !important;
   }
 

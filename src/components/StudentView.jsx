@@ -1,6 +1,6 @@
 import React, { useEffect, useState, Component } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
-import { getResultsForStudent, subscribeToTeacherPanelData } from '../api/dataSchema.js';
+import { getResultsForStudent, subscribeToResults, subscribeToTeacherPanelData } from '../api/dataSchema.js';
 import { getLocalResults, saveLocalResults } from '../api/localPersistence.js';
 import { getBangladeshGradeInfo } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
@@ -8,7 +8,7 @@ import { useLanguage } from '../context/LanguageContext.jsx';
 import { SCHOOL_BRANCHES, getBranchKeyByClass, filterClassesByBranch, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
 import PrintContainer from './PrintContainer.jsx';
 import { useViewMode } from '../context/ViewModeContext.jsx';
-import { useLiveSchoolData } from '../utils/schoolData.js';
+import { useLiveSchoolData, writeStorage, notifySchoolDataChanged } from '../utils/schoolData.js';
 import StudentFeePortal from './StudentFeePortal.jsx';
 import { getStudentFeeRecord, evaluateFeeStatus, formatBDT, subscribeToFeeUpdates } from '../utils/feeResolver.js';
 import NotificationBell from './NotificationBell.jsx';
@@ -1077,28 +1077,83 @@ function StudentViewContent() {
     return () => window.removeEventListener('storage', loadProfile);
   }, [activeUser?.userId, activeUser?.id]);
 
-  // Fetch results when section === 'exam_result'
+  // Live sync school classes, students & teachers from Firestore to keep StudentView current across devices
+  useEffect(() => {
+    const unsub = subscribeToTeacherPanelData(
+      (docSnap) => {
+        if (!docSnap || !docSnap.exists()) return;
+        const remoteData = docSnap.data();
+        if (Array.isArray(remoteData?.classes)) {
+          writeStorage('teacherPanelClasses', remoteData.classes, activeSchoolId);
+          const studentProfilesCache = remoteData.classes.reduce((acc, cls) => {
+            if (!cls) return acc;
+            (Array.isArray(cls.students) ? cls.students : []).forEach((student) => {
+              if (student && (student.id || student.name)) {
+                acc[student.id || student.name] = { ...student, className: cls.className, classNum: cls.classNum, schoolId: activeSchoolId };
+              }
+            });
+            return acc;
+          }, {});
+          writeStorage('schoolAppStudentProfiles', studentProfilesCache, activeSchoolId);
+        }
+        if (Array.isArray(remoteData?.teachers)) {
+          writeStorage('teacherPanelTeachers', remoteData.teachers, activeSchoolId);
+        }
+        notifySchoolDataChanged();
+      },
+      () => {},
+      activeSchoolId
+    );
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, [activeSchoolId]);
+
+  // Fetch and subscribe to live results when section === 'exam_result'
   useEffect(() => {
     if (activeSection === 'exam_result' && activeUser?.userId) {
+      let active = true;
       const fetchResults = async () => {
         setLoading(true);
         setError('');
         try {
-          const marks = await getResultsForStudent(activeUser.userId);
+          const marks = await getResultsForStudent(activeUser.userId, activeSchoolId);
+          if (!active) return;
           setResults(marks || []);
           const stored = getLocalResults() || {};
           saveLocalResults({ ...stored, [activeUser.userId]: marks || [] });
         } catch {
+          if (!active) return;
           const stored = getLocalResults() || {};
           setResults(stored[activeUser?.userId] || []);
           setError('Unable to load live results. Displaying cached data.');
         } finally {
-          setLoading(false);
+          if (active) setLoading(false);
         }
       };
       fetchResults();
+
+      const unsubResults = subscribeToResults(
+        (snapshot) => {
+          if (!active || !snapshot?.docs) return;
+          const uid = String(activeUser.userId).trim();
+          const marks = snapshot.docs
+            .map((d) => d.data())
+            .filter((r) => String(r?.studentId || '').trim() === uid);
+          setResults(marks);
+          const stored = getLocalResults() || {};
+          saveLocalResults({ ...stored, [activeUser.userId]: marks });
+        },
+        () => {},
+        activeSchoolId
+      );
+
+      return () => {
+        active = false;
+        if (typeof unsubResults === 'function') unsubResults();
+      };
     }
-  }, [activeSection, activeUser?.userId]);
+  }, [activeSection, activeUser?.userId, activeSchoolId]);
 
   const isHome = activeTab === 'home';
 

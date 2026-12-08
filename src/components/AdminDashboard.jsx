@@ -5,7 +5,7 @@ import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import { SCHOOL_BRANCHES, getBranchKeyByClass, filterClassesByBranch, extractClassNumber, getResolvedBranches, getActiveBranchKeys, sortClasses } from '../utils/schoolResolver.js';
-import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc, saveUserAccount, saveStudentProfile, saveTeacherProfile } from '../api/dataSchema.js';
+import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc, saveUserAccount, saveStudentProfile, saveTeacherProfile, subscribeToExams, saveExamSession, deleteExamSession } from '../api/dataSchema.js';
 import { readStorage, writeStorage } from '../utils/schoolData.js';
 import useConfirm from '../hooks/useConfirm.js';
 import PrintContainer from './PrintContainer.jsx';
@@ -121,12 +121,48 @@ const initialClasses = [
 // Branch display order
 const BRANCH_ORDER = ['primary', 'secondary', 'college'];
 
-const initialExams = [
-  { subject: 'Mathematics', date: '2026-07-15', grade: 'Class Ten', time: '09:00 AM' },
-  { subject: 'Physics', date: '2026-07-17', grade: 'Class Ten', time: '10:00 AM' },
-  { subject: 'Chemistry', date: '2026-07-19', grade: 'Class Ten', time: '09:30 AM' },
-  { subject: 'English', date: '2026-07-21', grade: 'Class Ten', time: '11:00 AM' },
-];
+const getExamKey = (exam) =>
+  String(exam?.examId || exam?.id || exam?.key || `${exam?.name || exam?.subject || 'exam'}-${exam?.targetClass || exam?.grade || ''}`).trim();
+
+const getStoredExamSessionsAdmin = (schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const key = schoolId ? `progga_exam_sessions_${schoolId}` : 'progga_exam_sessions';
+    const raw = window.localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((e) => e && e.status !== 'deleted') : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveStoredExamSessionsAdmin = (sessions, schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const key = schoolId ? `progga_exam_sessions_${schoolId}` : 'progga_exam_sessions';
+    window.localStorage.setItem(key, JSON.stringify(sessions));
+  } catch {}
+};
+
+const getDeletedExamKeysAdmin = (schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const key = schoolId ? `progga_deleted_exams_${schoolId}` : 'progga_deleted_exams';
+    const raw = window.localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveDeletedExamKeysAdmin = (keys, schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const key = schoolId ? `progga_deleted_exams_${schoolId}` : 'progga_deleted_exams';
+    window.localStorage.setItem(key, JSON.stringify(keys));
+  } catch {}
+};
 
 const initialNotices = [
   { id: 1, title: 'Summer Vacation Announcement', date: '10 Jun 2026', desc: 'Summer vacation starts from June 20th to July 5th. Classes resume on July 6th.' },
@@ -417,14 +453,57 @@ function EditStudentModal({ student, classColor, onClose, onSave }) {
   );
 }
 
-/* Add Exam Modal */
-function AddExamModal({ onClose, onAdd }) {
-  const [form, setForm] = useState({ subject: '', date: '', grade: 'Class One', time: '' });
+/* Add Exam Modal (Syncs directly with Teacher Panel exams) */
+function AddExamModal({ onClose, onAdd, classes = [] }) {
+  const classNames = useMemo(() => {
+    const fromSchool = sortClasses((Array.isArray(classes) ? classes : []).map((c) => c?.className).filter(Boolean));
+    return fromSchool.length > 0 ? fromSchool : ORDINALS.map((ord) => `Class ${ord}`);
+  }, [classes]);
+
+  const [form, setForm] = useState({
+    name: '',
+    subject: '',
+    date: '',
+    targetClass: classNames[0] || 'Class One',
+    time: '',
+  });
+
+  useEffect(() => {
+    if (classNames.length > 0 && !classNames.includes(form.targetClass)) {
+      setForm((prev) => ({ ...prev, targetClass: classNames[0] }));
+    }
+  }, [classNames, form.targetClass]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!form.subject.trim() || !form.date) return;
-    onAdd(form);
+    const examName = (form.name || form.subject || '').trim();
+    if (!examName) return;
+    const slug = (str) =>
+      String(str || '')
+        .toLowerCase()
+        .replace(/[^\w\s\u0980-\u09FF-]/g, '')
+        .replace(/[\s_]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    const branchKey = getBranchKeyByClass(form.targetClass) || 'secondary';
+    const examId = `${slug(examName)}-${branchKey}-${slug(form.targetClass)}`;
+    const subjectName = form.subject.trim();
+    const subjectRules = subjectName
+      ? { [subjectName]: { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true } }
+      : {};
+
+    onAdd({
+      examId,
+      id: examId,
+      key: examId,
+      name: examName,
+      branchKey,
+      targetClass: form.targetClass,
+      targetGroup: 'All',
+      subjectRules,
+      ...(form.date ? { date: form.date } : {}),
+      ...(form.time ? { time: form.time.trim() } : {}),
+    });
   };
 
   return (
@@ -437,22 +516,26 @@ function AddExamModal({ onClose, onAdd }) {
         <form className="tp-modal-body" onSubmit={handleSubmit}>
           <div className="tp-form-grid">
             <div className="tp-form-group tp-form-full">
-              <label className="tp-form-label">Subject *</label>
-              <input className="tp-form-input" type="text" placeholder="e.g. Mathematics" value={form.subject} onChange={e => setForm({ ...form, subject: e.target.value })} required />
-            </div>
-            <div className="tp-form-group">
-              <label className="tp-form-label">Date *</label>
-              <input className="tp-form-input" type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} required />
-            </div>
-            <div className="tp-form-group">
-              <label className="tp-form-label">Time *</label>
-              <input className="tp-form-input" type="text" placeholder="e.g. 10:00 AM" value={form.time} onChange={e => setForm({ ...form, time: e.target.value })} required />
+              <label className="tp-form-label">Exam Name *</label>
+              <input className="tp-form-input" type="text" placeholder="e.g. 1st Term Exam 2026" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
             </div>
             <div className="tp-form-group tp-form-full">
-              <label className="tp-form-label">Target Class</label>
-              <select className="tp-form-input" value={form.grade} onChange={e => setForm({ ...form, grade: e.target.value })}>
-                {ORDINALS.map(ord => (
-                  <option key={ord} value={`Class ${ord}`}>Class {ord}</option>
+              <label className="tp-form-label">Subject (Optional)</label>
+              <input className="tp-form-input" type="text" placeholder="e.g. Mathematics" value={form.subject} onChange={e => setForm({ ...form, subject: e.target.value })} />
+            </div>
+            <div className="tp-form-group">
+              <label className="tp-form-label">Date (Optional)</label>
+              <input className="tp-form-input" type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} />
+            </div>
+            <div className="tp-form-group">
+              <label className="tp-form-label">Time (Optional)</label>
+              <input className="tp-form-input" type="text" placeholder="e.g. 10:00 AM" value={form.time} onChange={e => setForm({ ...form, time: e.target.value })} />
+            </div>
+            <div className="tp-form-group tp-form-full">
+              <label className="tp-form-label">Target Class *</label>
+              <select className="tp-form-input" value={form.targetClass} onChange={e => setForm({ ...form, targetClass: e.target.value })} required>
+                {classNames.map(clsName => (
+                  <option key={clsName} value={clsName}>{clsName}</option>
                 ))}
               </select>
             </div>
@@ -585,7 +668,7 @@ export default function AdminDashboard() {
   const [teachers, setTeachers] = useState(initialTeachers);
   const [teacherSearch, setTeacherSearch] = useState('');
   const [classes, setClasses] = useState(initialClasses);
-  const [exams, setExams] = useState(initialExams);
+  const [exams, setExams] = useState(() => getStoredExamSessionsAdmin(activeSchoolId));
   const [notices, setNotices] = useState(() => getNotices(activeSchoolId));
   const [fees, setFees] = useState(initialFees);
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
@@ -761,6 +844,27 @@ export default function AdminDashboard() {
           setTeachers(remoteData.teachers);
           writeStorage('teacherPanelTeachers', remoteData.teachers, activeSchoolId);
         }
+        if (Array.isArray(remoteData.examSessions)) {
+          const deletedKeys = getDeletedExamKeysAdmin(activeSchoolId);
+          setExams((prev) => {
+            const map = new Map();
+            (Array.isArray(prev) ? prev : []).forEach((ex) => {
+              const k = getExamKey(ex);
+              if (k && ex?.status !== 'deleted' && !deletedKeys.includes(k)) {
+                map.set(k, ex);
+              }
+            });
+            remoteData.examSessions.forEach((ex) => {
+              const k = getExamKey(ex);
+              if (k && ex?.status !== 'deleted' && !deletedKeys.includes(k)) {
+                map.set(k, ex);
+              }
+            });
+            const merged = Array.from(map.values());
+            saveStoredExamSessionsAdmin(merged, activeSchoolId);
+            return merged;
+          });
+        }
       }
       setHasLoadedRemote(true);
     }, (err) => {
@@ -780,12 +884,80 @@ export default function AdminDashboard() {
     };
   }, [activeSchoolId]);
 
+  // Live subscription to Teacher Panel exams collection
+  useEffect(() => {
+    let active = true;
+    const initialLocal = getStoredExamSessionsAdmin(activeSchoolId);
+    setExams(initialLocal);
+
+    const unsubscribe = subscribeToExams(
+      (snapshot) => {
+        if (!active || !snapshot || !snapshot.docs) return;
+        const deletedKeys = getDeletedExamKeysAdmin(activeSchoolId);
+        const serverDocs = snapshot.docs.map((item) => {
+          const data = item.data() || {};
+          const examId = data.examId || item.id;
+          return { key: item.id, id: item.id, examId, ...data };
+        });
+
+        const localDocs = getStoredExamSessionsAdmin(activeSchoolId);
+        const map = new Map();
+        localDocs.forEach((item) => {
+          const id = getExamKey(item);
+          if (id && item?.status !== 'deleted' && !deletedKeys.includes(id)) {
+            map.set(id, item);
+          }
+        });
+        serverDocs.forEach((item) => {
+          const id = getExamKey(item);
+          if (id && item?.status !== 'deleted') {
+            map.set(id, item);
+          }
+        });
+
+        const merged = Array.from(map.values());
+        setExams(merged);
+        saveStoredExamSessionsAdmin(merged, activeSchoolId);
+      },
+      (err) => {
+        console.warn('AdminDashboard exams subscription note:', err?.message || err);
+      },
+      activeSchoolId
+    );
+
+    const handleExamEvent = () => {
+      if (!active) return;
+      setExams(getStoredExamSessionsAdmin(activeSchoolId));
+    };
+
+    const handleStorageChange = (e) => {
+      const storageKey = activeSchoolId ? `progga_exam_sessions_${activeSchoolId}` : 'progga_exam_sessions';
+      if (e.key === storageKey && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) setExams(parsed);
+        } catch {}
+      }
+    };
+
+    window.addEventListener('schoolExamsUpdate', handleExamEvent);
+    window.addEventListener('storage', handleStorageChange);
+
+    return () => {
+      active = false;
+      if (typeof unsubscribe === 'function') unsubscribe();
+      window.removeEventListener('schoolExamsUpdate', handleExamEvent);
+      window.removeEventListener('storage', handleStorageChange);
+    };
+  }, [activeSchoolId]);
+
   useEffect(() => {
     if (!hasLoadedRemote) return;
     if (isRemoteUpdate.current) {
       isRemoteUpdate.current = false;
       return;
     }
+    if (classes.length === 0 && teachers.length === 0) return;
     saveTeacherPanelData({ classes, teachers }, activeSchoolId).catch(err => {
       console.warn('Could not auto-save Admin classes/teachers to Firestore:', err);
     });
@@ -1195,7 +1367,23 @@ export default function AdminDashboard() {
         console.warn('Could not sync student deletion:', err);
       }
     } else if (activeTab === 'exams') {
-      setExams(prev => prev.filter(e => !selectedIds.has(`${e.subject}-${e.grade}`)));
+      const idsToDelete = Array.from(selectedIds);
+      const nextExams = exams.filter((ex) => !selectedIds.has(getExamKey(ex)));
+      setExams(nextExams);
+      saveStoredExamSessionsAdmin(nextExams, activeSchoolId);
+
+      const deletedKeys = Array.from(new Set([...getDeletedExamKeysAdmin(activeSchoolId), ...idsToDelete]));
+      saveDeletedExamKeysAdmin(deletedKeys, activeSchoolId);
+
+      try {
+        await Promise.all(idsToDelete.map((id) => deleteExamSession(id, activeSchoolId).catch(() => {})));
+        await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId).catch(() => {});
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('schoolExamsUpdate', { detail: nextExams }));
+        }
+      } catch (err) {
+        console.warn('Could not sync exam deletion:', err);
+      }
     } else if (activeTab === 'notices') {
       deleteNoticesStorage(Array.from(selectedIds), activeSchoolId);
     } else if (activeTab === 'fees') {
@@ -3007,38 +3195,56 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {/* Tab 5: Exams */}
+        {/* Tab 5: Exams (Synced live with Teacher Panel Exam Sessions) */}
         {activeTab === 'exams' && (
           <div style={{ padding: '24px 20px' }}>
             <div className="tp-roster-toolbar" style={{ padding: '0 0 16px' }}>
               <span className="tp-roster-badge" style={{ background: '#f3e8ff', color: '#6b21a8', borderColor: '#d8b4fe' }}>
-                📅 {exams.length} Schedules
+                📅 {exams.length} {exams.length === 1 ? 'Exam' : 'Exams'} (Teacher Panel Synced)
               </span>
               <button className="tp-add-student-btn" style={{ background: '#8b5cf6' }} onClick={() => setShowAddExam(true)}>
                 + Schedule Exam
               </button>
             </div>
 
-            <div className="tp-student-roster-grid" style={{ padding: 0 }}>
-              {exams.map(e => {
-                const uniqueKey = `${e.subject}-${e.grade}`;
-                return (
-                  <div key={uniqueKey} className={`tp-student-roster-card ${deleteMode && selectedIds.has(uniqueKey) ? 'tp-card-selected' : ''}`} onClick={deleteMode ? () => toggleSelect(uniqueKey) : undefined} style={{ cursor: deleteMode ? 'pointer' : 'default' }}>
-                    {deleteMode && (
-                      <div className={`tp-roster-checkbox ${selectedIds.has(uniqueKey) ? 'tp-cb-checked' : ''}`}>
-                        {selectedIds.has(uniqueKey) ? '✓' : ''}
+            {exams.length === 0 ? (
+              <div style={{ padding: '36px 20px', textAlign: 'center', background: '#ffffff', borderRadius: 14, border: '1.5px dashed #cbd5e1', color: '#64748b' }}>
+                <div style={{ fontSize: 32, marginBottom: 8 }}>📝</div>
+                <p style={{ margin: '0 0 4px', fontWeight: 700, color: '#0f172a', fontSize: 15 }}>No exams created yet</p>
+                <p style={{ margin: 0, fontSize: 13 }}>Exams created in Teacher Panel (or scheduled here) will appear automatically in real time.</p>
+              </div>
+            ) : (
+              <div className="tp-student-roster-grid" style={{ padding: 0 }}>
+                {exams.map(e => {
+                  const uniqueKey = getExamKey(e);
+                  const examTitle = e.name || e.title || e.subject || 'Untitled Exam';
+                  const targetClassLabel = e.targetClass || e.grade || 'All Classes';
+                  const targetGroupLabel = e.targetGroup && e.targetGroup !== 'All' ? ` (${e.targetGroup})` : '';
+                  const subjectNames = e.subjectRules && typeof e.subjectRules === 'object' ? Object.keys(e.subjectRules) : [];
+                  return (
+                    <div key={uniqueKey} className={`tp-student-roster-card ${deleteMode && selectedIds.has(uniqueKey) ? 'tp-card-selected' : ''}`} onClick={deleteMode ? () => toggleSelect(uniqueKey) : undefined} style={{ cursor: deleteMode ? 'pointer' : 'default' }}>
+                      {deleteMode && (
+                        <div className={`tp-roster-checkbox ${selectedIds.has(uniqueKey) ? 'tp-cb-checked' : ''}`}>
+                          {selectedIds.has(uniqueKey) ? '✓' : ''}
+                        </div>
+                      )}
+                      <div className="tp-roster-info">
+                        <p className="tp-roster-name">{examTitle}</p>
+                        <p className="tp-roster-id">Target: {targetClassLabel}{targetGroupLabel}</p>
+                        <p className="tp-roster-roll">
+                          {subjectNames.length > 0
+                            ? `Subjects (${subjectNames.length}): ${subjectNames.slice(0, 3).join(', ')}${subjectNames.length > 3 ? '...' : ''}`
+                            : (e.time ? `Time: ${e.time}` : 'Configured in Teacher Panel')}
+                        </p>
+                        <p className="tp-roster-meta">
+                          {e.date ? `Date: ${e.date}` : (e.branchKey ? `Branch: ${SCHOOL_BRANCHES[e.branchKey]?.name || e.branchKey}` : 'Active Session')}
+                        </p>
                       </div>
-                    )}
-                    <div className="tp-roster-info">
-                      <p className="tp-roster-name">{e.subject}</p>
-                      <p className="tp-roster-id">Target: {e.grade}</p>
-                      <p className="tp-roster-roll">Time: {e.time}</p>
-                      <p className="tp-roster-meta">Date: {e.date}</p>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="tp-delete-section">
               {!deleteMode ? (
@@ -3054,7 +3260,30 @@ export default function AdminDashboard() {
               )}
             </div>
 
-            {showAddExam && <AddExamModal onClose={() => setShowAddExam(false)} onAdd={(newEx) => { setExams([...exams, newEx]); setShowAddExam(false); }} />}
+            {showAddExam && (
+              <AddExamModal
+                classes={classes}
+                onClose={() => setShowAddExam(false)}
+                onAdd={async (newEx) => {
+                  const newKey = getExamKey(newEx);
+                  const nextExams = [...exams.filter((item) => getExamKey(item) !== newKey), newEx];
+                  setExams(nextExams);
+                  saveStoredExamSessionsAdmin(nextExams, activeSchoolId);
+                  const nextDeleted = getDeletedExamKeysAdmin(activeSchoolId).filter((k) => k !== newKey);
+                  saveDeletedExamKeysAdmin(nextDeleted, activeSchoolId);
+                  setShowAddExam(false);
+                  try {
+                    await saveExamSession(newEx, activeSchoolId);
+                    await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId).catch(() => {});
+                    if (typeof window !== 'undefined') {
+                      window.dispatchEvent(new CustomEvent('schoolExamsUpdate', { detail: nextExams }));
+                    }
+                  } catch (err) {
+                    console.warn('Could not sync new exam to Firestore:', err);
+                  }
+                }}
+              />
+            )}
           </div>
         )}
 

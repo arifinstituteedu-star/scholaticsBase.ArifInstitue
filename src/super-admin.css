@@ -3,73 +3,99 @@
    Premium glassmorphism design with smooth animations
    ═══════════════════════════════════════════════════════════════ */
 
-/* ── Floating Switcher Container ──────────────────────────── */
+/* ── Floating Switcher Container (Messenger Chat-Head Style) ── */
 .sa-switcher {
   position: fixed;
-  top: 14px;
-  right: 14px;
   z-index: 999999;
   font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  transition: left 0.28s cubic-bezier(0.22, 1, 0.36, 1), top 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
 }
 
-/* ── Toggle Button (always visible) ───────────────────────── */
-.sa-toggle-btn {
+.sa-switcher.sa-dragging {
+  transition: none !important;
+}
+
+/* ── Circular Chat-Head Bubble ────────────────────────────── */
+.sa-toggle-btn.sa-chathead-btn {
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 50%;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  border: 1px solid rgba(139, 92, 246, 0.35);
-  border-radius: 14px;
-  background: rgba(15, 10, 40, 0.82);
+  justify-content: center;
+  position: relative;
+  border: 2px solid rgba(139, 92, 246, 0.55);
+  background: radial-gradient(circle at 30% 30%, rgba(49, 28, 110, 0.96), rgba(15, 10, 40, 0.94));
   backdrop-filter: blur(20px) saturate(1.8);
   -webkit-backdrop-filter: blur(20px) saturate(1.8);
   color: #e2e8f0;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  cursor: grab;
+  touch-action: none;
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease, border-color 0.2s ease;
   box-shadow:
-    0 4px 24px rgba(139, 92, 246, 0.18),
-    0 1px 3px rgba(0, 0, 0, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    0 8px 28px rgba(15, 10, 40, 0.48),
+    0 0 20px rgba(139, 92, 246, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
   user-select: none;
-  letter-spacing: 0.02em;
 }
 
-.sa-toggle-btn:hover {
-  background: rgba(20, 12, 55, 0.92);
-  border-color: rgba(139, 92, 246, 0.55);
+.sa-switcher.sa-dragging .sa-toggle-btn.sa-chathead-btn {
+  cursor: grabbing;
+  transform: scale(1.08);
   box-shadow:
-    0 6px 32px rgba(139, 92, 246, 0.28),
-    0 1px 3px rgba(0, 0, 0, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  transform: translateY(-1px);
+    0 14px 36px rgba(15, 10, 40, 0.6),
+    0 0 28px rgba(139, 92, 246, 0.48);
 }
 
-.sa-toggle-btn:active {
-  transform: translateY(0);
+.sa-toggle-btn.sa-chathead-btn:hover {
+  border-color: rgba(167, 139, 250, 0.85);
+  transform: scale(1.06);
 }
 
-.sa-toggle-icon {
-  font-size: 16px;
+.sa-toggle-btn.sa-chathead-btn.sa-open {
+  border-color: #a78bfa;
+  box-shadow:
+    0 10px 30px rgba(139, 92, 246, 0.45),
+    0 0 0 4px rgba(139, 92, 246, 0.18);
+}
+
+.sa-toggle-btn.sa-chathead-btn .sa-toggle-icon {
+  font-size: 22px;
   line-height: 1;
+  pointer-events: none;
 }
 
-.sa-toggle-label {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.sa-chathead-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 11px !important;
+  height: 11px !important;
+  border: 2px solid #0f0a28;
+  pointer-events: none;
 }
 
-.sa-toggle-chevron {
-  font-size: 10px;
-  transition: transform 0.3s ease;
-  opacity: 0.7;
+.sa-dropdown-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.sa-toggle-chevron.sa-open {
-  transform: rotate(180deg);
+.sa-dropdown-close:hover {
+  background: rgba(239, 68, 68, 0.25);
+  color: #ffffff;
 }
 
 /* ── Indicator dot (shows current view color) ─────────────── */
@@ -90,23 +116,26 @@
 /* ── Dropdown Panel ───────────────────────────────────────── */
 .sa-dropdown {
   position: absolute;
-  top: calc(100% + 8px);
+  top: calc(100% + 10px);
   right: 0;
-  width: 300px;
-  border: 1px solid rgba(139, 92, 246, 0.2);
+  width: min(300px, calc(100vw - 24px));
+  max-height: min(74dvh, 480px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid rgba(139, 92, 246, 0.24);
   border-radius: 18px;
-  background: rgba(12, 8, 32, 0.92);
+  background: rgba(12, 8, 32, 0.94);
   backdrop-filter: blur(28px) saturate(1.8);
   -webkit-backdrop-filter: blur(28px) saturate(1.8);
   box-shadow:
     0 20px 60px rgba(0, 0, 0, 0.45),
-    0 0 40px rgba(139, 92, 246, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    0 0 40px rgba(139, 92, 246, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
   padding: 6px;
   opacity: 0;
-  transform: translateY(-8px) scale(0.97);
+  transform: scale(0.92);
   pointer-events: none;
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1), transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .sa-dropdown.sa-visible {
@@ -365,31 +394,10 @@
   border-color: #fff;
 }
 
-/* ── When banner is showing, push switcher down ───────────── */
-.sa-has-banner .sa-switcher {
-  top: 46px;
-}
-
 /* ── Responsive: mobile-friendly ──────────────────────────── */
 @media (max-width: 640px) {
-  .sa-switcher {
-    top: 8px;
-    right: 8px;
-  }
-
-  .sa-toggle-btn {
-    padding: 6px 12px;
-    font-size: 12px;
-    border-radius: 12px;
-  }
-
-  .sa-toggle-label {
-    display: none;
-  }
-
   .sa-dropdown {
-    width: 260px;
-    right: -4px;
+    width: min(280px, calc(100vw - 24px));
   }
 
   .sa-impersonation-banner {
@@ -397,10 +405,6 @@
     padding: 6px 12px;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .sa-has-banner .sa-switcher {
-    top: 42px;
   }
 }
 

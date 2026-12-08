@@ -2966,7 +2966,10 @@ function DetailContent({
           onAddGroup={onAddGroup}
           onDeleteGroups={onDeleteGroups}
           visibleGroups={shouldRestrictToAssignedClasses && !isClassTeacherAccess
-            ? (classes[selectedClass]?.groups || []).filter((group) => teacherAssignments.some((assignment) => assignment?.className === classes[selectedClass]?.className && assignment?.groupName === group))
+            ? (classes[selectedClass]?.groups || []).filter((group) => {
+              const gName = typeof group === 'object' && group !== null ? (group.name || group.id) : group;
+              return teacherAssignments.some((assignment) => assignment?.className === classes[selectedClass]?.className && assignment?.groupName === gName);
+            })
             : (classes[selectedClass]?.groups || [])}
           isReadOnly={isReadOnly}
           canModifyClass={canModifyClass(selectedClass)}

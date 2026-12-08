@@ -863,6 +863,16 @@ export default function PrincipalDashboard() {
               userRole="principal"
               userId={user?.userId || 'principal'}
               activeSchoolId={activeSchoolId}
+              onSelectNotice={(noticeId) => {
+                handleSectionChange('notices');
+                if (noticeId) {
+                  setHighlightedNoticeId(noticeId);
+                  setTimeout(() => {
+                    const el = document.getElementById(`notice-${noticeId}`);
+                    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }, 100);
+                }
+              }}
             />
             <button
               className="tp-logout-btn"
