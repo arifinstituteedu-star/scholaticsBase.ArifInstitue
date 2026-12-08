@@ -1,6 +1,6 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import defaultLogo from '../greenfield_logo.png';
-import { saveSchoolProfile as saveSchoolProfileDoc } from '../firebase/firestoreSchema.js';
+import { createContext, useContext, useEffect, useMemo, useState, useCallback } from 'react';
+import defaultLogo from '../greenfield_logo.webp';
+import { saveSchoolProfile as saveSchoolProfileDoc } from '../api/dataSchema.js';
 import { useAuth } from './AuthContext.jsx';
 import { registerSchoolInRegistry } from '../utils/schoolData.js';
 import { useRealtimeSyncContext } from './RealtimeSyncContext.jsx';
@@ -53,14 +53,24 @@ const loadSchoolProfile = () => {
         const directName = window.localStorage.getItem('schoolName');
         const directEiin = window.localStorage.getItem('schoolEiinNumber');
         const directLocation = window.localStorage.getItem('schoolLocation');
+        const directLogo = window.localStorage.getItem('schoolLogo');
+        const directAdminName = window.localStorage.getItem('schoolAdminName');
+        const directAdminTitle = window.localStorage.getItem('schoolAdminTitle');
+        const directAdminEmail = window.localStorage.getItem('schoolAdminEmail');
+        const directAdminPhone = window.localStorage.getItem('schoolAdminPhone');
         const directId = window.localStorage.getItem('schoolId');
         const directCode = window.localStorage.getItem('schoolCode');
         const parsed = raw ? JSON.parse(raw) : {};
         const activeSchoolName = parsed.schoolName || directName || defaultSchoolProfile.schoolName;
         const activeEiinNumber = parsed.eiinNumber || directEiin || defaultSchoolProfile.eiinNumber;
         const activeLocation = parsed.location !== undefined ? parsed.location : (directLocation || defaultSchoolProfile.location || '');
-        const activeSchoolId = parsed.schoolId || directId || parsed.schoolCode || directCode || 'SCHOLASTICBASE_DEFAULT';
-        const activeSchoolCode = parsed.schoolCode || directCode || parsed.schoolId || directId || 'SCHOLASTICBASE';
+        const activeLogo = parsed.logo || directLogo || defaultSchoolProfile.logo;
+        const activeAdminName = parsed.adminName || directAdminName || defaultSchoolProfile.adminName;
+        const activeAdminTitle = parsed.adminTitle || directAdminTitle || defaultSchoolProfile.adminTitle;
+        const activeAdminEmail = parsed.adminEmail || directAdminEmail || defaultSchoolProfile.adminEmail;
+        const activeAdminPhone = parsed.adminPhone || directAdminPhone || defaultSchoolProfile.adminPhone;
+        const activeSchoolId = parsed.schoolId || directId || parsed.schoolCode || directCode || 'PROGGA_DEFAULT';
+        const activeSchoolCode = parsed.schoolCode || directCode || parsed.schoolId || directId || 'PROGGA';
 
         let activeBranchNames = parsed.branchNames;
         if (!activeBranchNames) {
@@ -93,10 +103,14 @@ const loadSchoolProfile = () => {
         const profile = {
             ...defaultSchoolProfile,
             ...parsed,
-            logo: sanitizeLogoUrl(parsed.logo || defaultLogo),
+            logo: sanitizeLogoUrl(activeLogo),
             schoolName: activeSchoolName,
             eiinNumber: activeEiinNumber,
             location: activeLocation,
+            adminName: activeAdminName,
+            adminTitle: activeAdminTitle,
+            adminEmail: activeAdminEmail,
+            adminPhone: activeAdminPhone,
             schoolId: activeSchoolId,
             schoolCode: activeSchoolCode,
             branchNames: {
@@ -140,6 +154,21 @@ const saveSchoolProfile = (profile) => {
         if (profile?.location !== undefined) {
             window.localStorage.setItem('schoolLocation', profile.location);
         }
+        if (profile?.logo) {
+            window.localStorage.setItem('schoolLogo', profile.logo);
+        }
+        if (profile?.adminName) {
+            window.localStorage.setItem('schoolAdminName', profile.adminName);
+        }
+        if (profile?.adminTitle) {
+            window.localStorage.setItem('schoolAdminTitle', profile.adminTitle);
+        }
+        if (profile?.adminEmail) {
+            window.localStorage.setItem('schoolAdminEmail', profile.adminEmail);
+        }
+        if (profile?.adminPhone) {
+            window.localStorage.setItem('schoolAdminPhone', profile.adminPhone);
+        }
         if (profile?.schoolId) {
             window.localStorage.setItem('schoolId', profile.schoolId);
         }
@@ -157,8 +186,6 @@ const saveSchoolProfile = (profile) => {
     }
 };
 
-const saveSchoolProfileToFirestore = (profile) => saveSchoolProfileDoc(profile);
-
 export function SchoolProfileProvider({ children }) {
     const [schoolProfile, setSchoolProfileState] = useState(loadSchoolProfile);
     const { user } = useAuth();
@@ -170,7 +197,9 @@ export function SchoolProfileProvider({ children }) {
                 e.key === SCHOOL_PROFILE_KEY ||
                 e.key === 'schoolName' ||
                 e.key === 'schoolEiinNumber' ||
-                e.key === 'schoolLocation'
+                e.key === 'schoolLocation' ||
+                e.key === 'schoolAdminName' ||
+                e.key === 'schoolLogo'
             ) {
                 invalidateProfileCache();
                 setSchoolProfileState(loadSchoolProfile());
@@ -182,7 +211,6 @@ export function SchoolProfileProvider({ children }) {
             setSchoolProfileState(loadSchoolProfile());
         };
 
-
         window.addEventListener('storage', handleStorageChange);
         window.addEventListener('schoolDataUpdate', handleCustomUpdate);
         return () => {
@@ -191,11 +219,7 @@ export function SchoolProfileProvider({ children }) {
         };
     }, []);
 
-    // ── Real-time Firestore sync ──────────────────────────────────────────────
-    // Subscribe to live school profile updates pushed from RealtimeSyncContext
-    // (which owns the onSnapshot listener on schoolData/schoolProfile).
-    // This replaces the previous one-time async fetch, giving us live updates
-    // across all browser tabs and devices without a page reload.
+    // Real-time synchronization
     const { liveSchoolProfile } = useRealtimeSyncContext();
 
     useEffect(() => {
@@ -221,22 +245,36 @@ export function SchoolProfileProvider({ children }) {
                 liveSchoolProfile.location !== undefined
                     ? liveSchoolProfile.location
                     : (window.localStorage.getItem('schoolLocation') || defaultSchoolProfile.location || ''),
+            adminName:
+                liveSchoolProfile.adminName ||
+                window.localStorage.getItem('schoolAdminName') ||
+                defaultSchoolProfile.adminName,
+            adminTitle:
+                liveSchoolProfile.adminTitle ||
+                window.localStorage.getItem('schoolAdminTitle') ||
+                defaultSchoolProfile.adminTitle,
+            adminEmail:
+                liveSchoolProfile.adminEmail ||
+                window.localStorage.getItem('schoolAdminEmail') ||
+                defaultSchoolProfile.adminEmail,
+            adminPhone:
+                liveSchoolProfile.adminPhone ||
+                window.localStorage.getItem('schoolAdminPhone') ||
+                defaultSchoolProfile.adminPhone,
         };
 
         setSchoolProfileState(nextProfile);
         saveSchoolProfile(nextProfile);
     }, [liveSchoolProfile]);
-    // ─────────────────────────────────────────────────────────────────────────
 
-
-    const persistProfile = (profile) => {
+    const persistProfile = useCallback((profile) => {
         saveSchoolProfile(profile);
-        saveSchoolProfileToFirestore(profile).catch((err) => {
-            console.warn('Could not save school profile to Firestore. Local cache was updated.', err);
+        saveSchoolProfileDoc(profile).catch((err) => {
+            console.warn('Could not save school profile to Firebase. Local cache was updated.', err);
         });
-    };
+    }, []);
 
-    const setSchoolProfile = (updates) => {
+    const setSchoolProfile = useCallback((updates) => {
         setSchoolProfileState((current) => {
             const nextProfile = { ...current, ...updates };
             persistProfile(nextProfile);
@@ -245,15 +283,15 @@ export function SchoolProfileProvider({ children }) {
             }
             return nextProfile;
         });
-    };
+    }, [persistProfile]);
 
-    const resetSchoolProfile = () => {
+    const resetSchoolProfile = useCallback(() => {
         setSchoolProfileState(defaultSchoolProfile);
         persistProfile(defaultSchoolProfile);
         if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('schoolDataUpdate', { detail: defaultSchoolProfile }));
         }
-    };
+    }, [persistProfile]);
 
     const value = useMemo(
         () => ({
@@ -262,7 +300,7 @@ export function SchoolProfileProvider({ children }) {
             resetSchoolProfile,
             defaultSchoolProfile,
         }),
-        [schoolProfile]
+        [schoolProfile, setSchoolProfile, resetSchoolProfile]
     );
 
     return (

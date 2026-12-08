@@ -5,10 +5,9 @@ import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import { SCHOOL_BRANCHES, getBranchKeyByClass, filterClassesByBranch, extractClassNumber, getResolvedBranches, getActiveBranchKeys, sortClasses } from '../utils/schoolResolver.js';
-import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc } from '../firebase/firestoreSchema.js';
-import { readStorage, writeStorage, deleteStudentGlobally, deleteTeacherGlobally } from '../utils/schoolData.js';
+import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc, saveUserAccount, saveStudentProfile, saveTeacherProfile } from '../api/dataSchema.js';
+import { readStorage, writeStorage } from '../utils/schoolData.js';
 import useConfirm from '../hooks/useConfirm.js';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import PrintContainer from './PrintContainer.jsx';
 import FeeManagementSystem from './FeeManagementSystem.jsx';
 import AddNoticeModal from './AddNoticeModal.jsx';
@@ -18,7 +17,6 @@ import SafeImage from './SafeImage.jsx';
 import { getNotices, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles } from '../utils/noticeStorage.js';
 import { convertToWebP } from '../utils/imageOptimizer.js';
 import SectionErrorBoundary from './SectionErrorBoundary.jsx';
-import { BaseSkeleton, CardSkeleton, TableSkeleton } from './SkeletonLoader.jsx';
 
 /* ──────────────────────────────────────────
    SVG Icons
@@ -599,7 +597,21 @@ export default function AdminDashboard() {
     }, activeSchoolId);
     return () => unsub();
   }, [activeSchoolId]);
-  const [profileForm, setProfileForm] = useState(schoolProfile);
+
+  const isEditingProfileRef = useRef(false);
+  const [profileForm, setProfileForm] = useState(() => ({
+    ...schoolProfile,
+    schoolName: schoolProfile?.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase',
+    eiinNumber: schoolProfile?.eiinNumber || window.localStorage.getItem('schoolEiinNumber') || '',
+    location: schoolProfile?.location || window.localStorage.getItem('schoolLocation') || '',
+    adminName: schoolProfile?.adminName || window.localStorage.getItem('schoolAdminName') || 'Progga Admin',
+    adminTitle: schoolProfile?.adminTitle || window.localStorage.getItem('schoolAdminTitle') || 'Administrator',
+    adminEmail: schoolProfile?.adminEmail || window.localStorage.getItem('schoolAdminEmail') || '',
+    adminPhone: schoolProfile?.adminPhone || window.localStorage.getItem('schoolAdminPhone') || '',
+    branchNames: schoolProfile?.branchNames || { primary: 'Primary School', secondary: 'High School', college: 'College' },
+    activeBranches: schoolProfile?.activeBranches || { primary: true, secondary: true, college: true },
+    language: schoolProfile?.language || 'bn',
+  }));
   const [profileStatus, setProfileStatus] = useState('');
   const [logoFile, setLogoFile] = useState(null);
   const [submittingProfile, setSubmittingProfile] = useState(false);
@@ -698,13 +710,17 @@ export default function AdminDashboard() {
 
 
   useEffect(() => {
-    if (schoolProfile) {
+    if (schoolProfile && !isEditingProfileRef.current) {
       setProfileForm(prev => ({
         ...prev,
         ...schoolProfile,
         schoolName: schoolProfile.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase',
         eiinNumber: schoolProfile.eiinNumber || window.localStorage.getItem('schoolEiinNumber') || '',
         location: schoolProfile.location || window.localStorage.getItem('schoolLocation') || '',
+        adminName: schoolProfile.adminName || window.localStorage.getItem('schoolAdminName') || prev.adminName || 'Progga Admin',
+        adminTitle: schoolProfile.adminTitle || window.localStorage.getItem('schoolAdminTitle') || prev.adminTitle || 'Administrator',
+        adminEmail: schoolProfile.adminEmail || window.localStorage.getItem('schoolAdminEmail') || prev.adminEmail || '',
+        adminPhone: schoolProfile.adminPhone || window.localStorage.getItem('schoolAdminPhone') || prev.adminPhone || '',
         branchNames: {
           primary: schoolProfile.branchNames?.primary || 'Primary School',
           secondary: schoolProfile.branchNames?.secondary || 'High School',
@@ -955,10 +971,6 @@ export default function AdminDashboard() {
     }
   }, [classes, activeSchoolId]);
 
-  useEffect(() => {
-    setProfileForm(schoolProfile);
-  }, [schoolProfile]);
-
   const handleTabClick = (tab) => {
     setActiveTab(tab);
     setMenuOpen(false);
@@ -1125,28 +1137,41 @@ export default function AdminDashboard() {
     });
   };
 
-  const handleUpdateStudent = (updatedStudent) => {
+  const handleUpdateStudent = async (updatedStudent) => {
     if (selectedClassIdx === null) return;
-    setClasses(prev => prev.map((cls, idx) => {
+    const targetClass = classes[selectedClassIdx];
+    const nextClasses = classes.map((cls, idx) => {
       if (idx !== selectedClassIdx) return cls;
       return {
         ...cls,
-        students: cls.students.map(student => student.id === updatedStudent.id ? updatedStudent : student),
+        students: (cls.students || []).map(student => student.id === updatedStudent.id ? updatedStudent : student),
       };
-    }));
+    });
+    setClasses(nextClasses);
+    writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
     setEditingStudent(null);
+    try {
+      await saveTeacherPanelData({ classes: nextClasses, teachers }, activeSchoolId);
+      await saveStudentProfile({
+        ...updatedStudent,
+        className: targetClass?.className,
+        classNum: targetClass?.classNum,
+        schoolId: activeSchoolId,
+      }, activeSchoolId);
+    } catch (e) {
+      console.warn('[Admin Update Student error]:', e);
+    }
   };
 
   const executeDelete = async () => {
     if (activeTab === 'teachers') {
       const nextTeachers = teachers.filter(t => !selectedIds.has(t.email));
       setTeachers(nextTeachers);
-      deleteTeacherGlobally(Array.from(selectedIds), activeSchoolId);
       writeStorage('teacherPanelTeachers', nextTeachers, activeSchoolId);
       try {
         await saveTeacherPanelData({ classes, teachers: nextTeachers }, activeSchoolId);
       } catch (err) {
-        console.warn('Could not sync deleted teachers to Firestore:', err);
+        console.warn('Could not sync teacher deletion:', err);
       }
     } else if (activeTab === 'students' && selectedClassIdx !== null) {
       const targetClass = classes[selectedClassIdx];
@@ -1156,30 +1181,25 @@ export default function AdminDashboard() {
 
       const nextClasses = classes.map((cls, idx) => {
         if (idx !== selectedClassIdx) return cls;
-        return { ...cls, students: cls.students.filter(s => !selectedIds.has(s.id)) };
+        return { ...cls, students: (cls.students || []).filter(s => !selectedIds.has(s.id)) };
       });
-
       setClasses(nextClasses);
-      deleteStudentGlobally(Array.from(selectedIds), activeSchoolId);
       writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
 
       if (deletedStudents.length > 0) {
         purgeResultsForStudents(deletedStudents, activeSchoolId).catch(() => { });
       }
-
       try {
         await saveTeacherPanelData({ classes: nextClasses, teachers }, activeSchoolId);
       } catch (err) {
-        console.warn('Could not sync deleted students to Firestore:', err);
+        console.warn('Could not sync student deletion:', err);
       }
     } else if (activeTab === 'exams') {
       setExams(prev => prev.filter(e => !selectedIds.has(`${e.subject}-${e.grade}`)));
     } else if (activeTab === 'notices') {
       deleteNoticesStorage(Array.from(selectedIds), activeSchoolId);
     } else if (activeTab === 'fees') {
-      const nextFees = fees.filter(f => !selectedIds.has(f.id));
-      setFees(nextFees);
-      writeStorage('schoolAppFees', nextFees, activeSchoolId);
+      setFees(prev => prev.filter(f => !selectedIds.has(f.id)));
     } else if (activeTab === 'accounts') {
       const isViewerSuperAdmin = !!(user?.isSuperAdmin || String(user?.userId || '').trim().toLowerCase() === '@@siam##' || String(user?.role || '').toLowerCase() === 'superadmin');
       const idsToDelete = Array.from(selectedIds).filter(id => {
@@ -1243,11 +1263,11 @@ export default function AdminDashboard() {
     e.preventDefault();
     if (submittingProfile) return;
     setSubmittingProfile(true);
-    setProfileStatus('Saving profile configurations...');
+    setProfileStatus(lang === 'bn' ? 'তথ্য সংরক্ষণ হচ্ছে...' : 'Saving profile configurations...');
     try {
       let logoUrl = profileForm.logo;
       if (logoFile) {
-        setProfileStatus('Converting logo to WebP format...');
+        setProfileStatus(lang === 'bn' ? 'লোগো রূপান্তর হচ্ছে...' : 'Converting logo to WebP format...');
         try {
           const optimized = await convertToWebP(logoFile, { maxWidth: 500, maxHeight: 500, quality: 0.85 });
           logoUrl = optimized.dataUrl;
@@ -1262,9 +1282,13 @@ export default function AdminDashboard() {
         setProfileForm(prev => ({ ...prev, logo: logoUrl }));
       }
 
-      const updatedSchoolName = profileForm.schoolName.trim() || schoolProfile?.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase';
+      const updatedSchoolName = (profileForm.schoolName || '').trim() || schoolProfile?.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase';
       const updatedEiinNumber = (profileForm.eiinNumber || '').trim();
       const updatedLocation = (profileForm.location || '').trim();
+      const updatedAdminName = (profileForm.adminName || '').trim() || user?.name || 'Administrator';
+      const updatedAdminTitle = (profileForm.adminTitle || '').trim() || 'Administrator';
+      const updatedAdminEmail = (profileForm.adminEmail || '').trim();
+      const updatedAdminPhone = (profileForm.adminPhone || '').trim();
       const branchNames = {
         primary: (profileForm.branchNames?.primary || 'Primary School').trim(),
         secondary: (profileForm.branchNames?.secondary || 'High School').trim(),
@@ -1283,26 +1307,64 @@ export default function AdminDashboard() {
         schoolName: updatedSchoolName,
         eiinNumber: updatedEiinNumber,
         location: updatedLocation,
-        adminName: profileForm.adminName.trim() || user?.name || 'System Admin',
-        adminTitle: profileForm.adminTitle.trim() || 'Administrator',
-        adminEmail: profileForm.adminEmail.trim(),
-        adminPhone: profileForm.adminPhone.trim(),
+        adminName: updatedAdminName,
+        adminTitle: updatedAdminTitle,
+        adminEmail: updatedAdminEmail,
+        adminPhone: updatedAdminPhone,
         branchNames,
         activeBranches,
+        schoolId: activeSchoolId || 'PROGGA_DEFAULT',
       };
 
+      // 1. Update Context
       setSchoolProfile(nextProfile);
+
+      // 2. Save directly to Firebase Firestore database
       await saveSchoolProfileDoc(nextProfile, activeSchoolId);
+
+      // 3. Save admin user account document in Firebase Firestore
+      if (user?.userId || user?.uid || user?.id) {
+        const adminId = user.userId || user.uid || user.id;
+        try {
+          await saveUserAccount({
+            ...user,
+            id: adminId,
+            userId: adminId,
+            name: updatedAdminName,
+            displayName: updatedAdminName,
+            email: updatedAdminEmail || user.email,
+            phone: updatedAdminPhone || user.phone,
+            role: user.role || 'admin',
+            schoolId: activeSchoolId || 'PROGGA_DEFAULT',
+          });
+        } catch (err) {
+          console.warn('[Admin Profile Update] User document sync note:', err);
+        }
+      }
+
+      // 4. Update Local Storage for offline persistence
       try {
         window.localStorage.setItem('schoolName', updatedSchoolName);
         window.localStorage.setItem('schoolEiinNumber', updatedEiinNumber);
         window.localStorage.setItem('schoolLocation', updatedLocation);
+        window.localStorage.setItem('schoolAdminName', updatedAdminName);
+        window.localStorage.setItem('schoolAdminTitle', updatedAdminTitle);
+        window.localStorage.setItem('schoolAdminEmail', updatedAdminEmail);
+        window.localStorage.setItem('schoolAdminPhone', updatedAdminPhone);
+        if (logoUrl) window.localStorage.setItem('schoolLogo', logoUrl);
         window.localStorage.setItem('schoolBranchNames', JSON.stringify(branchNames));
         window.localStorage.setItem('schoolActiveBranches', JSON.stringify(activeBranches));
       } catch { }
 
+      // 5. Broadcast to all open components and views
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('schoolDataUpdate', { detail: nextProfile }));
+        window.dispatchEvent(new CustomEvent('schoolUsersUpdate'));
+      }
+
+      isEditingProfileRef.current = false;
       setLogoFile(null);
-      setProfileStatus('Profile & branding updated successfully across all devices.');
+      setProfileStatus(lang === 'bn' ? 'তথ্য সফলভাবে সংরক্ষিত এবং সম্পূর্ণ অ্যাপে রিয়েলটাইমে আপডেট হয়েছে!' : 'Profile & branding updated successfully across all devices.');
     } catch (err) {
       console.error('Error updating profile:', err);
       setProfileStatus(`Failed to update profile: ${err.message || 'Unknown error'}`);
@@ -1547,11 +1609,11 @@ export default function AdminDashboard() {
                 </div>
                 <div className="ov-chip">
                   <span>🏫</span>
-                  <span>{hasLoadedRemote ? `${classes.length} ${lang === 'bn' ? 'মোট শ্রেণী' : 'Total Classes'}` : <BaseSkeleton width="75px" height="14px" style={{ display: 'inline-block' }} />}</span>
+                  <span>{classes.length} {lang === 'bn' ? 'মোট শ্রেণী' : 'Total Classes'}</span>
                 </div>
                 <div className="ov-chip">
                   <span>🔑</span>
-                  <span>{hasLoadedRemote ? `${Object.keys(registeredAccounts).length} ${lang === 'bn' ? 'সক্রিয় ব্যবহারকারী' : 'Active Credentials'}` : <BaseSkeleton width="85px" height="14px" style={{ display: 'inline-block' }} />}</span>
+                  <span>{Object.keys(registeredAccounts).length} {lang === 'bn' ? 'সক্রিয় ব্যবহারকারী' : 'Active Credentials'}</span>
                 </div>
               </div>
             </div>
@@ -1569,9 +1631,7 @@ export default function AdminDashboard() {
                   <span className="ov-stat-arrow">→</span>
                 </div>
                 <div>
-                  <div className="ov-stat-value">
-                    {hasLoadedRemote ? totalTeachers : <BaseSkeleton width="36px" height="28px" borderRadius="6px" />}
-                  </div>
+                  <div className="ov-stat-value">{totalTeachers}</div>
                   <div className="ov-stat-label">{lang === 'bn' ? 'মোট শিক্ষক' : 'Total Teachers'}</div>
                   <div className="ov-stat-tag">✓ {lang === 'bn' ? 'শিক্ষক তালিকা' : 'Faculty Roster'}</div>
                 </div>
@@ -1588,9 +1648,7 @@ export default function AdminDashboard() {
                   <span className="ov-stat-arrow">→</span>
                 </div>
                 <div>
-                  <div className="ov-stat-value">
-                    {hasLoadedRemote ? totalStudents : <BaseSkeleton width="48px" height="28px" borderRadius="6px" />}
-                  </div>
+                  <div className="ov-stat-value">{totalStudents}</div>
                   <div className="ov-stat-label">{lang === 'bn' ? 'মোট শিক্ষার্থী' : 'Total Students'}</div>
                   <div className="ov-stat-tag">● {lang === 'bn' ? 'সক্রিয় ডিরেক্টরি' : 'Active Directory'}</div>
                 </div>
@@ -1607,9 +1665,7 @@ export default function AdminDashboard() {
                   <span className="ov-stat-arrow">→</span>
                 </div>
                 <div>
-                  <div className="ov-stat-value">
-                    {hasLoadedRemote ? totalExams : <BaseSkeleton width="36px" height="28px" borderRadius="6px" />}
-                  </div>
+                  <div className="ov-stat-value">{totalExams}</div>
                   <div className="ov-stat-label">{lang === 'bn' ? 'নির্ধারিত পরীক্ষা' : 'Exams Scheduled'}</div>
                   <div className="ov-stat-tag">📝 {lang === 'bn' ? 'পরীক্ষার সময়সূচী' : 'Test Schedules'}</div>
                 </div>
@@ -1626,9 +1682,7 @@ export default function AdminDashboard() {
                   <span className="ov-stat-arrow">→</span>
                 </div>
                 <div>
-                  <div className="ov-stat-value">
-                    {hasLoadedRemote ? Object.keys(registeredAccounts).length : <BaseSkeleton width="36px" height="28px" borderRadius="6px" />}
-                  </div>
+                  <div className="ov-stat-value">{Object.keys(registeredAccounts).length}</div>
                   <div className="ov-stat-label">{lang === 'bn' ? 'নিবন্ধিত অ্যাকাউন্ট' : 'Registered Logins'}</div>
                   <div className="ov-stat-tag">⚡ {lang === 'bn' ? 'ব্যবহারকারী তথ্য' : 'Provision Credentials'}</div>
                 </div>
@@ -2215,9 +2269,7 @@ export default function AdminDashboard() {
             )}
 
             {/* Teacher Cards Grid */}
-            {!hasLoadedRemote ? (
-              <CardSkeleton count={4} height={140} />
-            ) : filteredTeachers.length === 0 ? (
+            {filteredTeachers.length === 0 ? (
               <div className="tp-teachers-empty-state">
                 <div className="tp-empty-icon">👨‍🏫</div>
                 <h3>{teacherSearch ? 'No matching teachers found' : 'No teachers added yet'}</h3>
@@ -2348,9 +2400,18 @@ export default function AdminDashboard() {
             {showAddTeacher && (
               <AddTeacherModal
                 onClose={() => setShowAddTeacher(false)}
-                onAdd={(newT) => {
-                  setTeachers([...teachers, newT]);
+                onAdd={async (newT) => {
+                  const teacherWithSchool = { ...newT, schoolId: activeSchoolId };
+                  const nextTeachers = [...teachers, teacherWithSchool];
+                  setTeachers(nextTeachers);
+                  writeStorage('teacherPanelTeachers', nextTeachers, activeSchoolId);
                   setShowAddTeacher(false);
+                  try {
+                    await saveTeacherPanelData({ classes, teachers: nextTeachers }, activeSchoolId);
+                    await saveTeacherProfile(teacherWithSchool, activeSchoolId);
+                  } catch (err) {
+                    console.warn('[Admin Add Teacher error]:', err);
+                  }
                 }}
               />
             )}
@@ -2565,7 +2626,7 @@ export default function AdminDashboard() {
                             <>
                               <p className="tp-class-card-title" style={{ fontSize: 13.5, lineHeight: 1.35, margin: 0, fontWeight: 700, color: '#1a2e4a' }}>{branch.name}</p>
                               <p className="tp-class-card-count" style={{ color: branch.color, margin: '2px 0 0', fontSize: 12 }}>
-                                {hasLoadedRemote ? `${branchClasses.length} Classes · ${totalStudents} Students` : <BaseSkeleton width="120px" height="13px" style={{ display: 'inline-block' }} />}
+                                {branchClasses.length} Classes · {totalStudents} Students
                               </p>
                             </>
                           )}
@@ -2911,15 +2972,34 @@ export default function AdminDashboard() {
                   )}
 
                   {showAddStudent && (
-                    <AddStudentModal classNum={targetClass.classNum} onClose={() => setShowAddStudent(false)} onAdd={(newS) => {
-                      setClasses(prev => (Array.isArray(prev) ? prev : []).map((cls, idx) => {
-                        if (idx !== selectedClassIdx) return cls;
-                        const existingStudents = Array.isArray(cls.students) ? cls.students : [];
+                    <AddStudentModal
+                      classNum={targetClass.classNum}
+                      onClose={() => setShowAddStudent(false)}
+                      onAdd={async (newS) => {
+                        const existingStudents = Array.isArray(targetClass?.students) ? targetClass.students : [];
                         const nextRoll = String(existingStudents.length + 1).padStart(2, '0');
-                        return { ...cls, students: [...existingStudents, { ...newS, roll: nextRoll }] };
-                      }));
-                      setShowAddStudent(false);
-                    }} />
+                        const studentWithDetails = {
+                          ...newS,
+                          roll: nextRoll,
+                          className: targetClass?.className,
+                          classNum: targetClass?.classNum,
+                          schoolId: activeSchoolId,
+                        };
+                        const nextClasses = (Array.isArray(classes) ? classes : []).map((cls, idx) => {
+                          if (idx !== selectedClassIdx) return cls;
+                          return { ...cls, students: [...existingStudents, studentWithDetails] };
+                        });
+                        setClasses(nextClasses);
+                        writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
+                        setShowAddStudent(false);
+                        try {
+                          await saveTeacherPanelData({ classes: nextClasses, teachers }, activeSchoolId);
+                          await saveStudentProfile(studentWithDetails, activeSchoolId);
+                        } catch (err) {
+                          console.warn('[Admin Add Student error]:', err);
+                        }
+                      }}
+                    />
                   )}
                 </div>
               );
@@ -3223,8 +3303,11 @@ export default function AdminDashboard() {
                       <input
                         className="tp-form-input"
                         type="text"
-                        value={profileForm.schoolName}
-                        onChange={e => setProfileForm({ ...profileForm, schoolName: e.target.value })}
+                        value={profileForm.schoolName || ''}
+                        onChange={e => {
+                          isEditingProfileRef.current = true;
+                          setProfileForm({ ...profileForm, schoolName: e.target.value });
+                        }}
                         placeholder={lang === 'bn' ? 'প্রতিষ্ঠানের পুরো নাম লিখুন' : 'Enter full school name'}
                         required
                         style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }}
@@ -3239,7 +3322,10 @@ export default function AdminDashboard() {
                         className="tp-form-input"
                         type="text"
                         value={profileForm.eiinNumber || ''}
-                        onChange={e => setProfileForm({ ...profileForm, eiinNumber: e.target.value })}
+                        onChange={e => {
+                          isEditingProfileRef.current = true;
+                          setProfileForm({ ...profileForm, eiinNumber: e.target.value });
+                        }}
                         placeholder="e.g. 130743"
                         style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }}
                       />
@@ -3254,7 +3340,10 @@ export default function AdminDashboard() {
                       className="tp-form-input"
                       type="text"
                       value={profileForm.location || ''}
-                      onChange={e => setProfileForm({ ...profileForm, location: e.target.value })}
+                      onChange={e => {
+                        isEditingProfileRef.current = true;
+                        setProfileForm({ ...profileForm, location: e.target.value });
+                      }}
                       placeholder={lang === 'bn' ? 'যেমন: বেলাব, নরসিংদী, ঢাকা, বাংলাদেশ' : 'e.g. Belabo, Narsingdi, Dhaka, Bangladesh'}
                       style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }}
                     />
@@ -3274,7 +3363,7 @@ export default function AdminDashboard() {
 
                     <label style={{ background: '#2563eb', color: '#ffffff', padding: '8px 16px', borderRadius: 8, fontSize: 12.5, fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6, boxShadow: '0 2px 6px rgba(37,99,235,0.25)', transition: 'all 0.2s ease' }}>
                       {lang === 'bn' ? '📷 লোগো আপলোড' : '📷 Upload Crest'}
-                      <input type="file" accept="image/*" onChange={handleLogoChange} style={{ display: 'none' }} />
+                      <input type="file" accept="image/*" onChange={e => { isEditingProfileRef.current = true; handleLogoChange(e); }} style={{ display: 'none' }} />
                     </label>
                   </div>
                 </div>
@@ -3298,22 +3387,22 @@ export default function AdminDashboard() {
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 14 }}>
                     <div className="tp-form-group">
                       <label className="tp-form-label" style={{ fontWeight: 700, fontSize: 13, color: '#334155' }}>{lang === 'bn' ? 'এডমিনের পুরো নাম' : 'Admin Full Name'}</label>
-                      <input className="tp-form-input" type="text" value={profileForm.adminName} onChange={e => setProfileForm({ ...profileForm, adminName: e.target.value })} placeholder="e.g. Principal Nazmul Alam" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
+                      <input className="tp-form-input" type="text" value={profileForm.adminName || ''} onChange={e => { isEditingProfileRef.current = true; setProfileForm({ ...profileForm, adminName: e.target.value }); }} placeholder="e.g. Principal Nazmul Alam" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
                     </div>
 
                     <div className="tp-form-group">
                       <label className="tp-form-label" style={{ fontWeight: 700, fontSize: 13, color: '#334155' }}>{lang === 'bn' ? 'এডমিনের পদবী / পদ' : 'Admin Role / Title'}</label>
-                      <input className="tp-form-input" type="text" value={profileForm.adminTitle} onChange={e => setProfileForm({ ...profileForm, adminTitle: e.target.value })} placeholder="e.g. Principal / Administrator" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
+                      <input className="tp-form-input" type="text" value={profileForm.adminTitle || ''} onChange={e => { isEditingProfileRef.current = true; setProfileForm({ ...profileForm, adminTitle: e.target.value }); }} placeholder="e.g. Principal / Administrator" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
                     </div>
 
                     <div className="tp-form-group">
                       <label className="tp-form-label" style={{ fontWeight: 700, fontSize: 13, color: '#334155' }}>{lang === 'bn' ? 'এডমিন ইমেইল' : 'Admin Email'}</label>
-                      <input className="tp-form-input" type="email" value={profileForm.adminEmail} onChange={e => setProfileForm({ ...profileForm, adminEmail: e.target.value })} placeholder="admin@school.edu" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
+                      <input className="tp-form-input" type="email" value={profileForm.adminEmail || ''} onChange={e => { isEditingProfileRef.current = true; setProfileForm({ ...profileForm, adminEmail: e.target.value }); }} placeholder="admin@school.edu" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
                     </div>
 
                     <div className="tp-form-group">
                       <label className="tp-form-label" style={{ fontWeight: 700, fontSize: 13, color: '#334155' }}>{lang === 'bn' ? 'এডমিন ফোন নম্বর' : 'Admin Phone'}</label>
-                      <input className="tp-form-input" type="text" value={profileForm.adminPhone} onChange={e => setProfileForm({ ...profileForm, adminPhone: e.target.value })} placeholder="01700000000" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
+                      <input className="tp-form-input" type="text" value={profileForm.adminPhone || ''} onChange={e => { isEditingProfileRef.current = true; setProfileForm({ ...profileForm, adminPhone: e.target.value }); }} placeholder="01700000000" style={{ borderRadius: 8, padding: '9px 12px', fontSize: 13.5 }} />
                     </div>
                   </div>
                 </div>
@@ -3440,10 +3529,13 @@ export default function AdminDashboard() {
                             type="text"
                             disabled={!isPrimaryActive}
                             value={profileForm.branchNames?.primary ?? (lang === 'bn' ? 'প্রাথমিক বিদ্যালয়' : 'Primary School')}
-                            onChange={e => setProfileForm({
-                              ...profileForm,
-                              branchNames: { ...(profileForm.branchNames || {}), primary: e.target.value }
-                            })}
+                            onChange={e => {
+                              isEditingProfileRef.current = true;
+                              setProfileForm({
+                                ...profileForm,
+                                branchNames: { ...(profileForm.branchNames || {}), primary: e.target.value }
+                              });
+                            }}
                             placeholder="e.g. Primary School"
                             style={{ background: isPrimaryActive ? '#ffffff' : '#f1f5f9', borderRadius: 8, fontSize: 13 }}
                           />
@@ -3467,7 +3559,10 @@ export default function AdminDashboard() {
                               <input
                                 type="checkbox"
                                 checked={isSecondaryActive}
-                                onChange={(e) => handleToggleBranchActive('secondary', e.target.checked)}
+                                onChange={(e) => {
+                                  isEditingProfileRef.current = true;
+                                  handleToggleBranchActive('secondary', e.target.checked);
+                                }}
                                 style={{ accentColor: '#2563eb', width: 17, height: 17, cursor: 'pointer' }}
                               />
                               {isSecondaryActive ? (lang === 'bn' ? 'সক্রিয়' : 'Active') : (lang === 'bn' ? 'নিষ্ক্রিয়' : 'Disabled')}
@@ -3478,10 +3573,13 @@ export default function AdminDashboard() {
                             type="text"
                             disabled={!isSecondaryActive}
                             value={profileForm.branchNames?.secondary ?? (lang === 'bn' ? 'উচ্চ বিদ্যালয়' : 'High School')}
-                            onChange={e => setProfileForm({
-                              ...profileForm,
-                              branchNames: { ...(profileForm.branchNames || {}), secondary: e.target.value }
-                            })}
+                            onChange={e => {
+                              isEditingProfileRef.current = true;
+                              setProfileForm({
+                                ...profileForm,
+                                branchNames: { ...(profileForm.branchNames || {}), secondary: e.target.value }
+                              });
+                            }}
                             placeholder="e.g. High School"
                             style={{ background: isSecondaryActive ? '#ffffff' : '#f1f5f9', borderRadius: 8, fontSize: 13 }}
                           />
@@ -3505,7 +3603,10 @@ export default function AdminDashboard() {
                               <input
                                 type="checkbox"
                                 checked={isCollegeActive}
-                                onChange={(e) => handleToggleBranchActive('college', e.target.checked)}
+                                onChange={(e) => {
+                                  isEditingProfileRef.current = true;
+                                  handleToggleBranchActive('college', e.target.checked);
+                                }}
                                 style={{ accentColor: '#7c3aed', width: 17, height: 17, cursor: 'pointer' }}
                               />
                               {isCollegeActive ? (lang === 'bn' ? 'সক্রিয়' : 'Active') : (lang === 'bn' ? 'নিষ্ক্রিয়' : 'Disabled')}
@@ -3516,10 +3617,13 @@ export default function AdminDashboard() {
                             type="text"
                             disabled={!isCollegeActive}
                             value={profileForm.branchNames?.college ?? (lang === 'bn' ? 'মহাবিদ্যালয়' : 'College')}
-                            onChange={e => setProfileForm({
-                              ...profileForm,
-                              branchNames: { ...(profileForm.branchNames || {}), college: e.target.value }
-                            })}
+                            onChange={e => {
+                              isEditingProfileRef.current = true;
+                              setProfileForm({
+                                ...profileForm,
+                                branchNames: { ...(profileForm.branchNames || {}), college: e.target.value }
+                              });
+                            }}
                             placeholder="e.g. College"
                             style={{ background: isCollegeActive ? '#ffffff' : '#f1f5f9', borderRadius: 8, fontSize: 13 }}
                           />

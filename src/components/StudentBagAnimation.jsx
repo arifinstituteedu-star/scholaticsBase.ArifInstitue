@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import './StudentBagAnimation.css';
-import schoolHallway from '../school_hallway.png';
+import schoolHallway from '../school_hallway.webp';
 
 /* ── Audio ─────────────────────────────────────────────────────────── */
 const playClapSound = (soundEnabled) => {

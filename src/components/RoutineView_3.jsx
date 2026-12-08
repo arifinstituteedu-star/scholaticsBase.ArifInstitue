@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
 import useTranslation from '../hooks/useTranslation.js';
 import useAlert from '../hooks/useAlert.js';
-import { saveTeacherPanelData } from '../firebase/firestoreSchema.js';
+import { saveTeacherPanelData } from '../api/dataSchema.js';
 import { sortClasses } from '../utils/schoolResolver.js';
 import PrintContainer from './PrintContainer.jsx';
 

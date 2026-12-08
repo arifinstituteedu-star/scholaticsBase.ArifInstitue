@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 /**
  * SafeImage - Defensive Image Component with Skeleton Loader & Fallback UI
  * Bulletproofs the app against missing, slow-loading, or broken images.
+ * Performance: uses native lazy loading + async decoding for off-screen images.
  */
 export default function SafeImage({
   src,
@@ -11,25 +12,23 @@ export default function SafeImage({
   style = {},
   fallbackVariant = 'school', // 'school' | 'avatar' | 'generic'
   fallbackText = '',
-  fallbackSrc = '',
   width,
   height,
   objectFit = 'contain',
+  loading = 'lazy',
   onLoad,
   onError,
   ...props
 }) {
-  const [currentSrc, setCurrentSrc] = useState(src);
-  const [status, setStatus] = useState(() => (!src || typeof src !== 'string' || !src.trim() ? (fallbackSrc ? 'loading' : 'error') : 'loading'));
+  const [status, setStatus] = useState(() => (!src || typeof src !== 'string' || !src.trim() ? 'error' : 'loading'));
 
   useEffect(() => {
-    setCurrentSrc(src || fallbackSrc);
-    if (!src && !fallbackSrc) {
+    if (!src || typeof src !== 'string' || !src.trim()) {
       setStatus('error');
     } else {
       setStatus('loading');
     }
-  }, [src, fallbackSrc]);
+  }, [src]);
 
   const handleImageLoad = (e) => {
     setStatus('loaded');
@@ -37,10 +36,6 @@ export default function SafeImage({
   };
 
   const handleImageError = (e) => {
-    if (fallbackSrc && currentSrc !== fallbackSrc) {
-      setCurrentSrc(fallbackSrc);
-      return;
-    }
     setStatus('error');
     if (onError) onError(e);
   };
@@ -181,8 +176,10 @@ export default function SafeImage({
       {/* 2. Hidden preload / Active Image */}
       {status !== 'error' && (
         <img
-          src={currentSrc || src}
+          src={src}
           alt={alt}
+          loading={loading}
+          decoding="async"
           onLoad={handleImageLoad}
           onError={handleImageError}
           style={{

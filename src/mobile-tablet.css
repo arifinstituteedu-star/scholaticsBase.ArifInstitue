@@ -6,6 +6,45 @@
    ═══════════════════════════════════════════════════════════════ */
 
 /* ─────────────────────────────────────
+   PERFORMANCE: Android WebView & Mobile
+   ───────────────────────────────────── */
+
+/* Prevent 300ms tap delay on all interactive elements */
+button, a, input, select, textarea, label, [role="button"], [role="tab"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* GPU-accelerate scrollable containers */
+.overflow-y-auto,
+[class*="-panel"],
+[class*="-content"],
+[class*="-scroll"],
+[class*="-body"],
+[class*="-drawer"],
+[class*="-sidebar"],
+[class*="-main"] {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+/* Promote animated elements to their own GPU layer */
+@keyframes routineFade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+.skeleton-shimmer,
+[class*="modal"],
+[class*="-overlay"],
+[class*="-drawer"],
+[class*="-sidebar"] {
+  will-change: transform, opacity;
+  transform: translateZ(0);
+}
+
+/* After animation completes, remove will-change to free GPU memory */
+.skeleton-shimmer:not([style*="animation"]) {
+  will-change: auto;
+}
+
+/* ─────────────────────────────────────
    1. GLOBAL MOBILE RESET
    ───────────────────────────────────── */
 *,
@@ -2024,14 +2063,12 @@ button,
 /* Branch Filter Pills */
 .re-branch-pills-row {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   padding-bottom: 6px;
   margin-bottom: 18px;
   scrollbar-width: none;
-  width: 100%;
-  max-width: 100%;
 }
 
 .re-branch-pills-row::-webkit-scrollbar {
@@ -2042,7 +2079,7 @@ button,
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 16px;
+  padding: 8px 18px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 700;
@@ -2051,9 +2088,6 @@ button,
   color: #475569;
   cursor: pointer;
   white-space: nowrap;
-  max-width: 85vw;
-  overflow: hidden;
-  text-overflow: ellipsis;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   flex-shrink: 0;
 }
@@ -2077,16 +2111,9 @@ button,
 /* Form Controls Grid */
 .re-controls-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 14px;
   margin-bottom: 18px;
-}
-
-@media (max-width: 600px) {
-  .re-controls-grid {
-    grid-template-columns: 1fr !important;
-    gap: 12px !important;
-  }
 }
 
 .re-form-group {
@@ -2830,24 +2857,10 @@ button,
     gap: 10px !important;
   }
 
-  @media (max-width: 500px) {
-    .re-controls-grid {
-      grid-template-columns: 1fr !important;
-      gap: 10px !important;
-    }
-  }
-
   .re-dashboard-strip {
     grid-template-columns: 1fr 1fr !important;
     gap: 8px !important;
     padding: 10px 12px !important;
-  }
-
-  @media (max-width: 500px) {
-    .re-dashboard-strip {
-      grid-template-columns: 1fr !important;
-      gap: 8px !important;
-    }
   }
 
   .re-sticky-action-bar {

@@ -1,4 +1,4 @@
-import React, { createContext, useState, useRef, useCallback } from 'react';
+import React, { createContext, useState, useRef, useCallback, useMemo } from 'react';
 import ConfirmModal from '../components/ConfirmModal.jsx';
 
 export const ConfirmContext = createContext({
@@ -64,8 +64,10 @@ export function ConfirmProvider({ children }) {
     }
   }, []);
 
+  const confirmValue = useMemo(() => ({ confirm }), [confirm]);
+
   return (
-    <ConfirmContext.Provider value={{ confirm }}>
+    <ConfirmContext.Provider value={confirmValue}>
       {children}
       <ConfirmModal
         isOpen={modalState.isOpen}

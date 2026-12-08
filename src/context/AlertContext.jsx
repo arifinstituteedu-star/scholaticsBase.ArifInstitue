@@ -1,4 +1,4 @@
-import React, { createContext, useState, useRef, useCallback, useEffect } from 'react';
+import React, { createContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import AlertModal from '../components/AlertModal.jsx';
 
 export const AlertContext = createContext({
@@ -77,8 +77,10 @@ export function AlertProvider({ children }) {
     }
   }, [showAlert]);
 
+  const alertValue = useMemo(() => ({ showAlert }), [showAlert]);
+
   return (
-    <AlertContext.Provider value={{ showAlert }}>
+    <AlertContext.Provider value={alertValue}>
       {children}
       <AlertModal
         isOpen={modalState.isOpen}

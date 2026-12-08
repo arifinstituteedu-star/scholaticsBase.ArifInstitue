@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { deleteResultEntry, saveResultEntry, subscribeToResults, subscribeToExams, saveExamSession, deleteExamSession, getStoredResultsFromLocal, subscribeToTeacherPanelData, saveTeacherPanelData, ensureFirebaseAuth } from '../firebase/firestoreSchema.js';
+import { deleteResultEntry, saveResultEntry, subscribeToResults, subscribeToExams, saveExamSession, deleteExamSession, getStoredResultsFromLocal, subscribeToTeacherPanelData, saveTeacherPanelData, ensureFirebaseAuth } from '../api/dataSchema.js';
 import { getBangladeshGradeInfo, getDynamicGradeInfo, getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -9,7 +9,6 @@ import useTranslation from '../hooks/useTranslation.js';
 import useConfirm from '../hooks/useConfirm.js';
 import useAlert from '../hooks/useAlert.js';
 import { convertToWebP } from '../utils/imageOptimizer.js';
-import { ExamDirectorySkeleton, TabulationSkeleton } from './SkeletonLoader.jsx';
 import PrintContainer from './PrintContainer.jsx';
 import './ExamResultView.css';
 
@@ -111,26 +110,26 @@ const normalizeSubjects = (subjects) => Array.isArray(subjects)
   ? [...new Set(subjects.map((subject) => String(subject || '').trim()).filter(Boolean))]
   : [];
 
-export const getCompositeExamKey = (exam) => {
-  if (!exam) return '';
-  const examId = String(exam.examId || exam.id || exam.key || '').trim().toLowerCase();
-  const targetClass = String(exam.targetClass || '').trim().toLowerCase();
-  const targetGroup = String(exam.targetGroup || 'all').trim().toLowerCase();
-  const name = String(exam.name || '').trim().toLowerCase();
-  return `${examId}:::${targetClass}:::${targetGroup}:::${name}`;
-};
+const getSubjectResults = (student = {}, className = '', configuredSubjects = DEFAULT_SUBJECTS) => {
+  const seed = `${className}-${student?.roll || '00'}-${student?.name || 'student'}`.split('').reduce((sum, char) => sum + char.charCodeAt(0), 0);
+  const subjects = normalizeSubjects(configuredSubjects);
+  const subjectList = subjects.length > 0 ? subjects : DEFAULT_SUBJECTS;
 
-export const isGroupMatch = (g1, g2) => {
-  const s1 = String(g1 || '').trim().toLowerCase();
-  const s2 = String(g2 || '').trim().toLowerCase();
-  if (!s1 || !s2 || s1 === 'all' || s2 === 'all' || s1 === 'general' || s2 === 'general') return true;
-  if (s1 === s2) return true;
-  const c1 = s1.replace(/[\s\-_]+/g, '');
-  const c2 = s2.replace(/[\s\-_]+/g, '');
-  return c1 === c2;
-};
+  return subjectList.map((subjectName, index) => {
+    const base = 56 + ((index * 4) % 12);
+    const marks = Math.min(100, base + (seed % 20) + (subjectName.length % 8));
+    const gradeInfo = getBangladeshGradeInfo(marks);
 
-const getSubjectResults = () => [];
+    return {
+      subject: subjectName,
+      marks,
+      status: gradeInfo.status,
+      grade: gradeInfo.grade,
+      gradePoint: gradeInfo.gradePoint,
+      remarks: gradeInfo.remarks,
+    };
+  });
+};
 
 /* ═════════════════════════════════════════════════════════════
    Main Component
@@ -192,51 +191,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const [firestoreResults, setFirestoreResults] = useState(() => getStoredResultsFromLocal(activeSchoolId));
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedResultKeys, setSelectedResultKeys] = useState([]);
-  const [deletedResultKeys, setDeletedResultKeys] = useState(() => {
-    if (typeof window === 'undefined' || !window.localStorage) return [];
-    try {
-      const key = activeSchoolId ? `progga_deleted_results_keys_${activeSchoolId}` : 'progga_deleted_results_keys';
-      const raw = window.localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
-  });
-  const deletedResultKeysRef = useRef(new Set(deletedResultKeys));
-  useEffect(() => {
-    deletedResultKeysRef.current = new Set(deletedResultKeys);
-  }, [deletedResultKeys]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    try {
-      const key = activeSchoolId ? `progga_deleted_results_keys_${activeSchoolId}` : 'progga_deleted_results_keys';
-      const raw = window.localStorage.getItem(key);
-      const parsed = raw ? JSON.parse(raw) : [];
-      setDeletedResultKeys(parsed);
-      deletedResultKeysRef.current = new Set(parsed);
-    } catch {
-      setDeletedResultKeys([]);
-      deletedResultKeysRef.current = new Set();
-    }
-  }, [activeSchoolId]);
-
-  const recordDeletedResults = useCallback((keys) => {
-    const keyList = (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
-    if (keyList.length === 0) return;
-    setDeletedResultKeys((prev) => {
-      const next = [...new Set([...prev, ...keyList])];
-      deletedResultKeysRef.current = new Set(next);
-      try {
-        const storageKey = activeSchoolId ? `progga_deleted_results_keys_${activeSchoolId}` : 'progga_deleted_results_keys';
-        if (typeof window !== 'undefined' && window.localStorage) {
-          window.localStorage.setItem(storageKey, JSON.stringify(next));
-        }
-      } catch {}
-      return next;
-    });
-  }, [activeSchoolId]);
-
+  const [deletedResultKeys, setDeletedResultKeys] = useState([]);
   const [screenScale, setScreenScale] = useState(1);
   const [isPrintingPdf, setIsPrintingPdf] = useState(false);
 
@@ -263,20 +218,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   // Ref for the tabulation sheet DOM node (used for targeted print)
   const tabulationRef = useRef(null);
 
-  // Loading & sync state
-  const [isInitialLoading, setIsInitialLoading] = useState(() => {
-    const cachedResults = getStoredResultsFromLocal(activeSchoolId);
-    const cachedExams = getStoredExamSessions(activeSchoolId);
-    return cachedResults.length === 0 && cachedExams.length === 0;
-  });
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setIsInitialLoading(false);
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [activeSchoolId]);
-
   // Exam States
   const [examSessions, setExamSessions] = useState(() => getStoredExamSessions(activeSchoolId));
   const [selectedExamSession, setSelectedExamSession] = useState(null);
@@ -302,20 +243,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       setDeletedExamKeys([]);
     }
   }, [activeSchoolId]);
-
-  // Helper to check if an exam has been deleted
-  const isExamDeleted = useCallback((examId, targetClass, examName) => {
-    if (!deletedExamKeys || deletedExamKeys.length === 0) return false;
-    const cleanId = String(examId || '').trim();
-    const cleanClass = String(targetClass || '').trim();
-    const cleanName = String(examName || '').trim();
-
-    return (
-      (cleanId && deletedExamKeys.includes(cleanId)) ||
-      (cleanId && cleanClass && deletedExamKeys.includes(`${cleanId}::${cleanClass}`)) ||
-      (cleanName && cleanClass && deletedExamKeys.includes(`${cleanName}::${cleanClass}`))
-    );
-  }, [deletedExamKeys]);
 
   const handleDeleteExamSessionCard = async (e, exam) => {
     if (e) e.stopPropagation();
@@ -368,9 +295,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
       const keysToAdd = [
         targetExamId,
-        exam?.id,
-        exam?.key,
-        exam?.examId,
         `${targetExamId}::${examClass}`,
         `${examName}::${examClass}`,
       ].filter(Boolean);
@@ -384,15 +308,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         return next;
       });
 
-      // Synchronize deletion to Central TeacherPanel Firestore document
+      // Synchronize deletion to Central TeacherPanel Firestore document (Class-style Realtime Delete Sync!)
       saveTeacherPanelData({ examSessions: nextExamSessions, storedResults: nextResults }, activeSchoolId).catch(() => { });
 
       // Perform async deletion in background collections
       (async () => {
-        const idsToDelete = [targetExamId, exam?.id, exam?.key, exam?.examId].filter(Boolean);
-        for (const id of new Set(idsToDelete)) {
+        if (targetExamId) {
           try {
-            await deleteExamSession(id, activeSchoolId);
+            await deleteExamSession(targetExamId, activeSchoolId);
           } catch (err) {
             console.warn('Document delete in exams collection failed or missing:', err);
           }
@@ -439,17 +362,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         // Add local docs first
         localDocs.forEach((item) => {
           const key = item?.key || item?.id || item?.resultId;
-          if (key && !deletedResultKeysRef.current.has(key)) map.set(key, item);
+          if (key) map.set(key, item);
         });
         // Let live Firestore snapshot override local docs with authoritative server data
         firestoreDocs.forEach((item) => {
           const key = item?.key || item?.id || item?.resultId;
-          if (key && !deletedResultKeysRef.current.has(key)) map.set(key, item);
+          if (key) map.set(key, item);
         });
 
         const mergedResults = Array.from(map.values());
         setFirestoreResults(mergedResults);
-        setIsInitialLoading(false);
 
         // Sync local storage with latest merged snapshot
         try {
@@ -462,20 +384,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         }
       },
       (err) => {
-        setIsInitialLoading(false);
         const code = String(err?.code || '').toLowerCase();
         const msg = String(err?.message || '').toLowerCase();
         if (code !== 'permission-denied' && !msg.includes('permission')) {
           console.warn('Could not subscribe to result entries:', err?.message || err);
         }
         const localDocs = getStoredResultsFromLocal(activeSchoolId);
-        if (localDocs.length > 0) {
-          const filtered = localDocs.filter((r) => {
-            const k = r?.key || r?.id || r?.resultId;
-            return k && !deletedResultKeysRef.current.has(k);
-          });
-          setFirestoreResults(filtered);
-        }
+        if (localDocs.length > 0) setFirestoreResults(localDocs);
       },
       activeSchoolId
     );
@@ -486,12 +401,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         try {
           const updatedLocal = JSON.parse(e.newValue);
           if (Array.isArray(updatedLocal)) {
-            const filtered = updatedLocal.filter((r) => {
-              const k = r?.key || r?.id || r?.resultId;
-              return k && !deletedResultKeysRef.current.has(k);
-            });
-            setFirestoreResults(filtered);
-            setIsInitialLoading(false);
+            setFirestoreResults(updatedLocal);
           }
         } catch {
           // ignore
@@ -502,7 +412,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
     const unsubscribeTeacherPanel = subscribeToTeacherPanelData(
       (docSnap) => {
-        setIsInitialLoading(false);
         if (!docSnap || !docSnap.exists()) return;
         const remoteData = docSnap.data();
 
@@ -511,18 +420,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             const k = exam?.examId || exam?.id || exam?.key;
             return k && !isExamDeleted(k, exam?.targetClass, exam?.name);
           });
-          setExamSessions((prev) => {
-            const map = new Map();
-            (prev || []).forEach((e) => {
-              if (e) map.set(getCompositeExamKey(e), e);
-            });
-            freshExams.forEach((e) => {
-              if (e) map.set(getCompositeExamKey(e), e);
-            });
-            const merged = Array.from(map.values());
-            saveStoredExamSessions(merged, activeSchoolId);
-            return merged;
-          });
+          setExamSessions(freshExams);
+          saveStoredExamSessions(freshExams, activeSchoolId);
         }
 
         if (Array.isArray(remoteData?.storedResults) && remoteData.storedResults.length > 0) {
@@ -530,11 +429,11 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             const map = new Map();
             (prev || []).forEach((r) => {
               const k = r?.key || r?.id || r?.resultId;
-              if (k && !deletedResultKeysRef.current.has(k)) map.set(k, r);
+              if (k) map.set(k, r);
             });
             remoteData.storedResults.forEach((r) => {
               const k = r?.key || r?.id || r?.resultId;
-              if (k && !deletedResultKeysRef.current.has(k)) map.set(k, r);
+              if (k) map.set(k, r);
             });
             const merged = Array.from(map.values());
             try {
@@ -547,9 +446,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           });
         }
       },
-      () => {
-        setIsInitialLoading(false);
-      },
+      () => { },
       activeSchoolId
     );
 
@@ -563,7 +460,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   useEffect(() => {
     const unsubscribe = subscribeToExams(
       (snapshot) => {
-        setIsInitialLoading(false);
         if (!snapshot || !snapshot.docs) return;
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
@@ -574,20 +470,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         const localDocs = getStoredExamSessions(activeSchoolId);
         const map = new Map();
         localDocs.forEach((item) => {
-          if (!item) return;
           const id = item?.examId || item?.id || item?.key;
-          if (id && !isExamDeleted(id, item?.targetClass, item?.name)) {
-            map.set(getCompositeExamKey(item), item);
-          }
+          if (id && !deletedExamKeys.includes(id)) map.set(id, item);
         });
 
         const activeServerExamIds = new Set();
         firestoreDocs.forEach((item) => {
-          if (!item) return;
           const id = item?.examId || item?.id || item?.key;
-          if (id && item?.status !== 'deleted' && !isExamDeleted(id, item?.targetClass, item?.name)) {
+          if (id && item?.status !== 'deleted') {
             activeServerExamIds.add(id);
-            map.set(getCompositeExamKey(item), item);
+            map.set(id, item);
           }
         });
 
@@ -605,22 +497,11 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           }
         }
 
-        setExamSessions((prev) => {
-          (prev || []).forEach((item) => {
-            if (!item) return;
-            const id = item?.examId || item?.id || item?.key;
-            if (id && !isExamDeleted(id, item?.targetClass, item?.name)) {
-              const k = getCompositeExamKey(item);
-              if (!map.has(k)) map.set(k, item);
-            }
-          });
-          const merged = Array.from(map.values());
-          saveStoredExamSessions(merged, activeSchoolId);
-          return merged;
-        });
+        const merged = Array.from(map.values());
+        setExamSessions(merged);
+        saveStoredExamSessions(merged, activeSchoolId);
       },
       (err) => {
-        setIsInitialLoading(false);
         const code = String(err?.code || '').toLowerCase();
         const msg = String(err?.message || '').toLowerCase();
         if (code !== 'permission-denied' && !msg.includes('permission')) {
@@ -662,22 +543,15 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   // Preset search class and entry form class when selecting exam session
   useEffect(() => {
     if (selectedExamSession) {
-      setSearchClass(selectedExamSession.targetClass || '');
-      if (selectedExamSession.targetGroup && selectedExamSession.targetGroup !== 'All') {
-        setSearchGroup(selectedExamSession.targetGroup);
-      } else {
-        setSearchGroup('');
-      }
+      setSearchClass(selectedExamSession.targetClass);
       if (showEntryForm && !editingResultKey) {
         setEntryMeta(prev => ({
           ...prev,
           class: selectedExamSession.targetClass,
-          group: selectedExamSession.targetGroup && selectedExamSession.targetGroup !== 'All' ? selectedExamSession.targetGroup : prev.group,
         }));
       }
     } else {
       setSearchClass('');
-      setSearchGroup('');
     }
   }, [selectedExamSession, showEntryForm, editingResultKey]);
 
@@ -705,39 +579,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const classOptions = useMemo(() => sortClasses(safeClasses.map(c => c?.className).filter(Boolean)), [safeClasses]);
   const selectedClassData = safeClasses.find(c => c?.className === entryMeta.class);
-  const selectedClassGroups = useMemo(() => {
-    const grpSet = new Set();
-    const raw = selectedClassData?.groups || [];
-    (Array.isArray(raw) ? raw : []).forEach(g => {
-      const name = (typeof g === 'object' && g !== null ? (g.name || g.id || '') : String(g || '')).trim();
-      if (name) grpSet.add(name);
-    });
-    if (selectedClassData?.groupSubjects) {
-      Object.keys(selectedClassData.groupSubjects).forEach(g => {
-        const name = String(g || '').trim();
-        if (name) grpSet.add(name);
-      });
-    }
-    return Array.from(grpSet);
-  }, [selectedClassData]);
-
-  const searchClassGroups = useMemo(() => {
-    const grpSet = new Set();
-    const classObj = safeClasses.find(c => c?.className === searchClass);
-    const raw = classObj?.groups || [];
-    (Array.isArray(raw) ? raw : []).forEach(g => {
-      const name = (typeof g === 'object' && g !== null ? (g.name || g.id || '') : String(g || '')).trim();
-      if (name) grpSet.add(name);
-    });
-    if (classObj?.groupSubjects) {
-      Object.keys(classObj.groupSubjects).forEach(g => {
-        const name = String(g || '').trim();
-        if (name) grpSet.add(name);
-      });
-    }
-    return Array.from(grpSet);
-  }, [safeClasses, searchClass]);
-
+  const selectedClassGroups = selectedClassData?.groups || [];
+  const searchClassGroups = safeClasses.find(c => c?.className === searchClass)?.groups || [];
   const entrySubjectOptions = useMemo(() => {
     const groupSubjects = selectedClassData?.groupSubjects?.[entryMeta.group] || [];
     const classSubjects = Object.values(selectedClassData?.groupSubjects || {}).flat();
@@ -752,14 +595,10 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const handleClassChange = (event) => {
     const selectedClass = event.target.value;
     const classObject = safeClasses.find(c => c?.className === selectedClass);
-    const rawFirstGroup = classObject?.groups?.[0];
-    const firstGroupName = typeof rawFirstGroup === 'object' && rawFirstGroup !== null
-      ? (rawFirstGroup.name || rawFirstGroup.id || '')
-      : String(rawFirstGroup || '');
     setEntryMeta(prev => ({
       ...prev,
       class: selectedClass,
-      group: firstGroupName || '',
+      group: classObject?.groups?.[0] || '',
     }));
   };
 
@@ -903,24 +742,15 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     });
 
     // Optimistically update UI local states instantly
-    const allKeysToDelete = [...localKeys, ...firestoreKeys, ...generatedKeys];
-    recordDeletedResults(allKeysToDelete);
-
     if (localKeys.length > 0) {
       setEnteredResults(prev => prev.filter(result => !localKeys.includes(result.key)));
     }
     if (firestoreKeys.length > 0) {
       const firestoreSet = new Set(firestoreKeys);
-      setFirestoreResults(prev => {
-        const next = prev.filter(r => !firestoreSet.has(r.key || r.id));
-        try {
-          const key = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
-          if (typeof window !== 'undefined' && window.localStorage) {
-            window.localStorage.setItem(key, JSON.stringify(next));
-          }
-        } catch {}
-        return next;
-      });
+      setFirestoreResults(prev => prev.filter(r => !firestoreSet.has(r.key || r.id)));
+    }
+    if (generatedKeys.length > 0) {
+      setDeletedResultKeys(prev => [...new Set([...prev, ...generatedKeys])]);
     }
     setSelectedResultKeys([]);
     setSelectionMode(false);
@@ -945,8 +775,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     });
     if (!shouldDelete) return;
 
-    recordDeletedResults([resultKey]);
-
     // Optimistically update UI local states instantly
     setSelectedResultKeys(prev => prev.filter(item => item !== getSelectionId(resultKey, source)));
     if (editingResultKey === resultKey) {
@@ -955,20 +783,12 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     }
 
     if (source === 'generated') {
+      setDeletedResultKeys(prev => [...new Set([...prev, resultKey])]);
       return;
     }
 
     if (source === 'firestore') {
-      setFirestoreResults(prev => {
-        const next = prev.filter(r => (r.key || r.id) !== resultKey);
-        try {
-          const key = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
-          if (typeof window !== 'undefined' && window.localStorage) {
-            window.localStorage.setItem(key, JSON.stringify(next));
-          }
-        } catch {}
-        return next;
-      });
+      setFirestoreResults(prev => prev.filter(r => (r.key || r.id) !== resultKey));
       deleteResultEntry(resultKey, activeSchoolId).catch(err => {
         console.warn('Could not delete result from Firestore:', err);
       });
@@ -1101,7 +921,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       saveTeacherPanelData({ storedResults: allUpdatedResults }, activeSchoolId).catch(() => { });
     }
 
-    showAlert('Result saved and verified in Firebase successfully.', 'Result Saved', 'success');
+    showAlert('Result saved and verified successfully.', 'Result Saved', 'success');
     resetEntryForm();
     setShowEntryForm(false);
     setEditingResultKey(null);
@@ -1115,54 +935,42 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     return [...new Set(classNames)].sort();
   }, [classes]);
 
-const getStudentGroupName = (student) => {
-  if (!student) return '';
-  const grp = typeof student.group === 'object' && student.group !== null
-    ? (student.group.name || student.group.id || '')
-    : (student.group || student.section || '');
-  return String(grp || '').trim();
-};
+  // Helper to check if an exam has been deleted
+  const isExamDeleted = useCallback((examId, targetClass, examName) => {
+    if (!deletedExamKeys || deletedExamKeys.length === 0) return false;
+    const cleanId = String(examId || '').trim();
+    const cleanClass = String(targetClass || '').trim();
+    const cleanName = String(examName || '').trim();
+
+    const existsInActiveExamSessions = Array.isArray(examSessions) && examSessions.some((e) => {
+      const eId = String(e?.examId || e?.id || e?.key || '').trim();
+      return eId && eId === cleanId && e?.status !== 'deleted';
+    });
+    if (existsInActiveExamSessions) return false;
+
+    return (
+      (cleanId && deletedExamKeys.includes(cleanId)) ||
+      (cleanId && cleanClass && deletedExamKeys.includes(`${cleanId}::${cleanClass}`)) ||
+      (cleanName && cleanClass && deletedExamKeys.includes(`${cleanName}::${cleanClass}`))
+    );
+  }, [deletedExamKeys, examSessions]);
 
   const allResults = useMemo(() => {
     return [...(enteredResults || []), ...(firestoreResults || [])];
   }, [enteredResults, firestoreResults]);
 
-  // Helper to filter results for an exam card (group-aware)
-  const getEnrolledResultsForExamCard = useCallback((examId, targetClass, targetGroup) => {
+  // Helper to filter results for an exam card
+  const getEnrolledResultsForExamCard = useCallback((examId, targetClass) => {
     const targetClassClean = String(targetClass || '').trim().toLowerCase();
-    const targetGroupClean = String(targetGroup || '').trim().toLowerCase();
-    const isSpecificGroup = targetGroupClean && targetGroupClean !== 'all' && targetGroupClean !== 'general';
 
     return (allResults || []).filter((r) => {
       if (!r) return false;
       const rClassClean = String(r?.class || '').trim().toLowerCase();
-      const rExamClean = String(r?.examId || r?.term || '').trim().toLowerCase();
-      const targetExamClean = String(examId || '').trim().toLowerCase();
-      if (!targetExamClean || !rExamClean || rClassClean !== targetClassClean || rExamClean !== targetExamClean || !isResultInAllowedClass(r)) {
-        return false;
-      }
-      if (isSpecificGroup) {
-        const rGroup = String(r?.group || r?.section || '').trim().toLowerCase();
-        if (rGroup) {
-          if (!isGroupMatch(rGroup, targetGroupClean)) return false;
-        } else {
-          const classObj = (classes || []).find((c) => String(c?.className || '').trim().toLowerCase() === targetClassClean);
-          const studentObj = (classObj?.students || []).find((s) => {
-            const sRoll = String(s?.roll || '').trim().toLowerCase();
-            const sName = String(s?.name || s?.studentName || '').trim().toLowerCase();
-            const rRoll = String(r?.roll || '').trim().toLowerCase();
-            const rName = String(r?.name || r?.studentName || '').trim().toLowerCase();
-            return (sRoll && sRoll === rRoll) || (sName && sName === rName);
-          });
-          if (studentObj) {
-            const sGrp = getStudentGroupName(studentObj);
-            if (!isGroupMatch(sGrp, targetGroupClean)) return false;
-          }
-        }
-      }
-      return true;
+      const rExamClean = String(r?.examId || r?.term || 'current').trim().toLowerCase();
+      const targetExamClean = String(examId || 'current').trim().toLowerCase();
+      return rClassClean === targetClassClean && rExamClean === targetExamClean && isResultInAllowedClass(r);
     });
-  }, [allResults, isResultInAllowedClass, classes]);
+  }, [allResults, isResultInAllowedClass]);
 
   // Helper to resolve exams with results
   const uniqueExamIdsInResults = useMemo(() => {
@@ -1175,27 +983,16 @@ const getStudentGroupName = (student) => {
 
   const examsWithResults = useMemo(() => {
     const list = [];
-    const seenCompositeKeys = new Set();
 
-    // 1. Add all configured exam sessions from Firebase/State ONLY if they have an explicit targetGroup
+    // 1. Add all configured exam sessions from database
     if (Array.isArray(examSessions)) {
       examSessions.forEach((e) => {
         const examId = e?.examId || e?.id || e?.key;
-        const targetGroup = e?.targetGroup ? String(e.targetGroup).trim() : '';
-
-        // Strict Requirement: Exam MUST have a declared group
-        if (!e || !examId || !targetGroup || targetGroup.toLowerCase() === 'all') {
-          return;
-        }
-
-        if (!isExamDeleted(examId, e.targetClass, e.name)) {
-          const compKey = getCompositeExamKey(e);
-          if (!seenCompositeKeys.has(compKey)) {
-            seenCompositeKeys.add(compKey);
+        if (e && examId) {
+          if (!isExamDeleted(examId, e.targetClass, e.name)) {
             list.push({
               ...e,
               examId,
-              targetGroup,
               branchKey: e.branchKey || getBranchKeyByClass(e.targetClass || e),
             });
           }
@@ -1203,7 +1000,7 @@ const getStudentGroupName = (student) => {
       });
     }
 
-    // 2. Add legacy exam sessions ONLY if they have distinct declared groups in their results
+    // 2. Add legacy exam sessions only if they have results for enrolled students
     if (Array.isArray(uniqueExamIdsInResults)) {
       uniqueExamIdsInResults.forEach((examId) => {
         const matchingResults = allResults.filter(r => (r.examId || 'current') === examId);
@@ -1212,55 +1009,25 @@ const getStudentGroupName = (student) => {
         targetClasses.forEach((cls) => {
           const name = examId === 'current' ? 'General Term (Legacy)' : examId;
           if (isExamDeleted(examId, cls, name)) return;
+          if (list.some((e) => e.examId === examId && String(e.targetClass || '').trim().toLowerCase() === String(cls || '').trim().toLowerCase())) return;
 
-          // Find all distinct declared groups for this class & exam from student records/results
-          const classObj = (classes || []).find(c => String(c?.className || '').trim().toLowerCase() === String(cls).trim().toLowerCase());
-          const groupSet = new Set();
+          // Do not include legacy exams if no enrolled students have results in this class
+          const enrolledResults = getEnrolledResultsForExamCard(examId, cls);
+          if (enrolledResults.length === 0) return;
 
-          matchingResults.filter(r => String(r.class || '').trim().toLowerCase() === String(cls).trim().toLowerCase()).forEach(r => {
-            const rGrp = String(r.group || r.section || '').trim();
-            if (rGrp && rGrp.toLowerCase() !== 'all') {
-              groupSet.add(rGrp);
-            } else if (classObj) {
-              const studentObj = (classObj.students || []).find(s => {
-                const sRoll = String(s?.roll || '').trim().toLowerCase();
-                const sName = String(s?.name || s?.studentName || '').trim().toLowerCase();
-                const rRoll = String(r?.roll || '').trim().toLowerCase();
-                const rName = String(r?.name || r?.studentName || '').trim().toLowerCase();
-                return (sRoll && sRoll === rRoll) || (sName && sName === rName);
-              });
-              if (studentObj) {
-                const sGrp = getStudentGroupName(studentObj);
-                if (sGrp && sGrp.toLowerCase() !== 'all') groupSet.add(sGrp);
-              }
-            }
-          });
-
-          // Only create legacy exam cards for explicitly declared groups
-          groupSet.forEach((detectedGroup) => {
-            if (!detectedGroup || detectedGroup.toLowerCase() === 'all') return;
-            const legacyCompKey = getCompositeExamKey({ examId, targetClass: cls, targetGroup: detectedGroup, name });
-            if (seenCompositeKeys.has(legacyCompKey)) return;
-
-            const enrolledResults = getEnrolledResultsForExamCard(examId, cls, detectedGroup);
-            if (enrolledResults.length === 0) return;
-
-            seenCompositeKeys.add(legacyCompKey);
-            list.push({
-              examId: examId,
-              name: name,
-              targetClass: cls,
-              targetGroup: detectedGroup,
-              branchKey: getBranchKeyByClass(cls),
-              subjectRules: {},
-              isLegacy: true,
-            });
+          list.push({
+            examId: examId,
+            name: name,
+            targetClass: cls,
+            branchKey: getBranchKeyByClass(cls),
+            subjectRules: {},
+            isLegacy: true,
           });
         });
       });
     }
     return list;
-  }, [examSessions, uniqueExamIdsInResults, allResults, isExamDeleted, getEnrolledResultsForExamCard, classes]);
+  }, [examSessions, uniqueExamIdsInResults, allResults, isExamDeleted, getEnrolledResultsForExamCard]);
 
   // Group results by student for the selected exam session
   const studentResults = useMemo(() => {
@@ -1281,7 +1048,7 @@ const getStudentGroupName = (student) => {
           fatherName: student?.fatherName || 'N/A',
           motherName: student?.motherName || 'N/A',
           studentId: student?.id || student?.studentId || 'N/A',
-          group: getStudentGroupName(student) || 'N/A',
+          group: student?.group || student?.section || 'N/A',
           profilePic: student?.profilePic || '',
           subjects: [],
           _resultOrder: sequence,
@@ -1289,64 +1056,31 @@ const getStudentGroupName = (student) => {
       }
     };
 
-    const targetExamId = selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key;
-    const targetClassClean = String(selectedExamSession?.targetClass || '').trim().toLowerCase();
-    const targetGroupClean = String(selectedExamSession?.targetGroup || '').trim().toLowerCase();
-    const isSpecificGroup = targetGroupClean && targetGroupClean !== 'all' && targetGroupClean !== 'general';
-
     if (Array.isArray(classes) && classes.length > 0) {
       classes
-        .filter((cls) => cls && String(cls.className || '').trim().toLowerCase() === targetClassClean)
+        .filter((cls) => cls && cls.className === selectedExamSession?.targetClass)
         .forEach((cls) => {
-          (cls.students || [])
-            .filter((student) => {
-              if (!isSpecificGroup) return true;
-              const sGrp = getStudentGroupName(student);
-              return isGroupMatch(sGrp, targetGroupClean);
-            })
-            .forEach((student) => addStudent(student, cls.className));
+          (cls.students || []).forEach((student) => addStudent(student, cls.className));
         });
     }
+
+    const targetExamId = selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key;
+    const targetClassClean = String(selectedExamSession?.targetClass || '').trim().toLowerCase();
 
     const activeResults = allResults.filter((r) => {
       if (!r) return false;
       const rClassClean = String(r?.class || '').trim().toLowerCase();
-      const rExamClean = String(r?.examId || r?.term || '').trim().toLowerCase();
-      const targetExamClean = String(targetExamId || '').trim().toLowerCase();
+      const rExamClean = String(r?.examId || r?.term || 'current').trim().toLowerCase();
+      const targetExamClean = String(targetExamId || 'current').trim().toLowerCase();
 
       const matchesClass = rClassClean === targetClassClean;
-      const matchesExam = Boolean(targetExamClean) && rExamClean === targetExamClean;
-      if (!matchesClass || !matchesExam || !isResultInAllowedClass(r)) return false;
-
-      if (isSpecificGroup) {
-        const rGrp = String(r?.group || r?.section || '').trim().toLowerCase();
-        if (rGrp) {
-          if (!isGroupMatch(rGrp, targetGroupClean)) return false;
-        } else {
-          const targetClassData = (classes || []).find((cls) => cls && String(cls.className || '').trim().toLowerCase() === targetClassClean);
-          const studentObj = (targetClassData?.students || []).find((s) => {
-            const sRoll = String(s?.roll || '').trim().toLowerCase();
-            const sName = String(s?.name || s?.studentName || '').trim().toLowerCase();
-            const rRoll = String(r?.roll || '').trim().toLowerCase();
-            const rName = String(r?.name || r?.studentName || '').trim().toLowerCase();
-            return (sRoll && sRoll === rRoll) || (sName && sName === rName);
-          });
-          if (studentObj) {
-            const sGrp = getStudentGroupName(studentObj);
-            if (!isGroupMatch(sGrp, targetGroupClean)) return false;
-          }
-        }
-      }
-
-      return true;
+      const matchesExam = rExamClean === targetExamClean;
+      return matchesClass && matchesExam && isResultInAllowedClass(r);
     });
 
     const targetClassData = (classes || []).find((cls) => cls && String(cls.className || '').trim().toLowerCase() === targetClassClean);
     const isClassDefinedInSchool = Boolean(targetClassData);
-    let enrolledStudents = targetClassData?.students || [];
-    if (isSpecificGroup) {
-      enrolledStudents = enrolledStudents.filter((s) => isGroupMatch(getStudentGroupName(s), targetGroupClean));
-    }
+    const enrolledStudents = targetClassData?.students || [];
 
     activeResults.forEach((result) => {
       if (!result) return;
@@ -1514,7 +1248,7 @@ const getStudentGroupName = (student) => {
     const classData = (classes || []).find((c) => c.className === student.class);
     if (!classData || !classData.groupSubjects) return [];
 
-    const studentGroup = getStudentGroupName(student) || String(student.group || '').trim();
+    const studentGroup = String(student.group || '').trim();
     let expected = [];
     if (studentGroup && classData.groupSubjects[studentGroup]) {
       expected = classData.groupSubjects[studentGroup] || [];
@@ -1714,14 +1448,9 @@ const getStudentGroupName = (student) => {
   }, [selectedExamSession, classes, rankedFilteredResults, searchSubject]);
 
   const handleReset = () => {
-    if (selectedExamSession) {
-      setSearchClass(selectedExamSession.targetClass || '');
-      setSearchGroup(selectedExamSession.targetGroup && selectedExamSession.targetGroup !== 'All' ? selectedExamSession.targetGroup : '');
-    } else {
-      setSearchClass('');
-      setSearchGroup('');
-    }
+    setSearchClass('');
     setSearchRoll('');
+    setSearchGroup('');
     setSearchSubject('');
     setSelectedStudentKey(null);
   };
@@ -2071,54 +1800,26 @@ const getStudentGroupName = (student) => {
           <!DOCTYPE html>
           <html>
           <head>
-            <title>${studentName} - Official Marksheet Print Preview</title>
+            <title>${studentName}_Official_Marksheet_PDF</title>
             <style>
-              * { box-sizing: border-box; margin: 0; padding: 0; }
-              body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: #0f172a; height: 100vh; display: flex; flex-direction: column; overflow: hidden; color: #f8fafc; }
-              .preview-toolbar { height: 56px; background: #1e293b; border-bottom: 1px solid #334155; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; flex-shrink: 0; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.15); z-index: 10; }
-              .title-box { display: flex; align-items: center; gap: 10px; }
-              .title-box h2 { font-size: 15px; font-weight: 600; color: #f1f5f9; }
-              .actions { display: flex; align-items: center; gap: 10px; }
-              .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 18px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; border: none; transition: all 0.2s; }
-              .btn-print { background: #059669; color: white; }
-              .btn-print:hover { background: #047857; }
-              .btn-save { background: #2563eb; color: white; }
-              .btn-save:hover { background: #1d4ed8; }
-              .btn-close { background: #475569; color: white; }
-              .btn-close:hover { background: #334155; }
-              .viewer-container { flex: 1; width: 100%; height: calc(100vh - 56px); background: #334155; }
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #525659; }
               iframe { width: 100%; height: 100%; border: none; }
             </style>
           </head>
           <body>
-            <div class="preview-toolbar">
-              <div class="title-box">
-                <span style="font-size: 18px;">📄</span>
-                <h2>${studentName} - Marksheet Print Preview</h2>
-              </div>
-              <div class="actions">
-                <button class="btn btn-print" onclick="doPrint()">🖨️ Print Document</button>
-                <a class="btn btn-save" href="${blobUrl}" download="${filename}" style="text-decoration:none;">💾 Save PDF</a>
-                <button class="btn btn-close" onclick="window.close()">✖ Close</button>
-              </div>
-            </div>
-            <div class="viewer-container">
-              <iframe id="pdfViewerFrame" src="${blobUrl}#toolbar=1&navpanes=0&view=FitH"></iframe>
-            </div>
+            <iframe id="pdfViewerFrame" src="${blobUrl}"></iframe>
             <script>
-              function doPrint() {
+              window.onload = function() {
                 var frame = document.getElementById('pdfViewerFrame');
-                if (frame && frame.contentWindow) {
-                  try {
-                    frame.contentWindow.focus();
-                    frame.contentWindow.print();
-                  } catch(e) {
-                    window.print();
-                  }
-                } else {
-                  window.print();
+                if (frame) {
+                  setTimeout(function() {
+                    try {
+                      frame.contentWindow.focus();
+                      frame.contentWindow.print();
+                    } catch(e) {}
+                  }, 400);
                 }
-              }
+              };
             </script>
           </body>
           </html>
@@ -2978,9 +2679,6 @@ const getStudentGroupName = (student) => {
      Render: Student List
      ───────────────────────────────────────────────────────────── */
   const renderStudentList = () => {
-    if (isInitialLoading && overviewRows.length === 0) {
-      return <TabulationSkeleton />;
-    }
     const totalColumnCount = (!readOnly && selectionMode ? 1 : 0) + 10 + visibleSubjectColumns.length;
     const activeExamTitle = selectedExamSession?.name || selectedExamSession?.title || selectedExamSession?.examName || 'Academic Result List & Tabulation Sheet';
     const mainSchoolName = schoolProfile?.schoolName || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolName') : '') || 'ScholasticBase';
@@ -3418,151 +3116,143 @@ const getStudentGroupName = (student) => {
     const subjectCount = reportCardSubjectList.length;
 
     // Pure helper function for dynamic scale calculation (prevents React Rules of Hooks error)
-    const getDynamicConfig = (count, nameLength = 0) => {
-      const calcSchoolNameFont = (baseSize) => {
-        if (nameLength > 32) return Math.min(baseSize, 14.5) + 'px';
-        if (nameLength > 24) return Math.min(baseSize, 16.5) + 'px';
-        if (nameLength > 18) return Math.min(baseSize, 18.5) + 'px';
-        return baseSize + 'px';
-      };
-
+    const getDynamicConfig = (count) => {
       if (count <= 5) {
         return {
-          cardPadding: '18px 24px',
-          schoolNameFont: calcSchoolNameFont(19),
-          headerMargin: '12px',
-          dividerMargin: '14px',
-          studentSectionMargin: '14px',
+          cardPadding: '20px 24px',
+          schoolNameFont: '24px',
+          headerMargin: '14px',
+          dividerMargin: '16px',
+          studentSectionMargin: '16px',
           infoPadding: '4px 0',
           infoLabelFont: '11.5px',
           infoValueFont: '13px',
-          photoWidth: '105px',
-          photoHeight: '125px',
+          photoWidth: '110px',
+          photoHeight: '130px',
           gradingFont: '10px',
           gradingPadding: '3px 4px',
-          tableMargin: '14px',
-          tableHeaderPadding: '8px 14px',
+          tableMargin: '16px',
+          tableHeaderPadding: '9px 14px',
           tableHeaderFont: '11.5px',
-          tableCellPadding: '8px 14px',
-          subjectFont: '13px',
-          marksFont: '14.5px',
-          highestMarkFont: '13px',
+          tableCellPadding: '9px 14px',
+          subjectFont: '13.5px',
+          marksFont: '15px',
+          highestMarkFont: '13.5px',
           badgePadding: '4px 12px',
           badgeFont: '12.5px',
-          grandTotalPadding: '9px 14px',
-          grandTotalFont: '13px',
-          summaryMargin: '20px',
-          summaryPadding: '9px',
-          summaryValueFont: '14.5px',
-          footerMarginTop: '24px',
-          signatureSpacerHeight: '40px',
+          grandTotalPadding: '10px 14px',
+          grandTotalFont: '13.5px',
+          summaryMargin: '24px',
+          summaryPadding: '10px',
+          summaryValueFont: '15px',
+          footerMarginTop: '28px',
+          signatureSpacerHeight: '44px',
           signatureLineMargin: '5px',
           signatureLabelFont: '11.5px',
         };
       } else if (count <= 8) {
         return {
-          cardPadding: '12px 18px',
-          schoolNameFont: calcSchoolNameFont(17),
+          cardPadding: '14px 18px',
+          schoolNameFont: '21px',
           headerMargin: '8px',
-          dividerMargin: '10px',
-          studentSectionMargin: '10px',
+          dividerMargin: '12px',
+          studentSectionMargin: '12px',
           infoPadding: '3px 0',
           infoLabelFont: '10.5px',
           infoValueFont: '11.5px',
-          photoWidth: '95px',
-          photoHeight: '110px',
+          photoWidth: '100px',
+          photoHeight: '115px',
           gradingFont: '9.5px',
           gradingPadding: '2px 3px',
-          tableMargin: '10px',
-          tableHeaderPadding: '6.5px 12px',
+          tableMargin: '12px',
+          tableHeaderPadding: '7px 12px',
           tableHeaderFont: '10.5px',
-          tableCellPadding: '6px 12px',
+          tableCellPadding: '6.5px 12px',
           subjectFont: '12px',
-          marksFont: '13px',
-          highestMarkFont: '12px',
+          marksFont: '13.5px',
+          highestMarkFont: '12.5px',
           badgePadding: '3px 10px',
           badgeFont: '11.5px',
-          grandTotalPadding: '7px 12px',
-          grandTotalFont: '12px',
-          summaryMargin: '16px',
-          summaryPadding: '7px',
-          summaryValueFont: '13.5px',
-          footerMarginTop: '18px',
-          signatureSpacerHeight: '34px',
+          grandTotalPadding: '8px 12px',
+          grandTotalFont: '12.5px',
+          summaryMargin: '18px',
+          summaryPadding: '8px',
+          summaryValueFont: '14px',
+          footerMarginTop: '22px',
+          signatureSpacerHeight: '38px',
           signatureLineMargin: '4px',
           signatureLabelFont: '11px',
         };
       } else if (count <= 11) {
         return {
-          cardPadding: '9px 14px',
-          schoolNameFont: calcSchoolNameFont(15),
-          headerMargin: '5px',
-          dividerMargin: '7px',
-          studentSectionMargin: '7px',
+          cardPadding: '10px 14px',
+          schoolNameFont: '18px',
+          headerMargin: '6px',
+          dividerMargin: '8px',
+          studentSectionMargin: '8px',
           infoPadding: '2px 0',
           infoLabelFont: '9.5px',
           infoValueFont: '10.5px',
-          photoWidth: '80px',
-          photoHeight: '92px',
+          photoWidth: '85px',
+          photoHeight: '98px',
           gradingFont: '8.5px',
           gradingPadding: '1.5px 2px',
-          tableMargin: '7px',
+          tableMargin: '8px',
           tableHeaderPadding: '5px 10px',
           tableHeaderFont: '9.5px',
-          tableCellPadding: '4px 10px',
+          tableCellPadding: '4.5px 10px',
           subjectFont: '11px',
-          marksFont: '11.5px',
-          highestMarkFont: '11px',
+          marksFont: '12px',
+          highestMarkFont: '11.5px',
           badgePadding: '2px 8px',
           badgeFont: '10.5px',
-          grandTotalPadding: '5px 10px',
-          grandTotalFont: '11px',
-          summaryMargin: '12px',
+          grandTotalPadding: '6px 10px',
+          grandTotalFont: '11.5px',
+          summaryMargin: '14px',
           summaryPadding: '5px',
-          summaryValueFont: '12px',
-          footerMarginTop: '14px',
-          signatureSpacerHeight: '30px',
+          summaryValueFont: '12.5px',
+          footerMarginTop: '16px',
+          signatureSpacerHeight: '34px',
           signatureLineMargin: '3px',
           signatureLabelFont: '10px',
         };
       } else {
         return {
-          cardPadding: '5px 10px',
-          schoolNameFont: calcSchoolNameFont(13.5),
-          headerMargin: '3px',
-          dividerMargin: '4px',
-          studentSectionMargin: '4px',
+          cardPadding: '6px 10px',
+          schoolNameFont: '16px',
+          headerMargin: '4px',
+          dividerMargin: '5px',
+          studentSectionMargin: '5px',
           infoPadding: '1px 0',
           infoLabelFont: '8.5px',
           infoValueFont: '9.5px',
-          photoWidth: '70px',
-          photoHeight: '80px',
+          photoWidth: '75px',
+          photoHeight: '85px',
           gradingFont: '7.5px',
           gradingPadding: '1px 2px',
-          tableMargin: '5px',
-          tableHeaderPadding: '3px 8px',
+          tableMargin: '6px',
+          tableHeaderPadding: '3.5px 8px',
           tableHeaderFont: '9px',
-          tableCellPadding: '2.5px 8px',
-          subjectFont: '9.5px',
-          marksFont: '10.5px',
-          highestMarkFont: '10px',
+          tableCellPadding: '3px 8px',
+          subjectFont: '10px',
+          marksFont: '11px',
+          highestMarkFont: '10.5px',
           badgePadding: '1px 6px',
           badgeFont: '9.5px',
-          grandTotalPadding: '3.5px 8px',
-          grandTotalFont: '10px',
-          summaryMargin: '8px',
-          summaryPadding: '3px',
-          summaryValueFont: '11px',
-          footerMarginTop: '10px',
-          signatureSpacerHeight: '24px',
+          grandTotalPadding: '4px 8px',
+          grandTotalFont: '10.5px',
+          summaryMargin: '10px',
+          summaryPadding: '4px',
+          summaryValueFont: '11.5px',
+          footerMarginTop: '12px',
+          signatureSpacerHeight: '28px',
           signatureLineMargin: '2px',
           signatureLabelFont: '9.5px',
         };
       }
     };
 
-    const activeSchoolNameForCalc = String(getSchoolNameByClass(selectedStudent.class, schoolProfile) || schoolProfile?.schoolName || '').trim();
-    const dynamicConfig = getDynamicConfig(subjectCount, activeSchoolNameForCalc.length);
+    const dynamicConfig = getDynamicConfig(subjectCount);
 
     const studentInfoRows = [
       { label: 'Student Name', value: selectedStudent.name },
@@ -3894,7 +3584,7 @@ const getStudentGroupName = (student) => {
               >
                 {/* Header Section — Centered */}
                 <div className="transcript-header-section" style={{ textAlign: 'center', marginBottom: dynamicConfig.headerMargin }}>
-                  <h1 className="transcript-school-name" style={{ margin: 0, fontSize: dynamicConfig.schoolNameFont, lineHeight: 1.2, fontWeight: '900', color: '#1e3a8a', fontFamily: "'Times New Roman', Georgia, 'Merriweather', serif", textTransform: 'uppercase', letterSpacing: '0.4px', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
+                  <h1 className="transcript-school-name" style={{ margin: 0, fontSize: dynamicConfig.schoolNameFont, fontWeight: '900', color: '#1e3a8a', fontFamily: "'Times New Roman', Georgia, 'Merriweather', serif", textTransform: 'uppercase', letterSpacing: '0.5px', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
                     {getSchoolNameByClass(selectedStudent.class, schoolProfile) || schoolProfile?.schoolName}
                   </h1>
                   {(schoolProfile?.location || window.localStorage.getItem('schoolLocation')) && (
@@ -4236,15 +3926,20 @@ const getStudentGroupName = (student) => {
       <ConfigureExamModal
         classes={classes}
         onClose={() => setShowConfigModal(false)}
-        onSave={(newExam) => {
+        onSave={async (newExam) => {
           const createdExam = { ...newExam, key: newExam.examId };
+          try {
+            await ensureFirebaseAuth();
+            await saveExamSession(newExam, activeSchoolId);
+          } catch (err) {
+            console.warn('Firestore write warning (exam configured locally):', err?.message || err);
+          }
 
-          // 1. Instant optimistic update
-          let nextExams = [];
           setExamSessions((prev) => {
-            nextExams = [...prev.filter((e) => (e.examId || e.id || e.key) !== newExam.examId), createdExam];
-            saveStoredExamSessions(nextExams, activeSchoolId);
-            return nextExams;
+            const next = [...prev.filter((e) => (e.examId || e.id || e.key) !== newExam.examId), createdExam];
+            saveStoredExamSessions(next, activeSchoolId);
+            saveTeacherPanelData({ examSessions: next }, activeSchoolId).catch(() => { });
+            return next;
           });
 
           setDeletedExamKeys((prev) => {
@@ -4263,21 +3958,6 @@ const getStudentGroupName = (student) => {
           setSelectedExamSession(createdExam);
           showAlert('Exam Session configured successfully!', 'Success', 'success');
           setShowConfigModal(false);
-
-          // 2. Background cloud persistence
-          (async () => {
-            try {
-              await ensureFirebaseAuth();
-              await saveExamSession(newExam, activeSchoolId);
-            } catch (err) {
-              console.warn('Firestore write warning (exam configured locally):', err?.message || err);
-            }
-            try {
-              await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId);
-            } catch (err) {
-              console.warn('Teacher panel examSessions sync warning:', err);
-            }
-          })();
         }}
       />
     );
@@ -4315,35 +3995,25 @@ const getStudentGroupName = (student) => {
       subjectRules: activeRules,
     };
 
-    let nextExams = [];
+    try {
+      await ensureFirebaseAuth();
+      await saveExamSession(newExam, activeSchoolId);
+    } catch (err) {
+      console.warn('Firestore write warning:', err);
+    }
+
     setExamSessions((prev) => {
-      nextExams = [...prev.filter((e) => (e.examId || e.id || e.key) !== newExam.examId), newExam];
-      saveStoredExamSessions(nextExams, activeSchoolId);
-      return nextExams;
+      const next = [...prev.filter((e) => (e.examId || e.id || e.key) !== newExam.examId), newExam];
+      saveStoredExamSessions(next, activeSchoolId);
+      saveTeacherPanelData({ examSessions: next }, activeSchoolId).catch(() => { });
+      return next;
     });
 
     setSelectedExamSession(newExam);
     showAlert(`Standard exam configuration "${examName}" created for ${targetClass}!`, 'Exam Configured', 'success');
-
-    (async () => {
-      try {
-        await ensureFirebaseAuth();
-        await saveExamSession(newExam, activeSchoolId);
-      } catch (err) {
-        console.warn('Firestore write warning:', err);
-      }
-      try {
-        await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId);
-      } catch (err) {
-        console.warn('Teacher panel examSessions sync warning:', err);
-      }
-    })();
   };
 
   const renderExamDirectory = () => {
-    if (isInitialLoading && examsWithResults.length === 0) {
-      return <ExamDirectorySkeleton />;
-    }
     const totalExamsCount = examsWithResults.length;
     const allEnrolledStudentsWithResults = new Set();
     allResults.forEach((r) => {
@@ -4563,7 +4233,7 @@ const getStudentGroupName = (student) => {
 
               const branchStudentSet = new Set();
               branchExams.forEach((exam) => {
-                const enrolledRes = getEnrolledResultsForExamCard(exam.examId, exam.targetClass, exam.targetGroup);
+                const enrolledRes = getEnrolledResultsForExamCard(exam.examId, exam.targetClass);
                 enrolledRes.forEach((r) => branchStudentSet.add(`${r.class}-${r.roll}-${r.name || r.studentName}`));
               });
 
@@ -4603,24 +4273,18 @@ const getStudentGroupName = (student) => {
                   ) : (
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '18px' }}>
                       {branchExams.map((exam) => {
-                        const resultsForExam = getEnrolledResultsForExamCard(exam.examId, exam.targetClass, exam.targetGroup);
+                        const resultsForExam = getEnrolledResultsForExamCard(exam.examId, exam.targetClass);
                         const uniqueStudents = new Set(resultsForExam.map((r) => `${r.class}-${r.roll}-${r.name || r.studentName}`));
                         const evaluatedSubjects = [...new Set(resultsForExam.map((r) => r.subject))];
 
-                        // Determine class enrolled total from classes prop (filtered by targetGroup if specific)
+                        // Determine class enrolled total from classes prop
                         const classData = (classes || []).find((c) => c && c.className === exam.targetClass);
-                        const examTargetGroupClean = String(exam.targetGroup || '').trim().toLowerCase();
-                        const isCardGroupSpecific = examTargetGroupClean && examTargetGroupClean !== 'all' && examTargetGroupClean !== 'general';
-                        const enrolledStudentsInGroup = (classData?.students || []).filter((s) => {
-                          if (!isCardGroupSpecific) return true;
-                          return isGroupMatch(getStudentGroupName(s), examTargetGroupClean);
-                        });
-                        const enrolledTotal = enrolledStudentsInGroup.length || (isCardGroupSpecific ? 0 : uniqueStudents.size) || 0;
+                        const enrolledTotal = classData?.students?.length || uniqueStudents.size || 0;
                         const evalPercent = enrolledTotal > 0 ? Math.min(100, Math.round((uniqueStudents.size / enrolledTotal) * 100)) : 0;
 
                         return (
                           <div
-                            key={`${exam.examId}-${exam.targetClass}-${exam.targetGroup || 'all'}-${exam.name || ''}`}
+                            key={`${exam.examId}-${exam.targetClass}`}
                             onClick={() => setSelectedExamSession(exam)}
                             className="erv-exam-card"
                           >
@@ -4631,7 +4295,7 @@ const getStudentGroupName = (student) => {
                                   color: branch.color,
                                   border: `1px solid ${branch.color}35`,
                                 }}>
-                                  {exam.targetClass} • {exam.targetGroup || 'General'}
+                                  {exam.targetClass}
                                 </span>
 
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -4760,7 +4424,7 @@ const getStudentGroupName = (student) => {
                         <td style={{ padding: '12px 16px', fontSize: '13.5px', fontWeight: '700', color: '#1e293b' }}>{exam.name}</td>
                         <td style={{ padding: '12px 16px', fontSize: '13px', fontWeight: '600', color: '#475569' }}>
                           <span style={{ background: '#f1f5f9', padding: '3px 8px', borderRadius: '6px', fontWeight: '700' }}>
-                            {exam.targetClass}{exam.targetGroup && exam.targetGroup !== 'All' ? ` (${exam.targetGroup})` : ''}
+                            {exam.targetClass}
                           </span>
                         </td>
                         <td style={{ padding: '12px 16px', fontSize: '12px', color: '#64748b' }}>
@@ -5168,7 +4832,7 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
   const { showAlert } = useAlert();
   const [selectedBranch, setSelectedBranch] = useState('primary');
   const [name, setName] = useState('');
-  const [targetGroup, setTargetGroup] = useState('');
+  const [targetGroup, setTargetGroup] = useState('All');
   const [customSubjects, setCustomSubjects] = useState([]);
   const [newSubjectInput, setNewSubjectInput] = useState('');
 
@@ -5196,43 +4860,20 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
   }, [classes, targetClass]);
 
   const availableGroups = useMemo(() => {
+    if (!classObj) return [];
     const grpSet = new Set();
-    if (classObj) {
-      if (Array.isArray(classObj.groups) && classObj.groups.length > 0) {
-        classObj.groups.forEach(g => {
-          if (!g) return;
-          const name = (typeof g === 'object' && g !== null ? (g.name || g.id || '') : String(g || '')).trim();
-          if (name && name.toLowerCase() !== 'all') grpSet.add(name);
-        });
-      }
-      if (classObj.groupSubjects) {
-        Object.keys(classObj.groupSubjects).forEach(g => {
-          const name = String(g || '').trim();
-          if (name && name.toLowerCase() !== 'all') grpSet.add(name);
-        });
-      }
-      if (Array.isArray(classObj.students)) {
-        classObj.students.forEach(s => {
-          const sGrp = getStudentGroupName(s);
-          if (sGrp && sGrp.toLowerCase() !== 'all') grpSet.add(sGrp);
-        });
-      }
+    if (Array.isArray(classObj.groups) && classObj.groups.length > 0) {
+      classObj.groups.forEach(g => g && grpSet.add(String(g).trim()));
     }
-    const branch = selectedBranch || getBranchKeyByClass(targetClass);
-    if (grpSet.size === 0 && (branch === 'high-school' || branch === 'college')) {
-      grpSet.add('Science');
-      grpSet.add('Business Studies');
-      grpSet.add('Humanities');
-    }
-    if (grpSet.size === 0) {
-      grpSet.add('General');
+    if (classObj.groupSubjects) {
+      Object.keys(classObj.groupSubjects).forEach(g => g && grpSet.add(String(g).trim()));
     }
     return Array.from(grpSet);
-  }, [classObj, targetClass, selectedBranch]);
+  }, [classObj]);
 
   useEffect(() => {
     if (availableGroups.length > 0) {
-      if (!targetGroup || !availableGroups.includes(targetGroup)) {
+      if (!targetGroup || (targetGroup !== 'All' && !availableGroups.includes(targetGroup))) {
         setTargetGroup(availableGroups[0]);
       }
     } else {
@@ -5364,10 +5005,6 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
       showAlert('Please select a target class.', 'Validation Error', 'warning');
       return;
     }
-    if (!targetGroup || !targetGroup.trim() || targetGroup === 'All') {
-      showAlert('Please select a specific academic group (e.g., Science, Business Studies, Humanities, or General) for this exam session.', 'Group Required', 'warning');
-      return;
-    }
 
     const isPrimaryBranch = selectedBranch === 'primary';
     const activeRules = {};
@@ -5406,8 +5043,7 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
         .replace(/^-+|-+$/g, '');
     };
 
-    const uniqueSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
-    const examId = `${sanitizeForId(name)}-${selectedBranch}-${sanitizeForId(targetClass)}${targetGroup ? `-${sanitizeForId(targetGroup)}` : ''}-${uniqueSuffix}`;
+    const examId = `${sanitizeForId(name)}-${selectedBranch}-${sanitizeForId(targetClass)}${targetGroup ? `-${sanitizeForId(targetGroup)}` : ''}`;
 
     onSave({
       examId,
@@ -5416,7 +5052,6 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
       targetClass,
       targetGroup: targetGroup || 'General',
       subjectRules: activeRules,
-      createdAt: Date.now(),
     });
   };
 
@@ -5477,18 +5112,20 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
 
           {/* Group / Track Selection */}
           <div className="tp-form-group" style={{ marginTop: '16px' }}>
-            <label className="tp-form-label">Academic Group / Track * (Required)</label>
+            <label className="tp-form-label">Target Group / Section *</label>
             <select
               className="tp-form-input"
               value={targetGroup}
               onChange={e => setTargetGroup(e.target.value)}
-              style={{ width: '100%', borderColor: '#8b5cf6', fontWeight: '600' }}
-              required
+              style={{ width: '100%' }}
             >
               {availableGroups.length > 0 ? (
-                availableGroups.map(grp => (
-                  <option key={grp} value={grp}>{grp}</option>
-                ))
+                <>
+                  <option value="All">All Groups (Combined)</option>
+                  {availableGroups.map(grp => (
+                    <option key={grp} value={grp}>{grp}</option>
+                  ))}
+                </>
               ) : (
                 <option value="General">General</option>
               )}

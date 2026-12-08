@@ -2,15 +2,14 @@ import { useEffect, useState, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import useFormFields from '../hooks/useFormFields.js';
-import schoolHallway from '../school_hallway.png';
-import defaultLogo from '../greenfield_logo.png';
+import schoolHallway from '../school_hallway.webp';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import { MotivationalQuote } from './MotivationalQuote.jsx';
 import SafeImage from './SafeImage.jsx';
 import ScholasticBaseLogo from './ScholasticBaseLogo.jsx';
 import StudentBagAnimation from './StudentBagAnimation.jsx';
-import { getUserAccount, getUserAccountFresh } from '../firebase/firestoreSchema.js';
+import { getUserAccount, getUserAccountFresh } from '../api/dataSchema.js';
 import { getAllStudents, getAllTeachers, readStorage, LOCAL_STORAGE_KEYS } from '../utils/schoolData.js';
 
 // Helper to map account role info to login screen mode ('student' | 'teacher' | 'classTeacher' | 'admin' | 'principal')

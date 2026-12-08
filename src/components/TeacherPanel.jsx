@@ -2,15 +2,15 @@ import { useState, useEffect, useRef, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
-import schoolSilhouette from '../school_silhouette.png';
+import schoolSilhouette from '../school_silhouette.webp';
 import ExamResultView from './ExamResultView.jsx';
 import ResultEntry from './ResultEntry.jsx';
 import SchoolRoutineManager, { TeacherRoutineReadOnly } from './RoutineView.jsx';
-import { getTeacherPanelData, saveTeacherPanelData, subscribeToTeacherPanelData, saveClassRecord, purgeResultsForStudents, saveStudentProfile } from '../firebase/firestoreSchema.js';
-import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore } from '../firebase/groupSubjects.js';
+import { getTeacherPanelData, saveTeacherPanelData, subscribeToTeacherPanelData, saveClassRecord, purgeResultsForStudents, saveStudentProfile } from '../api/dataSchema.js';
+import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore } from '../api/groupSubjects.js';
 import { getBranchKeyByClass, extractClassNumber, getResolvedBranches, getActiveBranchKeys, filterClassesByBranch, SCHOOL_BRANCHES, sortClasses } from '../utils/schoolResolver.js';
 import { useViewMode } from '../context/ViewModeContext.jsx';
-import { notifySchoolDataChanged, deleteStudentGlobally, deleteTeacherGlobally } from '../utils/schoolData.js';
+import { notifySchoolDataChanged } from '../utils/schoolData.js';
 import FeeManagementSystem from './FeeManagementSystem.jsx';
 import { useAlert } from '../hooks/useAlert.js';
 import NotificationBell from './NotificationBell.jsx';
@@ -20,7 +20,6 @@ import SectionErrorBoundary from './SectionErrorBoundary.jsx';
 import { convertToWebP } from '../utils/imageOptimizer.js';
 import AddNoticeModal from './AddNoticeModal.jsx';
 import { getNotices, canUserAccessNotice, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles, canUserPostNotice } from '../utils/noticeStorage.js';
-import { BaseSkeleton, CardSkeleton, TableSkeleton } from './SkeletonLoader.jsx';
 
 /* ──────────────────────────────────────────
    SVG Icon Components
@@ -240,12 +239,6 @@ const TEACHERS_STORAGE_KEY = 'teacherPanelTeachers';
 const GROUP_SUBJECTS_STORAGE_KEY = 'teacherPanelGroupSubjects';
 const TEACHER_ROUTINES_STORAGE_KEY = 'teacherPanelTeacherRoutines';
 const ROUTINE_TIME_SLOTS_STORAGE_KEY = 'teacherPanelRoutineTimeSlots';
-const ROUTINE_TIFFIN_CONFIG_STORAGE_KEY = 'teacherPanelTiffinConfig';
-const DEFAULT_TIFFIN_CONFIG = {
-  enabled: true,
-  time: '১২:৫০-১:৩০',
-  afterPeriod: 5,
-};
 const getActiveSchoolId = () => {
   if (typeof window === 'undefined') return '';
   try {
@@ -2832,8 +2825,6 @@ function DetailContent({
   onSaveClassRoutine,
   timeSlots = [],
   onSaveTimeSlots,
-  tiffinConfig = DEFAULT_TIFFIN_CONFIG,
-  onSaveTiffinConfig,
 }) {
   const { user } = useAuth();
   const { schoolProfile } = useSchoolProfile();
@@ -3236,8 +3227,6 @@ function DetailContent({
           readOnly={isReadOnly}
           timeSlots={safeTimeSlots}
           onSaveTimeSlots={onSaveTimeSlots}
-          tiffinConfig={tiffinConfig}
-          onSaveTiffinConfig={onSaveTiffinConfig}
         />
       </SectionErrorBoundary>
     );
@@ -3304,10 +3293,6 @@ export default function TeacherPanel() {
     ])
   );
 
-  const [tiffinConfig, setTiffinConfig] = useState(() =>
-    readStoredData(ROUTINE_TIFFIN_CONFIG_STORAGE_KEY, DEFAULT_TIFFIN_CONFIG, activeSchoolId) || DEFAULT_TIFFIN_CONFIG
-  );
-
   const isRemoteUpdate = useRef(false);
   const skipSyncRef = useRef(false);
 
@@ -3345,11 +3330,6 @@ export default function TeacherPanel() {
         if (Array.isArray(remoteData?.timeSlots)) {
           setTimeSlots(remoteData.timeSlots);
           writeStoredData(ROUTINE_TIME_SLOTS_STORAGE_KEY, remoteData.timeSlots, activeSchoolId);
-        }
-
-        if (remoteData?.tiffinConfig && typeof remoteData.tiffinConfig === 'object') {
-          setTiffinConfig(remoteData.tiffinConfig);
-          writeStoredData(ROUTINE_TIFFIN_CONFIG_STORAGE_KEY, remoteData.tiffinConfig, activeSchoolId);
         }
       }
       setHasLoadedRemoteData(true);
@@ -3394,10 +3374,6 @@ export default function TeacherPanel() {
   }, [timeSlots, activeSchoolId]);
 
   useEffect(() => {
-    writeStoredData(ROUTINE_TIFFIN_CONFIG_STORAGE_KEY, tiffinConfig, activeSchoolId);
-  }, [tiffinConfig, activeSchoolId]);
-
-  useEffect(() => {
     if (!hasLoadedRemoteData) return;
     if (isRemoteUpdate.current) {
       isRemoteUpdate.current = false;
@@ -3410,23 +3386,25 @@ export default function TeacherPanel() {
     // Guard: never auto-save an empty state to Firestore — it would wipe real data.
     if (classes.length === 0 && teachers.length === 0) return;
 
-    saveTeacherPanelDataToFirestore({ classes, teachers, teacherRoutines, timeSlots, tiffinConfig }, activeSchoolId).catch((err) => {
+    saveTeacherPanelDataToFirestore({ classes, teachers, teacherRoutines, timeSlots }, activeSchoolId).catch((err) => {
       console.warn('Could not save teacher panel data to Firestore. Local cache was updated.', err);
     });
-  }, [classes, teachers, teacherRoutines, timeSlots, tiffinConfig, hasLoadedRemoteData, activeSchoolId]);
+  }, [classes, teachers, teacherRoutines, timeSlots, hasLoadedRemoteData, activeSchoolId]);
 
   useEffect(() => {
     let active = true;
 
     const syncGroupSubjects = async () => {
-      const remoteSubjects = await loadGroupSubjectsFromFirestore();
+      const remoteSubjects = await loadGroupSubjectsFromFirestore(activeSchoolId);
       if (!active || !remoteSubjects || Object.keys(remoteSubjects).length === 0) return;
 
       skipSyncRef.current = true;
       setClasses(prev => prev.map((cls, idx) => {
         const mergedGroupSubjects = { ...(cls.groupSubjects || {}) };
         Object.values(remoteSubjects).forEach((entry) => {
-          if (Number(entry?.classIdx) !== idx) return;
+          const matchesIdx = Number(entry?.classIdx) === idx;
+          const matchesId = cls?.classId && entry?.classId && String(entry.classId) === String(cls.classId);
+          if (!matchesIdx && !matchesId) return;
           if (!entry?.groupName) return;
           mergedGroupSubjects[entry.groupName] = Array.isArray(entry.subjects) ? entry.subjects : [];
         });
@@ -3498,26 +3476,10 @@ export default function TeacherPanel() {
     }));
   };
 
-  const handleDeleteTeachers = async (emails) => {
+  const handleDeleteTeachers = (emails) => {
     if (isReadOnly) return;
-    const emailList = Array.isArray(emails) ? emails : [emails];
-    const emailSet = new Set(emailList);
-    const nextTeachers = teachers.filter(t => !emailSet.has(t.email));
-
-    setTeachers(nextTeachers);
-    writeStoredData(TEACHERS_STORAGE_KEY, nextTeachers, activeSchoolId);
-    deleteTeacherGlobally(emailList, activeSchoolId);
-
-    try {
-      await saveTeacherPanelDataToFirestore({
-        classes,
-        teachers: nextTeachers,
-        teacherRoutines,
-        timeSlots,
-      }, activeSchoolId);
-    } catch (err) {
-      console.warn('Could not sync deleted teachers to Firestore:', err);
-    }
+    const emailSet = new Set(emails);
+    setTeachers(prev => prev.filter(t => !emailSet.has(t.email)));
   };
 
   const handleAddStudent = async (classIdx, student, groupName) => {
@@ -3711,13 +3673,20 @@ export default function TeacherPanel() {
     }
 
     try {
-      await saveGroupSubjectsToFirestore({ classIdx, groupName, subjects: normalizedSubjects }, activeSchoolId);
+      const targetCls = classes[classIdx];
+      await saveGroupSubjectsToFirestore({
+        classId: targetCls?.classId || targetCls?.classNum || classIdx,
+        className: targetCls?.className || '',
+        classIdx,
+        groupName,
+        subjects: normalizedSubjects,
+      }, activeSchoolId);
     } catch (e) {
       // Local storage already keeps subjects available after refresh.
     }
   };
 
-  const handleDeleteStudents = async (classIdx, ids) => {
+  const handleDeleteStudents = (classIdx, ids) => {
     if (!canModifyClass(classIdx)) return;
     const idSet = new Set(ids);
     const targetClass = classes[classIdx];
@@ -3725,33 +3694,18 @@ export default function TeacherPanel() {
       .filter((s) => idSet.has(s.id))
       .map((s) => ({ ...s, class: targetClass?.className || s.class }));
 
-    const nextClasses = classes.map((cls, i) => {
+    setClasses(prev => prev.map((cls, i) => {
       if (i !== classIdx) return cls;
       const remaining = (cls.students || [])
         .filter(s => !idSet.has(s.id))
         .map((s, j) => ({ ...s, roll: String(j + 1).padStart(2, '0') }));
       return { ...cls, students: remaining };
-    });
-
-    setClasses(nextClasses);
-    writeStoredData(CLASSES_STORAGE_KEY, nextClasses, activeSchoolId);
-    deleteStudentGlobally(Array.from(idSet), activeSchoolId);
+    }));
 
     if (deletedStudentObjects.length > 0) {
       purgeResultsForStudents(deletedStudentObjects, activeSchoolId).catch((err) => {
         console.warn('Could not purge student results from Firestore:', err);
       });
-    }
-
-    try {
-      await saveTeacherPanelDataToFirestore({
-        classes: nextClasses,
-        teachers,
-        teacherRoutines,
-        timeSlots,
-      }, activeSchoolId);
-    } catch (err) {
-      console.warn('Could not sync deleted students to Firestore:', err);
     }
   };
 
@@ -3854,8 +3808,6 @@ export default function TeacherPanel() {
     writeStoredData(TEACHERS_STORAGE_KEY, nextTeachers, activeSchoolId);
 
     if (deletedStudentObjects.length > 0) {
-      const studentIds = deletedStudentObjects.map(s => s?.id || s?.userId).filter(Boolean);
-      deleteStudentGlobally(studentIds, activeSchoolId);
       purgeResultsForStudents(deletedStudentObjects, activeSchoolId).catch(() => { });
     }
 
@@ -3871,7 +3823,7 @@ export default function TeacherPanel() {
         teachers: nextTeachers,
         teacherRoutines,
         timeSlots
-      }, activeSchoolId);
+      });
     } catch (err) {
       console.error('Failed to save deleted classes to Firestore:', err);
     }
@@ -4071,14 +4023,12 @@ export default function TeacherPanel() {
   const rawPhoneCandidate = selectedProfileDetails?.phone || user?.phone || user?.phoneNumber || user?.adminPhone || activeUser?.phone || resolvedAdminDetails?.phone || '';
   const displayPhone = (typeof rawPhoneCandidate === 'string' && rawPhoneCandidate.trim()) ? rawPhoneCandidate.trim() : (profileRoleRaw === 'teacher' ? 'Not provided' : null);
 
-  const isSuperAdmin = !!user?.isSuperAdmin;
-
   // Subject / Class / Organization display
   const assignedSubjectOrClass = profileRoleRaw === 'teacher'
     ? (selectedProfileDetails?.subject || 'General')
     : profileRoleRaw === 'student'
       ? (selectedProfileDetails?.className ? `Class ${selectedProfileDetails.className}` : 'Not assigned')
-      : (isSuperAdmin ? 'Super Admin' : (profileRoleRaw === 'admin' ? 'Administrator' : (selectedProfile?.role ? (selectedProfile.role.charAt(0).toUpperCase() + selectedProfile.role.slice(1)) : 'Admin')));
+      : (schoolProfile?.schoolName || 'PROGGA School');
 
   const avatarPic = selectedProfileDetails?.profilePic || user?.profilePic || user?.photo || user?.photoURL || (profileRoleRaw === 'admin' ? schoolProfile?.logo : null);
 
@@ -4092,6 +4042,7 @@ export default function TeacherPanel() {
 
   const currentTeacherEmail = currentTeacherProfile?.email || '';
   const isTeacherRole = selectedProfile.role === 'teacher';
+  const isSuperAdmin = !!user?.isSuperAdmin;
   const isClassTeacherAccess = !isSuperAdmin && isTeacherRole && activeUser?.accessMode === 'classTeacher';
   const isReadOnly = !isSuperAdmin && isTeacherRole && activeUser?.accessMode === 'readOnly';
 
@@ -4435,8 +4386,6 @@ export default function TeacherPanel() {
               onSaveClassRoutine={handleSaveClassRoutine}
               timeSlots={timeSlots}
               onSaveTimeSlots={setTimeSlots}
-              tiffinConfig={tiffinConfig}
-              onSaveTiffinConfig={setTiffinConfig}
             />
           </>
         )}
@@ -4484,9 +4433,7 @@ export default function TeacherPanel() {
                     <KPIClassIcon />
                   </div>
                   <div className="tp-kpi-content">
-                    <span className="tp-kpi-num">
-                      {hasLoadedRemoteData ? classes.length : <BaseSkeleton width="36px" height="24px" />}
-                    </span>
+                    <span className="tp-kpi-num">{classes.length}</span>
                     <span className="tp-kpi-label">Active Classes</span>
                   </div>
                 </button>
@@ -4501,9 +4448,7 @@ export default function TeacherPanel() {
                     <KPIStudentIcon />
                   </div>
                   <div className="tp-kpi-content">
-                    <span className="tp-kpi-num">
-                      {hasLoadedRemoteData ? studentRecords.length : <BaseSkeleton width="36px" height="24px" />}
-                    </span>
+                    <span className="tp-kpi-num">{studentRecords.length}</span>
                     <span className="tp-kpi-label">Total Students</span>
                   </div>
                 </button>
@@ -4518,9 +4463,7 @@ export default function TeacherPanel() {
                     <KPITeacherIcon />
                   </div>
                   <div className="tp-kpi-content">
-                    <span className="tp-kpi-num">
-                      {hasLoadedRemoteData ? teachers.length : <BaseSkeleton width="36px" height="24px" />}
-                    </span>
+                    <span className="tp-kpi-num">{teachers.length}</span>
                     <span className="tp-kpi-label">Faculty Members</span>
                   </div>
                 </button>

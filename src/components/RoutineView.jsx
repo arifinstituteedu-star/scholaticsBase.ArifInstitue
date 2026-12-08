@@ -1,11 +1,9 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
-import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
-import SafeImage from './SafeImage.jsx';
 import useTranslation from '../hooks/useTranslation.js';
 import useConfirm from '../hooks/useConfirm.js';
 import useAlert from '../hooks/useAlert.js';
-import { saveTeacherPanelData } from '../firebase/firestoreSchema.js';
+import { saveTeacherPanelData } from '../api/dataSchema.js';
 import { sortClasses } from '../utils/schoolResolver.js';
 
 // ==========================================
@@ -30,8 +28,6 @@ const TOKENS = {
 // Shared scoped styles
 // ==========================================
 const ROUTINE_STYLES = `
-@import url('https://fonts.googleapis.com/css2?family=Tiro+Bangla:ital@0;1&family=Hind+Siliguri:wght@400;500;600;700&display=swap');
-
 .routine-root, .routine-root * { font-family: 'Hind Siliguri', 'Noto Sans Bengali', sans-serif; box-sizing: border-box; }
 .routine-display { font-family: 'Tiro Bangla', 'Noto Serif Bengali', serif; }
 
@@ -62,300 +58,40 @@ const ROUTINE_STYLES = `
 
 @media (max-width: 768px) {
   .routine-main-container { padding: 10px !important; min-height: 100vh !important; min-height: 100dvh !important; display: flex !important; flex-direction: column !important; }
-  .routine-header { flex-direction: column; align-items: stretch !important; gap: 14px; padding: 16px !important; }
+  .routine-header { flex-direction: column; align-items: flex-start !important; gap: 14px; padding: 16px !important; }
   .routine-header h2 { font-size: 21px !important; }
-  .routine-header-actions { flex-direction: column !important; align-items: stretch !important; width: 100% !important; gap: 10px !important; }
-  .routine-header-actions .routine-toolbtn { width: 100% !important; text-align: center !important; justify-content: center !important; }
-  .routine-tab-container { width: 100% !important; justify-content: space-between; }
-  .routine-tab { flex: 1; text-align: center; padding: 9px 8px !important; font-size: 12.5px !important; white-space: nowrap; }
+  .routine-tab-container { width: 100%; justify-content: space-between; }
+  .routine-tab { flex: 1; text-align: center; padding: 9px 10px !important; font-size: 13px !important; }
   .routine-fade { width: 100%; }
   .routine-selector-row { flex-direction: column; align-items: flex-start !important; gap: 8px; }
   .routine-selector-row select { width: 100%; }
-  .routine-table-container { width: 100% !important; max-width: 100% !important; overflow-x: auto !important; -webkit-overflow-scrolling: touch !important; }
   .routine-table-container table { font-size: 11.5px !important; min-width: 640px !important; }
   .routine-table-container th, .routine-table-container td { padding: 5px 3px !important; }
   .routine-table-container input { font-size: 11.5px !important; }
 }
 
 @media print {
-  @page {
-    size: A4 landscape !important;
-    margin: 5mm 7mm !important;
-  }
+  @page { size: A4 landscape; margin: 10mm; }
 
-  *, *::before, *::after {
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-    color-adjust: exact !important;
-    box-sizing: border-box !important;
-  }
+  * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; }
 
-  html, body {
-    width: 100% !important;
-    height: auto !important;
-    background: #ffffff !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    overflow: visible !important;
-  }
+  body { background: #fff !important; }
+  .routine-print-hide { display: none !important; }
 
-  /* Reset outer shell containers to prevent height spill & unwanted top offsets */
-  #root,
-  .tp-layout,
-  .tp-main,
-  .tp-content-area,
-  .routine-root,
-  .routine-main-container {
-    padding: 0 !important;
-    margin: 0 !important;
-    border: none !important;
-    box-shadow: none !important;
-    background: #ffffff !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    min-height: 0 !important;
-    height: auto !important;
-    display: block !important;
-    position: static !important;
-  }
+  .routine-main-container { background: #fff !important; padding: 0 !important; margin: 0 !important; max-width: 100% !important; min-height: 0 !important; }
 
-  /* Completely hide all screen elements */
-  header:not(.print-header),
-  nav,
-  aside,
-  .tp-sidebar,
-  .tp-header,
-  .tp-nav,
-  .tp-tabs,
-  .tp-header-user,
-  .tp-breadcrumbs,
-  .routine-header,
-  .routine-screen-card,
-  .routine-toolbtn,
-  .routine-backbtn,
-  .routine-print-hide,
-  .routine-tab-container,
-  .routine-selector-row,
-  .no-print {
-    display: none !important;
-    visibility: hidden !important;
-    height: 0 !important;
-    width: 0 !important;
-    overflow: hidden !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
+  .routine-header { background: #fff !important; box-shadow: none !important; border-radius: 0 !important; border-bottom: 2px solid ${TOKENS.indigo} !important; padding: 0 0 10px 0 !important; margin-bottom: 14px !important; }
+  .routine-header h2, .routine-header div { color: ${TOKENS.ink} !important; }
 
-  /* Target routine container at 0, 0 position of Page 1 */
-  .printable-area,
-  .routine-printable-area {
-    visibility: visible !important;
-    display: block !important;
-    position: absolute !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    margin: 0 auto !important;
-    padding: 0 !important;
-    page-break-before: avoid !important;
-    break-before: avoid !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-    page-break-after: avoid !important;
-    break-after: avoid !important;
-    background: #ffffff !important;
-    z-index: 99999 !important;
-  }
+  .routine-print-only-hide { display: none !important; }
 
-  .routine-print-header {
-    display: block !important;
-    visibility: visible !important;
-    width: 100% !important;
-    margin-bottom: 4px !important;
-  }
-
-  .routine-print-footer {
-    display: block !important;
-    visibility: visible !important;
-    width: 100% !important;
-    margin-top: 36px !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-    page-break-before: avoid !important;
-    break-before: avoid !important;
-  }
-
-  .routine-table-container {
-    box-shadow: none !important;
-    padding: 0 !important;
-    margin: 0 0 4px 0 !important;
-    border: 1.5px solid #1E2A4A !important;
-    border-radius: 4px !important;
-    overflow: visible !important;
-    width: 100% !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-  }
-
-  .routine-table-container table {
-    width: 100% !important;
-    min-width: 0 !important;
-    table-layout: fixed !important;
-    border-collapse: collapse !important;
-    font-size: 10.5px !important;
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-  }
-
-  .routine-table-container th {
-    padding: 4px 2px !important;
-    font-size: 10.5px !important;
-    height: 24px !important;
-    background: #1E2A4A !important;
-    color: #ffffff !important;
-    border-right: 1px solid #2A3B66 !important;
-    border-bottom: 1.5px solid #E3A23C !important;
-  }
-
-  .routine-table-container td {
-    padding: 2px 2px !important;
-    word-break: break-word !important;
-    height: 36px !important;
-    max-height: 38px !important;
-    border-right: 1px solid #E4DFD3 !important;
-    border-bottom: 1px solid #E4DFD3 !important;
-    vertical-align: middle !important;
-  }
-
-  .routine-table-container tr {
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
-    height: 36px !important;
-  }
-
-  .routine-table-container input {
-    border: none !important;
-    background: transparent !important;
-    outline: none !important;
-    font-size: 10.5px !important;
-    font-weight: 700 !important;
-    text-align: center !important;
-    width: 100% !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    line-height: 1.1 !important;
-  }
-
-  .routine-tiffin-col {
-    width: 24px !important;
-    padding: 1px !important;
-    font-size: 9.5px !important;
-    font-weight: 700 !important;
-    background: repeating-linear-gradient(135deg, #F3E3C4, #F3E3C4 4px, #EAD6A8 4px, #EAD6A8 8px) !important;
-  }
+  .routine-table-container { box-shadow: none !important; padding: 0 !important; border: none !important; overflow: visible !important; width: 100% !important; }
+  .routine-table-container table { width: 100% !important; min-width: 0 !important; table-layout: fixed !important; font-size: 12px !important; page-break-inside: avoid; }
+  .routine-table-container th, .routine-table-container td { padding: 6px 4px !important; word-break: break-word; }
+  .routine-table-container tr { page-break-inside: avoid; }
+  .routine-table-container input { border: none !important; background: transparent !important; outline: none !important; }
 }
 `;
-
-// Helper for clean 1-page printing with class isolation
-export const handlePrintRoutine = () => {
-  if (typeof window === 'undefined') return;
-  document.body.classList.add('print-mode-routine');
-  const cleanup = () => {
-    document.body.classList.remove('print-mode-routine');
-    window.removeEventListener('afterprint', cleanup);
-  };
-  window.addEventListener('afterprint', cleanup);
-
-  if (window.electronAPI?.print) {
-    window.electronAPI.print({ printBackground: true, landscape: true });
-    setTimeout(cleanup, 2000);
-  } else {
-    window.print();
-    setTimeout(cleanup, 2000);
-  }
-};
-
-// --- Routine Print Header & Footer Components ---
-const RoutinePrintHeader = ({ title, subtitle, targetType, targetName, extraInfo }) => {
-  const profileCtx = useSchoolProfile() || {};
-  const schoolProfile = profileCtx.schoolProfile || profileCtx.defaultSchoolProfile || {};
-
-  const activeSchoolName = schoolProfile?.schoolName || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolName') : '') || 'ScholasticBase Smart School';
-  const activeLocation = schoolProfile?.location || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolLocation') : '') || '';
-  const activeEiin = schoolProfile?.eiinNumber || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolEiinNumber') : '') || '';
-  const activeLogo = schoolProfile?.logoUrl || schoolProfile?.logo || '/greenfield_logo.png';
-
-  const todayStr = new Date().toLocaleDateString('bn-BD', {
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric'
-  });
-
-  return (
-    <div className="routine-print-header" style={{ display: 'none' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1.5px solid #1E2A4A', paddingBottom: '4px', marginBottom: '4px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <SafeImage src={activeLogo} alt="Logo" style={{ width: '36px', height: '36px', objectFit: 'contain' }} fallbackSrc="/greenfield_logo.png" />
-          <div>
-            <h1 style={{ margin: 0, fontSize: '16px', fontWeight: '800', color: '#1E2A4A', lineHeight: 1.15 }}>{activeSchoolName}</h1>
-            <p style={{ margin: '1px 0 0', fontSize: '10px', color: '#475569', fontWeight: '600' }}>
-              {activeLocation && <span>{activeLocation}</span>}
-              {activeLocation && activeEiin && <span> • </span>}
-              {activeEiin && <span>EIIN: {activeEiin}</span>}
-            </p>
-          </div>
-        </div>
-        <div style={{ textAlign: 'right' }}>
-          <div style={{ display: 'inline-block', background: '#1E2A4A', color: '#fff', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: '700' }}>
-            {title || 'সাপ্তাহিক ক্লাস রুটিন'}
-          </div>
-          <div style={{ fontSize: '9.5px', color: '#64748b', marginTop: '1px', fontWeight: '600' }}>
-            শিক্ষাবর্ষ: ২০২৬-২০২৭ | প্রিন্ট: {todayStr}
-          </div>
-        </div>
-      </div>
-      {(targetName || extraInfo) && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#F8FAFC', padding: '3px 8px', borderRadius: '4px', border: '1px solid #E2E8F0', marginBottom: '4px', fontSize: '11px' }}>
-          <div>
-            <strong style={{ color: '#1E2A4A' }}>{targetType || 'বিবরণ'}: </strong>
-            <span style={{ color: '#0F172A', fontWeight: '700' }}>{targetName}</span>
-            {extraInfo && <span style={{ color: '#475569', marginLeft: '6px' }}>({extraInfo})</span>}
-          </div>
-          <div style={{ color: '#64748b', fontSize: '10px', fontWeight: '600' }}>
-            🕒 সাপ্তাহিক ক্লাসের সময়সূচী
-          </div>
-        </div>
-      )}
-    </div>
-  );
-};
-
-const RoutinePrintFooter = () => (
-  <div className="routine-print-footer" style={{ display: 'none' }}>
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '40px', marginTop: '36px', paddingTop: '6px' }}>
-      <div style={{ textAlign: 'center' }}>
-        <div style={{ height: '36px' }} />
-        <div style={{ width: '80%', height: '1.2px', background: '#1E2A4A', margin: '0 auto 5px' }} />
-        <span style={{ fontSize: '10.5px', fontWeight: '700', color: '#1E2A4A' }}>শ্রেণী শিক্ষক / রুটিন সমন্বয়কারী</span>
-      </div>
-      <div style={{ textAlign: 'center' }}>
-        <div style={{ height: '36px' }} />
-        <div style={{ width: '80%', height: '1.2px', background: '#1E2A4A', margin: '0 auto 5px' }} />
-        <span style={{ fontSize: '10.5px', fontWeight: '700', color: '#1E2A4A' }}>সহকারী প্রধান শিক্ষক</span>
-      </div>
-      <div style={{ textAlign: 'center' }}>
-        <div style={{ height: '36px' }} />
-        <div style={{ width: '80%', height: '1.2px', background: '#1E2A4A', margin: '0 auto 5px' }} />
-        <span style={{ fontSize: '10.5px', fontWeight: '700', color: '#1E2A4A' }}>প্রধান শিক্ষক / অধ্যক্ষ</span>
-      </div>
-    </div>
-    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '10px', paddingTop: '4px', borderTop: '1px dashed #CBD5E1', fontSize: '8.5px', color: '#94A3B8' }}>
-      <span>ScholasticBase Smart School Platform</span>
-      <span>Official Academic Document — Computer Generated</span>
-    </div>
-  </div>
-);
 
 // --- Shared Constants ---
 const DEFAULT_TIME_SLOTS = [
@@ -455,12 +191,6 @@ const resolveTimeSlots = (timeSlots) =>
 
 const TIFFIN_AFTER_INDEX = 5;
 
-const DEFAULT_TIFFIN_CONFIG = {
-  enabled: true,
-  time: '১২:৫০-১:৩০',
-  afterPeriod: 5,
-};
-
 // Helper to check if any routine cell has non-empty data
 const hasAnyRoutineData = (classesList, routinesMap) => {
   if (Array.isArray(classesList)) {
@@ -532,7 +262,6 @@ export const RoutineTable = ({
   getSlot,
   renderCell,
   timeSlots = DEFAULT_TIME_SLOTS,
-  tiffinConfig = DEFAULT_TIFFIN_CONFIG,
   tiffinLabel = 'টিফিন',
   timeDayLabel = 'সময় / বার',
   noDataMsg,
@@ -558,59 +287,19 @@ export const RoutineTable = ({
     );
   }
 
-  const tiffinEnabled = tiffinConfig?.enabled !== false;
-  const tiffinAfter = Number(tiffinConfig?.afterPeriod ?? TIFFIN_AFTER_INDEX);
-  const tiffinTime = tiffinConfig?.time ? String(tiffinConfig.time).trim() : '';
-  const tiffinPos = tiffinEnabled && tiffinAfter >= 1 && tiffinAfter <= timeSlots.length
-    ? tiffinAfter
-    : (tiffinEnabled && timeSlots.length >= TIFFIN_AFTER_INDEX ? TIFFIN_AFTER_INDEX : -1);
-  const tiffinChars = [...(tiffinLabel || 'টিফিন')];
+  const tiffinPos = timeSlots.length > TIFFIN_AFTER_INDEX ? TIFFIN_AFTER_INDEX : -1;
+  const tiffinChars = [...tiffinLabel];
 
   const tiffinCell = (keyPrefix) => (
     <td
       key={`${keyPrefix}-tiffin`}
       className="routine-tiffin-col"
-      style={{
-        borderRight: `1px solid ${TOKENS.line}`,
-        width: tiffinTime ? 60 : 36,
-        padding: 4,
-        verticalAlign: 'middle',
-        color: TOKENS.marigoldDeep,
-        fontWeight: 700,
-        fontSize: 13
-      }}
+      style={{ borderRight: `1px solid ${TOKENS.line}`, width: 34, padding: 4, verticalAlign: 'middle', color: TOKENS.marigoldDeep, fontWeight: 700, fontSize: 13 }}
     >
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', lineHeight: 1.15 }}>
         {tiffinChars.map((ch, i) => <span key={i}>{ch}</span>)}
       </div>
     </td>
-  );
-
-  const tiffinHeader = (
-    <th
-      key="header-tiffin"
-      className="routine-tiffin-col"
-      style={{
-        borderRight: `1px solid ${TOKENS.line}`,
-        borderBottom: `2px solid ${TOKENS.marigold}`,
-        width: tiffinTime ? 60 : 36,
-        fontWeight: 700,
-        fontSize: 12,
-        padding: '6px 3px',
-        verticalAlign: 'middle',
-        color: TOKENS.marigoldDeep,
-        background: '#FEF3C7'
-      }}
-    >
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2 }}>
-        <span style={{ fontSize: 12.5, fontWeight: 800, color: '#92400E' }}>{tiffinLabel || 'টিফিন'}</span>
-        {tiffinTime ? (
-          <span style={{ fontSize: 9.5, fontWeight: 700, background: 'rgba(255,255,255,0.85)', color: '#B45309', padding: '1px 4px', borderRadius: 4, whiteSpace: 'nowrap', border: '1px solid rgba(217,119,6,0.25)' }}>
-            {tiffinTime}
-          </span>
-        ) : null}
-      </div>
-    </th>
   );
 
   return (
@@ -621,13 +310,19 @@ export const RoutineTable = ({
             <th style={{ borderRight: `1px solid ${TOKENS.indigoDeep}`, borderBottom: `2px solid ${TOKENS.marigold}`, padding: '12px 8px', fontWeight: 700, width: 104, color: '#fff', letterSpacing: 0.2 }}>{timeDayLabel}</th>
             {timeSlots.map((time, idx) => (
               <React.Fragment key={`header-${idx}`}>
-                {idx === tiffinPos && tiffinHeader}
+                {idx === tiffinPos && (
+                  <th
+                    className="routine-tiffin-col"
+                    style={{ borderRight: `1px solid ${TOKENS.line}`, borderBottom: `2px solid ${TOKENS.marigold}`, width: 34, fontWeight: 700, fontSize: 13, padding: 4, verticalAlign: 'middle', color: TOKENS.marigoldDeep }}
+                  >
+                    {tiffinLabel}
+                  </th>
+                )}
                 <th style={{ borderRight: `1px solid ${TOKENS.indigoDeep}`, borderBottom: `2px solid ${TOKENS.marigold}`, padding: '12px 6px', fontWeight: 600, color: '#fff', fontSize: 13 }}>
                   {String(time || '')}
                 </th>
               </React.Fragment>
             ))}
-            {tiffinPos === timeSlots.length && tiffinHeader}
           </tr>
         </thead>
         <tbody>
@@ -668,7 +363,6 @@ export const RoutineTable = ({
                   </React.Fragment>
                 );
               })}
-              {tiffinPos === timeSlots.length && tiffinCell(`${day}-end`)}
             </tr>
           ))}
         </tbody>
@@ -680,7 +374,7 @@ export const RoutineTable = ({
 // ==========================================
 // READ-ONLY TEACHER ROUTINE VIEW
 // ==========================================
-export const TeacherRoutineReadOnly = ({ routine = {}, teacherName, timeSlots = DEFAULT_TIME_SLOTS, tiffinConfig = DEFAULT_TIFFIN_CONFIG }) => {
+export const TeacherRoutineReadOnly = ({ routine = {}, teacherName, timeSlots = DEFAULT_TIME_SLOTS }) => {
   const safeTimeSlots = resolveTimeSlots(timeSlots);
   const { t } = useTranslation();
   const displayDays = t('routine.days');
@@ -714,7 +408,6 @@ export const TeacherRoutineReadOnly = ({ routine = {}, teacherName, timeSlots = 
         days={STATIC_DAYS_BN}
         displayDays={displayDays}
         tiffinLabel={t('routine.tiffin')}
-        tiffinConfig={tiffinConfig}
         timeDayLabel={t('routine.timeDay')}
         noDataMsg={t('routine.noData')}
         renderErrMsg={t('routine.renderErr')}
@@ -743,7 +436,7 @@ export const TeacherRoutineReadOnly = ({ routine = {}, teacherName, timeSlots = 
 // ==========================================
 // TEACHER ROUTINE COMPONENT (direct text inputs for all cells)
 // ==========================================
-export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly = false, timeSlots = DEFAULT_TIME_SLOTS, tiffinConfig = DEFAULT_TIFFIN_CONFIG }) => {
+export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly = false, timeSlots = DEFAULT_TIME_SLOTS }) => {
   const safeTimeSlots = resolveTimeSlots(timeSlots);
   const { t } = useTranslation();
   const displayDays = t('routine.days');
@@ -775,21 +468,15 @@ export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly =
   }, [routine, onUpdate, readOnly, safeTimeSlots]);
 
   return (
-    <div className="routine-fade printable-area routine-printable-area">
-      <RoutinePrintHeader
-        title="শিক্ষক সাপ্তাহিক ক্লাস রুটিন"
-        targetType="শিক্ষক"
-        targetName={teacherName}
-      />
-
-      <div className="routine-screen-card no-print routine-print-hide" style={{ marginBottom: 18, background: '#EAF4FE', padding: '14px 16px', borderRadius: 10, border: `1px solid #C7DEF7`, display: 'flex', alignItems: 'center', gap: 12 }}>
+    <div className="routine-fade printable-area">
+      <div style={{ marginBottom: 18, background: '#EAF4FE', padding: '14px 16px', borderRadius: 10, border: `1px solid #C7DEF7`, display: 'flex', alignItems: 'center', gap: 12 }}>
         <div style={{ width: 38, height: 38, borderRadius: 10, background: TOKENS.indigo, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, flexShrink: 0 }}>👨‍🏫</div>
         <div style={{ flex: 1 }}>
           <h3 className="routine-display" style={{ fontWeight: 700, color: TOKENS.indigo, fontSize: 18, margin: 0 }}>{teacherName}</h3>
           <p style={{ fontSize: 13.5, color: '#3B5B85', margin: '2px 0 0' }}>{readOnly ? 'শিক্ষকের জন্য ক্লাস এবং বিষয় দেখুন।' : 'এখানে শিক্ষকের জন্য ক্লাস এবং বিষয় নির্ধারণ করুন।'}</p>
         </div>
         <button
-          onClick={handlePrintRoutine}
+          onClick={() => window.print()}
           className="routine-toolbtn routine-print-hide"
           style={{ background: TOKENS.indigo, color: '#fff', border: 0, padding: '9px 16px', borderRadius: 8, fontSize: 13, fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
         >
@@ -801,7 +488,6 @@ export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly =
         days={STATIC_DAYS_BN}
         displayDays={displayDays}
         tiffinLabel={t('routine.tiffin')}
-        tiffinConfig={tiffinConfig}
         timeDayLabel={t('routine.timeDay')}
         noDataMsg={t('routine.noData')}
         renderErrMsg={t('routine.renderErr')}
@@ -837,8 +523,6 @@ export const TeacherRoutine = ({ teacherName, routine = {}, onUpdate, readOnly =
           );
         }}
       />
-
-      <RoutinePrintFooter />
     </div>
   );
 };
@@ -855,7 +539,6 @@ export const ClassRoutineManager = ({
   onAddClass,
   onDeleteClass,
   timeSlots = DEFAULT_TIME_SLOTS,
-  tiffinConfig = DEFAULT_TIFFIN_CONFIG,
   user: userProp,
   onSelectedClassChange,
 }) => {
@@ -1164,15 +847,8 @@ export const ClassRoutineManager = ({
   const currentRoutine = selectedGroup.gridRoutine || {};
 
   return (
-    <div className="routine-fade printable-area routine-printable-area">
-      <RoutinePrintHeader
-        title="শ্রেণী সাপ্তাহিক ক্লাস রুটিন"
-        targetType="শ্রেণী"
-        targetName={selectedClass.name}
-        extraInfo={`গ্রুপ/শাখা: ${selectedGroup.name}`}
-      />
-
-      <div className="routine-screen-card no-print routine-print-hide" style={{ marginBottom: 18, background: '#EAF7EF', padding: 16, borderRadius: 10, border: '1px solid #BFE4CE', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+    <div className="routine-fade printable-area">
+      <div style={{ marginBottom: 18, background: '#EAF7EF', padding: 16, borderRadius: 10, border: '1px solid #BFE4CE', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
         <div>
           <h3 className="routine-display" style={{ fontWeight: 700, color: TOKENS.forestDeep, fontSize: 18, margin: 0 }}>{selectedClass.name} ({selectedGroup.name})</h3>
           <p style={{ fontSize: 13.5, color: '#2E6B4A', margin: '2px 0 0' }}>{effectiveReadOnly ? 'এই গ্রুপের রুটিন দেখুন।' : 'এই গ্রুপের রুটিন পরিবর্তন বা আপডেট করুন।'}</p>
@@ -1186,7 +862,7 @@ export const ClassRoutineManager = ({
             ⬅ গ্রুপ তালিকায় ফিরুন
           </button>
           <button
-            onClick={handlePrintRoutine}
+            onClick={() => window.print()}
             className="routine-toolbtn routine-print-hide"
             style={{ background: TOKENS.forest, color: '#fff', border: 0, padding: '8px 16px', borderRadius: 8, fontSize: 14, fontWeight: 700, cursor: 'pointer' }}
           >
@@ -1199,7 +875,6 @@ export const ClassRoutineManager = ({
         days={STATIC_DAYS_BN}
         displayDays={displayDays}
         tiffinLabel={t('routine.tiffin')}
-        tiffinConfig={tiffinConfig}
         timeDayLabel={t('routine.timeDay')}
         noDataMsg={t('routine.noData')}
         renderErrMsg={t('routine.renderErr')}
@@ -1222,12 +897,12 @@ export const ClassRoutineManager = ({
                 background: 'transparent',
                 textAlign: 'center',
                 fontWeight: 700,
-                fontSize: 13,
+                fontSize: 14,
                 width: '100%',
                 height: '100%',
                 border: 0,
                 outline: 'none',
-                padding: '6px 2px',
+                padding: '8px 2px',
                 color: TOKENS.forestDeep
               }}
               placeholder={effectiveReadOnly ? '—' : '+ Subject'}
@@ -1235,8 +910,6 @@ export const ClassRoutineManager = ({
           );
         }}
       />
-
-      <RoutinePrintFooter />
     </div>
   );
 };
@@ -1256,9 +929,7 @@ const SchoolRoutineManager = ({
   onDeleteClass: onDeleteClassProp,
   readOnly = false,
   timeSlots = DEFAULT_TIME_SLOTS,
-  onSaveTimeSlots,
-  tiffinConfig: tiffinConfigProp,
-  onSaveTiffinConfig: onSaveTiffinConfigProp,
+  onSaveTimeSlots
 }) => {
   const { user } = useAuth();
   const { showAlert } = useAlert();
@@ -1268,35 +939,6 @@ const SchoolRoutineManager = ({
   const [activeTab, setActiveTab] = useState('teacher');
   const [showTimeCustomizer, setShowTimeCustomizer] = useState(false);
   const [tempTimeSlots, setTempTimeSlots] = useState(safeTimeSlots);
-
-  // Stateful tiffin configuration
-  const [tiffinConfig, setTiffinConfig] = useState(() => {
-    if (tiffinConfigProp && typeof tiffinConfigProp === 'object') {
-      return { ...DEFAULT_TIFFIN_CONFIG, ...tiffinConfigProp };
-    }
-    try {
-      const cached = localStorage.getItem('teacherPanelTiffinConfig');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed && typeof parsed === 'object') {
-          return { ...DEFAULT_TIFFIN_CONFIG, ...parsed };
-        }
-      }
-    } catch (e) {
-      // ignore
-    }
-    return DEFAULT_TIFFIN_CONFIG;
-  });
-
-  const [tempTiffinConfig, setTempTiffinConfig] = useState(tiffinConfig);
-
-  useEffect(() => {
-    if (tiffinConfigProp && typeof tiffinConfigProp === 'object') {
-      setTiffinConfig(prev => ({ ...prev, ...tiffinConfigProp }));
-      setTempTiffinConfig(prev => ({ ...prev, ...tiffinConfigProp }));
-    }
-  }, [tiffinConfigProp]);
-
   const [selectedTeacher, setSelectedTeacher] = useState('');
   const [selectedClass, setSelectedClass] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -1563,34 +1205,16 @@ const SchoolRoutineManager = ({
   }, []);
 
   const handleSaveTimeSlots = useCallback(() => {
-    if (tempTimeSlots.length > 0) {
-      if (onSaveTimeSlots) {
-        onSaveTimeSlots(tempTimeSlots);
-      }
-      setTiffinConfig(tempTiffinConfig);
-      try {
-        localStorage.setItem('teacherPanelTiffinConfig', JSON.stringify(tempTiffinConfig));
-      } catch (e) {}
-      if (onSaveTiffinConfigProp) {
-        onSaveTiffinConfigProp(tempTiffinConfig);
-      }
-      saveTeacherPanelData({
-        classes: localClasses,
-        teachers: teachers,
-        teacherRoutines: localTeacherRoutines,
-        timeSlots: tempTimeSlots,
-        tiffinConfig: tempTiffinConfig,
-      }).catch(err => console.warn('Could not save routine & tiffin to Firestore:', err));
-
+    if (onSaveTimeSlots && tempTimeSlots.length > 0) {
+      onSaveTimeSlots(tempTimeSlots);
       setShowTimeCustomizer(false);
     }
-  }, [tempTimeSlots, tempTiffinConfig, onSaveTimeSlots, onSaveTiffinConfigProp, localClasses, teachers, localTeacherRoutines]);
+  }, [tempTimeSlots, onSaveTimeSlots]);
 
   const handleCancelTimeSlots = useCallback(() => {
     setTempTimeSlots([...safeTimeSlots]);
-    setTempTiffinConfig(tiffinConfig);
     setShowTimeCustomizer(false);
-  }, [safeTimeSlots, tiffinConfig]);
+  }, [safeTimeSlots]);
 
   const canSaveRoutine = useMemo(() => {
     if (!readOnly) return true;
@@ -1616,7 +1240,6 @@ const SchoolRoutineManager = ({
       // 1. Persist local cache to localStorage
       localStorage.setItem('teacherPanelClasses', JSON.stringify(localClasses));
       localStorage.setItem('teacherPanelRoutines', JSON.stringify(localTeacherRoutines));
-      localStorage.setItem('teacherPanelTiffinConfig', JSON.stringify(tiffinConfig));
 
       // 2. Persist complete payload to Firestore
       await saveTeacherPanelData({
@@ -1624,7 +1247,6 @@ const SchoolRoutineManager = ({
         teachers: teachers,
         teacherRoutines: localTeacherRoutines,
         timeSlots: safeTimeSlots,
-        tiffinConfig: tiffinConfig,
       });
 
       const isClassTab = activeTab === 'class';
@@ -1657,30 +1279,30 @@ const SchoolRoutineManager = ({
           <h2 className="routine-display" style={{ fontSize: 25, fontWeight: 700, color: '#fff', margin: 0 }}>{t('routine.title')}</h2>
         </div>
 
-        <div className="routine-print-hide routine-header-actions" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div className="routine-print-hide" style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
           {!readOnly && (
             <button
               onClick={() => setShowTimeCustomizer(!showTimeCustomizer)}
               className="routine-toolbtn"
               style={{ padding: '9px 16px', borderRadius: 8, fontWeight: 600, fontSize: 13.5, border: `1px solid ${showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.25)'}`, cursor: 'pointer', background: showTimeCustomizer ? TOKENS.marigold : 'rgba(255,255,255,0.08)', color: showTimeCustomizer ? TOKENS.indigoDeep : '#fff' }}
             >
-              ⏱️ সময় পরিবর্তন
+              ⏱️ সময় পরিবর্তন
             </button>
           )}
           <div className="routine-tab-container" style={{ display: 'flex', background: 'rgba(255,255,255,0.1)', borderRadius: 10, padding: 4 }}>
             <button
               onClick={() => setActiveTab('teacher')}
               className="routine-tab"
-              style={{ padding: '9px 14px', borderRadius: 7, fontWeight: 600, fontSize: 13, border: 0, cursor: 'pointer', background: activeTab === 'teacher' ? TOKENS.marigold : 'transparent', color: activeTab === 'teacher' ? TOKENS.indigoDeep : '#E7EBF5' }}
+              style={{ padding: '9px 18px', borderRadius: 7, fontWeight: 600, fontSize: 13.5, border: 0, cursor: 'pointer', background: activeTab === 'teacher' ? TOKENS.marigold : 'transparent', color: activeTab === 'teacher' ? TOKENS.indigoDeep : '#E7EBF5' }}
             >
-              👨‍🏫 {t('nav.teachers')}
+              {t('nav.teachers')} {t('routine.title')}
             </button>
             <button
               onClick={() => setActiveTab('class')}
               className="routine-tab"
-              style={{ padding: '9px 14px', borderRadius: 7, fontWeight: 600, fontSize: 13, border: 0, cursor: 'pointer', background: activeTab === 'class' ? '#7FD9A8' : 'transparent', color: activeTab === 'class' ? TOKENS.forestDeep : '#E7EBF5' }}
+              style={{ padding: '9px 18px', borderRadius: 7, fontWeight: 600, fontSize: 13.5, border: 0, cursor: 'pointer', background: activeTab === 'class' ? '#7FD9A8' : 'transparent', color: activeTab === 'class' ? TOKENS.forestDeep : '#E7EBF5' }}
             >
-              🏫 {t('results.class')}
+              {t('results.class')} {t('routine.title')}
             </button>
           </div>
         </div>
@@ -1724,131 +1346,6 @@ const SchoolRoutineManager = ({
               </div>
             ))}
           </div>
-
-          {/* Tiffin Customization Card */}
-          <div style={{
-            marginTop: 14,
-            marginBottom: 18,
-            padding: '16px 18px',
-            background: 'linear-gradient(135deg, #FFFDF7 0%, #FEF9EE 100%)',
-            borderRadius: 12,
-            border: '1.5px solid #FCD34D',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            boxShadow: '0 2px 8px rgba(217, 119, 6, 0.08)'
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 22 }}>🍱</span>
-                <div>
-                  <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: '#92400E' }}>
-                    টিফিন সময়সূচী কাস্টমাইজেশন (Tiffin Break Settings)
-                  </h4>
-                  <p style={{ margin: '2px 0 0', fontSize: 12, color: '#B45309' }}>
-                    রুটিনে টিফিনের নির্দিষ্ট সময় ও অবস্থান নির্ধারণ করুন (যেমন: ২:০০-৩:০০ বা ১২:৫০-১:৩০)
-                  </p>
-                </div>
-              </div>
-
-              {/* Toggle enable / disable */}
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, fontWeight: 700, color: '#92400E', background: '#ffffff', padding: '6px 14px', borderRadius: 20, border: '1px solid #FDE68A', boxShadow: '0 1px 2px rgba(0,0,0,0.05)' }}>
-                <input
-                  type="checkbox"
-                  checked={tempTiffinConfig?.enabled !== false}
-                  onChange={(e) => setTempTiffinConfig(prev => ({ ...prev, enabled: e.target.checked }))}
-                  style={{ width: 16, height: 16, cursor: 'pointer', accentColor: '#D97706' }}
-                />
-                টিফিন বিরতি চালু রাখুন
-              </label>
-            </div>
-
-            {tempTiffinConfig?.enabled !== false && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, paddingTop: 4 }}>
-                {/* 1. Tiffin Time input */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 800, color: '#92400E', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <span>⏰ টিফিন সময় (Tiffin Time):</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={tempTiffinConfig?.time || ''}
-                    onChange={(e) => setTempTiffinConfig(prev => ({ ...prev, time: e.target.value }))}
-                    placeholder="যেমন: ২:০০-৩:০০ বা ১২:৫০-১:৩০"
-                    className="routine-select"
-                    style={{
-                      padding: '9px 12px',
-                      borderRadius: 8,
-                      border: '1.5px solid #F59E0B',
-                      background: '#ffffff',
-                      fontSize: 14,
-                      fontWeight: 700,
-                      color: '#78350F',
-                      textAlign: 'center',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
-                    }}
-                  />
-                  {/* Quick Presets */}
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4, alignItems: 'center' }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, color: '#B45309' }}>কুইক সেট:</span>
-                    {['১২:৫০-১:৩০', '১:০০-১:৪০', '১:৩০-২:১০', '২:০০-৩:০০'].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setTempTiffinConfig(prev => ({ ...prev, time: preset }))}
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 700,
-                          padding: '3px 8px',
-                          borderRadius: 6,
-                          border: '1px solid #FCD34D',
-                          background: tempTiffinConfig?.time === preset ? '#D97706' : '#FFFBEB',
-                          color: tempTiffinConfig?.time === preset ? '#ffffff' : '#92400E',
-                          cursor: 'pointer',
-                          transition: 'all 0.15s ease'
-                        }}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 2. Tiffin Placement (After which period) */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 800, color: '#92400E', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <span>📍 কোন পিরিয়ডের পরে টিফিন বসবে?</span>
-                  </label>
-                  <select
-                    value={tempTiffinConfig?.afterPeriod ?? 5}
-                    onChange={(e) => setTempTiffinConfig(prev => ({ ...prev, afterPeriod: Number(e.target.value) }))}
-                    className="routine-select"
-                    style={{
-                      padding: '9px 12px',
-                      borderRadius: 8,
-                      border: '1.5px solid #F59E0B',
-                      background: '#ffffff',
-                      fontSize: 14,
-                      fontWeight: 700,
-                      color: '#78350F',
-                      cursor: 'pointer',
-                      boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
-                    }}
-                  >
-                    {tempTimeSlots.map((_, i) => (
-                      <option key={i + 1} value={i + 1}>
-                        পিরিয়ড {i + 1} এর পরে
-                      </option>
-                    ))}
-                  </select>
-                  <span style={{ fontSize: 11, color: '#B45309' }}>
-                    রুটিন টেবিলে নির্বাচিত পিরিয়ডের ঠিক পরে টিফিন কলাম ও সময় প্রদর্শিত হবে।
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
             <button
               onClick={handleCancelTimeSlots}
@@ -1901,7 +1398,6 @@ const SchoolRoutineManager = ({
             onUpdate={handleRoutineUpdate}
             readOnly={readOnly}
             timeSlots={safeTimeSlots}
-            tiffinConfig={tiffinConfig}
           />
         ) : (
           <div style={{ background: TOKENS.paper, borderRadius: 12, padding: 36, textAlign: 'center', color: TOKENS.muted, fontSize: 14, border: `1px dashed ${TOKENS.line}` }}>
@@ -1918,7 +1414,6 @@ const SchoolRoutineManager = ({
           onAddClass={handleAddClass}
           onDeleteClass={handleDeleteClass}
           timeSlots={safeTimeSlots}
-          tiffinConfig={tiffinConfig}
           user={user}
           onSelectedClassChange={setSelectedClass}
         />

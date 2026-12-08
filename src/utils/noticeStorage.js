@@ -2,7 +2,7 @@
 // noticeStorage.js — Centralized Notice Board Persistence & Live Sync Engine
 // ─────────────────────────────────────────────────────────────
 
-import { saveNoticesToFirestore, subscribeToNoticesFromFirestore } from '../firebase/firestoreSchema.js';
+import { saveNoticesToFirestore, subscribeToNoticesFromFirestore } from '../api/dataSchema.js';
 
 export const NOTICE_STORAGE_KEY = 'schoolAppNotices';
 export const READ_NOTICES_KEY = 'schoolAppReadNotices';
@@ -98,9 +98,9 @@ export function getNotices(schoolId = 'SCHOLASTICBASE_DEFAULT') {
   if (typeof window === 'undefined') return DEFAULT_NOTICES;
   try {
     const globalRaw = window.localStorage.getItem(NOTICE_STORAGE_KEY);
-    if (globalRaw !== null) {
+    if (globalRaw) {
       const parsedGlobal = JSON.parse(globalRaw);
-      if (Array.isArray(parsedGlobal)) return parsedGlobal;
+      if (Array.isArray(parsedGlobal) && parsedGlobal.length > 0) return parsedGlobal;
     }
     return DEFAULT_NOTICES;
   } catch (e) {

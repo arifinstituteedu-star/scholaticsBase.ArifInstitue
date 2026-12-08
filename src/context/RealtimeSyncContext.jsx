@@ -33,9 +33,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { collection, doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../firebase/firebase.js';
-import { COLLECTIONS, SCHOOL_PROFILE_DOC_ID, ensureFirebaseAuth, subscribeToSchoolProfile } from '../firebase/firestoreSchema.js';
+import { COLLECTIONS, SCHOOL_PROFILE_DOC_ID, subscribeToSchoolProfile, subscribeToDoc, subscribeToCollection, ensureFirebaseAuth } from '../api/dataSchema.js';
 
 
 // ─── Context ──────────────────────────────────────────────────────────────────
@@ -156,18 +154,23 @@ export function RealtimeSyncProvider({ children }) {
     } catch {}
   };
 
-  const [liveUserAccount, setLiveUserAccount] = useState(() => getCachedUserAccount(activeUserId));
-  const [liveSchoolProfile, setLiveSchoolProfile] = useState(() => getCachedProfile());
-  // Increments each time the users collection changes — consumers watch this
-  // to know when to re-load the accounts list.
-  const [liveUsersVersion, setLiveUsersVersion] = useState(0);
+  const [liveUserAccount, setLiveUserAccount] = useState(null);
+  const [liveSchoolProfile, setLiveSchoolProfile] = useState(null);
+
   const [userSyncStatus, setUserSyncStatus] = useState(SYNC_STATUS.IDLE);
   const [profileSyncStatus, setProfileSyncStatus] = useState(SYNC_STATUS.IDLE);
 
-  // Stable setter exposed to AuthProvider so it can register/deregister the
-  // current user without causing circular imports.
+  // Version counter bumped whenever the users collection changes
+  const [liveUsersVersion, setLiveUsersVersion] = useState(0);
+
+  // Called by AuthProvider after login/logout to change active userId.
   const notifyUserChanged = useCallback((userId) => {
-    setActiveUserId(userId || null);
+    const cleanId = userId ? String(userId).trim() : null;
+    setActiveUserId(cleanId);
+    if (!cleanId) {
+      setLiveUserAccount(null);
+      setUserSyncStatus(SYNC_STATUS.IDLE);
+    }
   }, []);
 
   // Called by AuthProvider after login/logout to enable/disable the
@@ -178,13 +181,13 @@ export function RealtimeSyncProvider({ children }) {
 
   // ── Listener 1: User Account Document ──────────────────────────────────────
   useEffect(() => {
-    if (!activeUserId || !db) {
+    if (!activeUserId) {
       setLiveUserAccount(null);
       setUserSyncStatus(SYNC_STATUS.IDLE);
       return;
     }
 
-    // Skip only the built-in bootstrap account that never has a Firestore document
+    // Skip only the built-in bootstrap account that never has a server document
     const normalised = String(activeUserId).trim().toLowerCase();
     const isLocalOnly =
       normalised === '@@siam##' ||
@@ -202,58 +205,35 @@ export function RealtimeSyncProvider({ children }) {
       setLiveUserAccount(initialCachedUser);
     }
 
-    const userDocRef = doc(db, COLLECTIONS.users, String(activeUserId).trim());
     setUserSyncStatus(SYNC_STATUS.CONNECTING);
 
-    let mounted = true;
-    let unsubscribe = () => {};
-
-    ensureFirebaseAuth()
-      .catch(() => {})
-      .finally(() => {
-        if (!mounted) return;
-        unsubscribe = onSnapshot(
-          userDocRef,
-          { includeMetadataChanges: true },
-          (snap) => {
-            if (!mounted) return;
-            if (!snap.exists()) {
-              // Document was deleted from Firestore server!
-              setLiveUserAccount({ _deleted: true, userId: activeUserId });
-              setUserSyncStatus(SYNC_STATUS.LIVE);
-              return;
-            }
-            const data = snapToData(snap);
-            setLiveUserAccount(data);
-            setCachedUserAccount(activeUserId, data);
-            setUserSyncStatus(
-              snap.metadata.fromCache ? SYNC_STATUS.CACHED : SYNC_STATUS.LIVE
-            );
-          },
-          (err) => {
-            if (!mounted) return;
-            const code = String(err?.code || '').toLowerCase();
-            if (code === 'permission-denied' || String(err?.message || '').toLowerCase().includes('permission')) {
-              // Account is local-only — disable cloud sync gracefully
-              setUserSyncStatus(SYNC_STATUS.IDLE);
-            } else {
-              console.warn('[RealtimeSyncContext] User account listener note:', err?.message || err);
-              setUserSyncStatus(SYNC_STATUS.ERROR);
-            }
-          }
-        );
-      });
+    const unsubscribe = subscribeToDoc(
+      COLLECTIONS.users,
+      String(activeUserId).trim(),
+      (data) => {
+        if (!data) {
+          setLiveUserAccount({ _deleted: true, userId: activeUserId });
+          setUserSyncStatus(SYNC_STATUS.LIVE);
+          return;
+        }
+        setLiveUserAccount(data);
+        setCachedUserAccount(activeUserId, data);
+        setUserSyncStatus(SYNC_STATUS.LIVE);
+      },
+      (err) => {
+        console.warn('[RealtimeSyncContext] User account listener note:', err?.message || err);
+        setUserSyncStatus(SYNC_STATUS.ERROR);
+      },
+      10000
+    );
 
     return () => {
-      mounted = false;
-      unsubscribe();
+      if (typeof unsubscribe === 'function') unsubscribe();
     };
   }, [activeUserId]);
 
   // ── Listener 2: School Profile Document ────────────────────────────────────
   useEffect(() => {
-    if (!db) return;
-
     // Hydrate instantly from device cache
     const cachedProf = getCachedProfile();
     if (cachedProf) {
@@ -261,6 +241,8 @@ export function RealtimeSyncProvider({ children }) {
     }
 
     setProfileSyncStatus(SYNC_STATUS.CONNECTING);
+
+    ensureFirebaseAuth().catch(() => {});
 
     const activeSchoolId = cachedProf?.schoolId || cachedProf?.schoolCode || cachedProf?.eiinNumber || 'PROGGA_DEFAULT';
 
@@ -289,53 +271,32 @@ export function RealtimeSyncProvider({ children }) {
   // ── Listener 3: Users Collection (admin-only) ───────────────────────────────
   const usersListenerActive = useRef(false);
   useEffect(() => {
-    if (!db || !isAdmin || !activeUserId) {
+    if (!isAdmin || !activeUserId) {
       usersListenerActive.current = false;
       return;
     }
 
     usersListenerActive.current = true;
-    let mounted = true;
-    let unsubscribe = () => {};
 
-    const usersCollectionRef = collection(db, COLLECTIONS.users);
-
-    ensureFirebaseAuth()
-      .catch(() => {})
-      .finally(() => {
-        if (!mounted) return;
-        unsubscribe = onSnapshot(
-          usersCollectionRef,
-          { includeMetadataChanges: false },
-          (snapshot) => {
-            if (!mounted) return;
-
-            const freshDocs = [];
-            snapshot.forEach((docSnap) => {
-              if (docSnap.exists()) {
-                freshDocs.push({ id: docSnap.id, ...docSnap.data() });
-              }
-            });
-
-            mergeUsersIntoLocalStorage(freshDocs);
-            setLiveUsersVersion((v) => v + 1);
-          },
-          (err) => {
-            if (!mounted) return;
-            const code = String(err?.code || '').toLowerCase();
-            if (code !== 'permission-denied' && !String(err?.message || '').toLowerCase().includes('permission')) {
-              console.warn('[RealtimeSyncContext] Users collection listener note:', err?.message || err);
-            }
-          }
-        );
-      });
+    const unsubscribe = subscribeToCollection(
+      COLLECTIONS.users,
+      (freshDocs) => {
+        if (Array.isArray(freshDocs)) {
+          mergeUsersIntoLocalStorage(freshDocs);
+          setLiveUsersVersion((v) => v + 1);
+        }
+      },
+      (err) => {
+        console.warn('[RealtimeSyncContext] Users collection listener note:', err?.message || err);
+      },
+      15000
+    );
 
     return () => {
-      mounted = false;
       usersListenerActive.current = false;
-      unsubscribe();
+      if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [isAdmin, activeUserId]); // restart whenever admin status or active user changes
+  }, [isAdmin, activeUserId]);
 
   // ── Derived sync status ─────────────────────────────────────────────────────
   const syncStatus = useMemo(() => {

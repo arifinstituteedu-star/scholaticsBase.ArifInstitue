@@ -17,6 +17,7 @@
  */
 
 import { SCHOOL_BRANCHES, getBranchKeyByClass } from './schoolResolver.js';
+import { saveDoc, getDoc, subscribeToDoc } from '../api/firebaseDb.js';
 
 export const FEE_STORAGE_KEYS = {
   FEE_DATA: 'schoolAppFeeData',
@@ -145,6 +146,20 @@ function writeStorage(key, value) {
   }
 }
 
+let isRemoteFeeUpdate = false;
+
+export function syncFeeDataToFirebase(schoolId = 'PROGGA_DEFAULT') {
+  if (isRemoteFeeUpdate) return;
+  try {
+    const feeData = getAllFeeRecords();
+    const transactions = getAllTransactions();
+    const templates = getFeeTemplates();
+    const classFees = getAllClassMonthlyFees();
+    saveDoc('schoolData', 'feeData', { feeData, templates, classFees, updatedAt: new Date().toISOString() }, schoolId).catch(() => {});
+    saveDoc('schoolData', 'feeTransactions', { transactions, updatedAt: new Date().toISOString() }, schoolId).catch(() => {});
+  } catch (e) {}
+}
+
 /**
  * Trigger global real-time change event across active UI components and tabs.
  */
@@ -152,6 +167,7 @@ export function notifyFeeDataChanged() {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(CUSTOM_EVENT_NAME));
   }
+  syncFeeDataToFirebase();
 }
 
 /**
@@ -944,8 +960,53 @@ export function subscribeToFeeUpdates(callback) {
   window.addEventListener('storage', handler);
   window.addEventListener(CUSTOM_EVENT_NAME, handler);
 
+  // Initial fetch from Firebase Firestore
+  getDoc('schoolData', 'feeData').then(data => {
+    if (data && typeof data === 'object') {
+      isRemoteFeeUpdate = true;
+      let changed = false;
+      if (data.feeData) {
+        writeStorage(FEE_STORAGE_KEYS.FEE_DATA, data.feeData);
+        changed = true;
+      }
+      if (data.templates) {
+        writeStorage(FEE_STORAGE_KEYS.FEE_TEMPLATES, data.templates);
+        changed = true;
+      }
+      if (data.classFees) {
+        writeStorage(FEE_STORAGE_KEYS.CLASS_FEES, data.classFees);
+        changed = true;
+      }
+      isRemoteFeeUpdate = false;
+      if (changed) handler();
+    }
+  }).catch(() => {});
+
+  // Live Firebase Firestore Realtime Subscription
+  const unsubRemote = subscribeToDoc('schoolData', 'feeData', (data) => {
+    if (data && typeof data === 'object') {
+      isRemoteFeeUpdate = true;
+      let changed = false;
+      if (data.feeData) {
+        writeStorage(FEE_STORAGE_KEYS.FEE_DATA, data.feeData);
+        changed = true;
+      }
+      if (data.templates) {
+        writeStorage(FEE_STORAGE_KEYS.FEE_TEMPLATES, data.templates);
+        changed = true;
+      }
+      if (data.classFees) {
+        writeStorage(FEE_STORAGE_KEYS.CLASS_FEES, data.classFees);
+        changed = true;
+      }
+      isRemoteFeeUpdate = false;
+      if (changed) handler();
+    }
+  }, (err) => console.warn('[Fee Realtime note]:', err), 3000);
+
   return () => {
     window.removeEventListener('storage', handler);
     window.removeEventListener(CUSTOM_EVENT_NAME, handler);
+    if (typeof unsubRemote === 'function') unsubRemote();
   };
 }

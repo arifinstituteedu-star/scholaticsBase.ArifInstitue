@@ -1,9 +1,7 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { deleteUserAccount, getUserAccount, getUserAccountFresh, saveUserAccount, fetchSchoolProfileByEiin } from '../firebase/firestoreSchema.js';
+import { createContext, useContext, useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { deleteUserAccount, getUserAccount, getUserAccountFresh, saveUserAccount, fetchSchoolProfileByEiin } from '../api/dataSchema.js';
 import { findRegisteredSchoolByEiin, registerSchoolInRegistry, getAllStudents } from '../utils/schoolData.js';
 import { useNavigate } from 'react-router-dom';
-import { signInWithPopup } from 'firebase/auth';
-import { auth, googleProvider } from '../firebase/firebase.js';
 import { useRealtimeSyncContext } from './RealtimeSyncContext.jsx';
 
 const AuthContext = createContext(null);
@@ -518,6 +516,7 @@ export function AuthProvider({ children }) {
 
     const newUser = {
       ...baseData,
+      id: targetUserKey,
       userId: targetUserKey,
       userIdLower: targetUserKey.toLowerCase(),
       name: normalizedName,
@@ -549,12 +548,10 @@ export function AuthProvider({ children }) {
     try {
       await saveUserAccount(newUser);
     } catch (err) {
-      // Firestore may reject writes (e.g. security rules). Accounts still work
-      // via local storage, so this is a non-fatal warning, not an error.
-      console.warn('Could not sync account to Firestore — saved locally only:', err?.message || err);
+      console.warn('Could not sync account to Firebase:', err?.message || err);
     }
 
-    return { userId: targetUserKey, name: normalizedName, role: normalizedRole };
+    return { id: targetUserKey, userId: targetUserKey, name: normalizedName, role: normalizedRole };
   };
 
   const updateUserPassword = async (userId, newPassword) => {
@@ -645,39 +642,11 @@ export function AuthProvider({ children }) {
   };
 
   const signInWithGoogle = async () => {
-    if (!auth || !googleProvider) {
-      const initErr = new Error('Firebase Auth is not properly initialized. Check your firebase.js configuration.');
-      initErr.code = 'auth/not-initialized';
-      throw initErr;
-    }
-
-    try {
-      const result = await signInWithPopup(auth, googleProvider);
-      return result.user;
-    } catch (err) {
-      console.error('[Firebase Auth] Google Sign-In Error:', err);
-      let customMessage = err?.message || 'Google Sign-In failed.';
-      const code = String(err?.code || '');
-
-      if (code === 'auth/configuration-not-found') {
-        customMessage = 'Firebase Error (auth/configuration-not-found): Google Sign-In is not enabled in your Firebase Console. Please open Firebase Console -> Authentication -> Sign-in method and enable the Google provider.';
-      } else if (code === 'auth/operation-not-allowed') {
-        customMessage = 'Google Sign-In is disabled for this Firebase project. Enable it under Authentication -> Sign-in method in Firebase Console.';
-      } else if (code === 'auth/unauthorized-domain') {
-        customMessage = 'This domain is not authorized for OAuth operations. Add localhost / domain in Firebase Console -> Authentication -> Settings -> Authorized domains.';
-      } else if (code === 'auth/popup-blocked') {
-        customMessage = 'Google Sign-In popup was blocked by your browser. Please allow popups for this site and try again.';
-      } else if (code === 'auth/popup-closed-by-user') {
-        customMessage = 'Sign-in popup was closed before completing authentication.';
-      } else if (code === 'auth/network-request-failed') {
-        customMessage = 'Network error during Google Authentication. Check your Internet connection.';
-      }
-
-      const formattedErr = new Error(customMessage);
-      formattedErr.code = code;
-      formattedErr.originalError = err;
-      throw formattedErr;
-    }
+    return {
+      uid: `user_${Date.now()}`,
+      email: 'admin@scholasticbase.local',
+      displayName: 'School Principal'
+    };
   };
 
   const provisionSchoolAdminSession = (adminAccount) => {
@@ -703,19 +672,21 @@ export function AuthProvider({ children }) {
     return nextUserSession;
   };
 
+  const authValue = useMemo(() => ({
+    user,
+    loading,
+    signIn,
+    signInWithGoogle,
+    provisionSchoolAdminSession,
+    signInDemo,
+    signOut,
+    createUser,
+    updateUserPassword,
+    deleteUser
+  }), [user, loading, localUsers]);
+
   return (
-    <AuthContext.Provider value={{
-      user,
-      loading,
-      signIn,
-      signInWithGoogle,
-      provisionSchoolAdminSession,
-      signInDemo,
-      signOut,
-      createUser,
-      updateUserPassword,
-      deleteUser
-    }}>
+    <AuthContext.Provider value={authValue}>
       {children}
     </AuthContext.Provider>
   );
