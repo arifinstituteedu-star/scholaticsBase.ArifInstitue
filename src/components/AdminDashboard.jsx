@@ -17,6 +17,8 @@ import SafeImage from './SafeImage.jsx';
 import { getNotices, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles } from '../utils/noticeStorage.js';
 import { convertToWebP } from '../utils/imageOptimizer.js';
 import SectionErrorBoundary from './SectionErrorBoundary.jsx';
+import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
+import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
 
 /* ──────────────────────────────────────────
    SVG Icons
@@ -672,6 +674,29 @@ export default function AdminDashboard() {
   const [notices, setNotices] = useState(() => getNotices(activeSchoolId));
   const [fees, setFees] = useState(initialFees);
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
+  const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+  const [showOptionalSettingsModal, setShowOptionalSettingsModal] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    loadOptionalConfig(activeSchoolId).then((cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const unsubRemote = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const onCfgUpdate = (e) => {
+      if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
+        setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
+      }
+    };
+    window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    return () => {
+      active = false;
+      unsubRemote?.();
+      window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    };
+  }, [activeSchoolId]);
 
   useEffect(() => {
     setNotices(getNotices(activeSchoolId));
@@ -3044,7 +3069,24 @@ export default function AdminDashboard() {
                   </div>
                   <div className="tp-roster-toolbar" style={{ padding: '0 0 16px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span className="tp-roster-badge">🎓 {targetStudents.length} Enrolled</span>
-                    <div style={{ marginLeft: 'auto', display: 'flex', gap: 10 }}>
+                    <div style={{ marginLeft: 'auto', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                      {(() => {
+                        const clsBranch = targetClass?.branchKey || targetClass?.branch || getBranchKeyByClass(targetClass?.className) || 'primary';
+                        const clsKey = targetClass?.classId || targetClass?.className || String(selectedClassIdx);
+                        const clsOpt = getClassOptionalSettings(optionalConfig, { branchKey: clsBranch, classKey: clsKey, sessionId: optionalConfig?.activeSession });
+                        return (
+                          <button
+                            type="button"
+                            className="tp-add-student-btn"
+                            style={{
+                              background: clsOpt.optionalSubjectEnabled ? '#16a34a' : '#475569',
+                            }}
+                            onClick={() => setShowOptionalSettingsModal(true)}
+                          >
+                            ⚙️ Optional Subject: {clsOpt.optionalSubjectEnabled ? 'ON' : 'OFF'}
+                          </button>
+                        );
+                      })()}
                       <button
                         className="tp-add-student-btn"
                         style={{ background: '#0284c7' }}
@@ -3156,6 +3198,20 @@ export default function AdminDashboard() {
                       classColor={CLASS_COLORS[selectedClassIdx % CLASS_COLORS.length]}
                       onClose={() => setEditingStudent(null)}
                       onSave={handleUpdateStudent}
+                    />
+                  )}
+
+                  {showOptionalSettingsModal && (
+                    <OptionalSubjectSettingsModal
+                      isOpen={showOptionalSettingsModal}
+                      onClose={() => setShowOptionalSettingsModal(false)}
+                      config={optionalConfig}
+                      onConfigUpdated={setOptionalConfig}
+                      schoolId={activeSchoolId}
+                      branchKey={targetClass?.branchKey || targetClass?.branch || getBranchKeyByClass(targetClass?.className) || 'primary'}
+                      branchName={SCHOOL_BRANCHES[targetClass?.branchKey || targetClass?.branch || getBranchKeyByClass(targetClass?.className) || 'primary']?.name}
+                      classKey={targetClass?.classId || targetClass?.className || String(selectedClassIdx)}
+                      className={targetClass?.className}
                     />
                   )}
 

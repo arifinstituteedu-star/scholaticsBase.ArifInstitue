@@ -20,6 +20,11 @@ import SectionErrorBoundary from './SectionErrorBoundary.jsx';
 import { convertToWebP } from '../utils/imageOptimizer.js';
 import AddNoticeModal from './AddNoticeModal.jsx';
 import { getNotices, canUserAccessNotice, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles, canUserPostNotice } from '../utils/noticeStorage.js';
+import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
+import GroupOptionalSubjectPanel from './GroupOptionalSubjectPanel.jsx';
+import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
+import { StudentRosterSkeleton } from './SkeletonLoader.jsx';
+import { useDelayedLoading } from '../utils/optimisticSync.js';
 
 /* ──────────────────────────────────────────
    SVG Icon Components
@@ -807,8 +812,9 @@ function AddGroupModal({ onClose, onAdd, classColor, className = '' }) {
 /* ──────────────────────────────────────────
    GroupRoster – ultra-modern group overview
    ────────────────────────────────────────── */
-function GroupRoster({ classData, classIdx, onBack, onSelectGroup, onAddGroup, onDeleteGroups, visibleGroups = null, isReadOnly = false, canModifyClass = true }) {
+function GroupRoster({ classData, classIdx, onBack, onSelectGroup, onAddGroup, onDeleteGroups, visibleGroups = null, isReadOnly = false, canModifyClass = true, optionalConfig = null, onOptionalConfigUpdated = null, activeSchoolId = '', isAdminUser = false }) {
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showOptionalSettings, setShowOptionalSettings] = useState(false);
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedGroups, setSelectedGroups] = useState(new Set());
   const [showConfirm, setShowConfirm] = useState(false);
@@ -856,8 +862,29 @@ function GroupRoster({ classData, classIdx, onBack, onSelectGroup, onAddGroup, o
     setShowAddModal(false);
   };
 
+  const resolvedBranchKey = classData?.branchKey || classData?.branchId || classData?.branch || getBranchKeyByClass(classData?.className) || 'primary';
+  const classKey = classData?.classId || classData?.className || String(classIdx);
+  const classOptionalSettings = getClassOptionalSettings(optionalConfig, {
+    branchKey: resolvedBranchKey,
+    classKey,
+    sessionId: optionalConfig?.activeSession,
+  });
+
   return (
     <>
+      {showOptionalSettings && (
+        <OptionalSubjectSettingsModal
+          isOpen={showOptionalSettings}
+          onClose={() => setShowOptionalSettings(false)}
+          config={optionalConfig}
+          onConfigUpdated={onOptionalConfigUpdated}
+          schoolId={activeSchoolId}
+          branchKey={resolvedBranchKey}
+          branchName={SCHOOL_BRANCHES[resolvedBranchKey]?.name || resolvedBranchKey}
+          classKey={classKey}
+          className={classData?.className}
+        />
+      )}
       {!isReadOnly && showAddModal && (
         <AddGroupModal
           onClose={() => setShowAddModal(false)}
@@ -900,6 +927,31 @@ function GroupRoster({ classData, classIdx, onBack, onSelectGroup, onAddGroup, o
           </div>
           <h2 className="tp-section-title">{classData?.className} — Groups Portal</h2>
         </div>
+        {!isReadOnly && isAdminUser && (
+          <button
+            type="button"
+            onClick={() => setShowOptionalSettings(true)}
+            style={{
+              marginLeft: 'auto',
+              padding: '8px 14px',
+              borderRadius: 10,
+              border: classOptionalSettings.optionalSubjectEnabled ? '1.5px solid #22c55e' : '1.5px solid #cbd5e1',
+              background: classOptionalSettings.optionalSubjectEnabled ? '#f0fdf4' : '#ffffff',
+              color: classOptionalSettings.optionalSubjectEnabled ? '#15803d' : '#334155',
+              fontWeight: 700,
+              fontSize: 12.5,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <span>⚙️ Optional Subject:</span>
+            <span style={{ fontWeight: 800 }}>
+              {classOptionalSettings.optionalSubjectEnabled ? 'ON' : 'OFF'}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* KPI Stats Bar */}
@@ -1188,6 +1240,10 @@ function StudentRoster({
   onViewStudentProfile,
   isReadOnly = false,
   canModifyClass = true,
+  optionalConfig = null,
+  onOptionalConfigUpdated = null,
+  activeSchoolId = '',
+  actorName = 'Administrator',
 }) {
   const safeGroupName = typeof groupName === 'object' && groupName !== null
     ? (groupName.name || groupName.id || 'Group')
@@ -1671,6 +1727,21 @@ function StudentRoster({
           )}
         </div>
       </div>
+
+      {/* Optional Subject Configuration & Allocation (only shown when enabled for this class) */}
+      <GroupOptionalSubjectPanel
+        config={optionalConfig}
+        onConfigUpdated={onOptionalConfigUpdated}
+        schoolId={activeSchoolId}
+        branchKey={classData?.branchKey || classData?.branchId || classData?.branch || getBranchKeyByClass(classData?.className) || 'primary'}
+        classKey={classData?.classId || classData?.className || String(classIdx)}
+        className={classData?.className}
+        groupName={safeGroupName}
+        students={students}
+        compulsorySubjects={savedSubjects}
+        isReadOnly={isReadOnly || !canManage}
+        actorName={actorName}
+      />
 
       {/* Student List Cards Section */}
       <div className="tp-detail-card tp-group-roster-container" style={{ margin: '0 20px 24px', padding: '20px 22px', borderRadius: 16, background: '#ffffff', border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.02)' }}>
@@ -2825,6 +2896,9 @@ function DetailContent({
   onSaveClassRoutine,
   timeSlots = [],
   onSaveTimeSlots,
+  optionalConfig = null,
+  onOptionalConfigUpdated = null,
+  hasLoadedRemoteData = true,
 }) {
   const { user } = useAuth();
   const { schoolProfile } = useSchoolProfile();
@@ -2902,8 +2976,17 @@ function DetailContent({
     cancelClassDelete();
   };
 
+  const showInitialStudentsSkeleton = useDelayedLoading(section === 'students' && !hasLoadedRemoteData && (!classes || classes.length === 0), 150);
+
   /* ── STUDENTS: multi-level navigation (school branch → class list → group → roster) ── */
   if (section === 'students') {
+    if (showInitialStudentsSkeleton) {
+      return (
+        <div style={{ padding: '20px' }}>
+          <StudentRosterSkeleton count={6} />
+        </div>
+      );
+    }
     if (selectedClass !== null) {
       if (selectedGroup !== null) {
         const currentClass = classes[selectedClass];
@@ -2954,6 +3037,10 @@ function DetailContent({
             onViewStudentProfile={onViewStudentProfile}
             isReadOnly={isReadOnly}
             canModifyClass={canModifyClass(selectedClass)}
+            optionalConfig={optionalConfig}
+            onOptionalConfigUpdated={onOptionalConfigUpdated}
+            activeSchoolId={activeSchoolId}
+            actorName={user?.name || user?.userId || 'Administrator'}
           />
         );
       }
@@ -2973,6 +3060,10 @@ function DetailContent({
             : (classes[selectedClass]?.groups || [])}
           isReadOnly={isReadOnly}
           canModifyClass={canModifyClass(selectedClass)}
+          optionalConfig={optionalConfig}
+          onOptionalConfigUpdated={onOptionalConfigUpdated}
+          activeSchoolId={activeSchoolId}
+          isAdminUser={user?.role === 'admin' || user?.role === 'principal' || user?.isSuperAdmin}
         />
       );
     }
@@ -3265,6 +3356,28 @@ export default function TeacherPanel() {
   const [selectedRoutineGroup, setSelectedRoutineGroup] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [hasLoadedRemoteData, setHasLoadedRemoteData] = useState(false);
+  const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+
+  useEffect(() => {
+    let active = true;
+    loadOptionalConfig(activeSchoolId).then((cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const unsubRemote = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const onCfgUpdate = (e) => {
+      if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
+        setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
+      }
+    };
+    window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    return () => {
+      active = false;
+      unsubRemote?.();
+      window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    };
+  }, [activeSchoolId]);
 
   /* Stateful class roster — loaded from localStorage or Firestore.
    * DO NOT fall back to classSections default data here — that placeholder data
@@ -4389,6 +4502,9 @@ export default function TeacherPanel() {
               onSaveClassRoutine={handleSaveClassRoutine}
               timeSlots={timeSlots}
               onSaveTimeSlots={setTimeSlots}
+              optionalConfig={optionalConfig}
+              onOptionalConfigUpdated={setOptionalConfig}
+              hasLoadedRemoteData={hasLoadedRemoteData}
             />
           </>
         )}

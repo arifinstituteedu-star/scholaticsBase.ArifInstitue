@@ -4,18 +4,102 @@ import { getBangladeshGradeInfo, getDynamicGradeInfo, getDynamicGradeInfoWithCom
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useViewMode } from '../context/ViewModeContext.jsx';
-import { getSchoolNameByClass, getBranchKeyByClass, getBranchByClass, SCHOOL_BRANCHES, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
+import { getSchoolNameByClass, getBranchKeyByClass, getBranchByClass, getResolvedBranches, SCHOOL_BRANCHES, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
 import useTranslation from '../hooks/useTranslation.js';
 import useConfirm from '../hooks/useConfirm.js';
 import useAlert from '../hooks/useAlert.js';
 import { convertToWebP } from '../utils/imageOptimizer.js';
 import PrintContainer from './PrintContainer.jsx';
+import { ExamDirectorySkeleton } from './SkeletonLoader.jsx';
+import { useDelayedLoading } from '../utils/optimisticSync.js';
+import defaultLogo from '../greenfield_logo.webp';
 import './ExamResultView.css';
+import { calculateStudentResult } from '../utils/resultCalculationEngine.js';
+import {
+  loadOptionalConfig,
+  readOptionalConfigLocal,
+  getClassOptionalSettings,
+  getGroupOptionalSubjects,
+  getGroupAllocations,
+  buildExamOptionalSnapshot,
+  isStudentApplicableForSubject,
+  subscribeToOptionalConfig,
+} from '../api/optionalSubjects.js';
 
 /* ─────────────────────────────────────────────────────────────
    Student Results Data with Father's Name
    ───────────────────────────────────────────────────────────── */
 const STUDENT_RESULTS_DATA = [];
+
+const BENGALI_CHAR_REGEX = /[\u0980-\u09FF]/;
+const containsBengali = (value) => BENGALI_CHAR_REGEX.test(String(value || ''));
+const MARKSHEET_SERIF_FONT = "'Times New Roman', Georgia, 'Noto Serif Bengali', 'Merriweather', serif";
+const BENGALI_SERIF_FONT = "'Noto Serif Bengali', 'Times New Roman', Georgia, serif";
+
+const getBengaliSafeStyle = (text, baseStyle = {}) => {
+  if (!containsBengali(text)) {
+    return { fontFamily: MARKSHEET_SERIF_FONT, ...baseStyle };
+  }
+  const safeWeight = String(baseStyle.fontWeight || '') === '900' ? '800' : baseStyle.fontWeight;
+  return {
+    ...baseStyle,
+    ...(safeWeight !== undefined ? { fontWeight: safeWeight } : {}),
+    fontFamily: BENGALI_SERIF_FONT,
+    letterSpacing: 'normal',
+    wordSpacing: 'normal',
+    textTransform: 'none',
+    fontSynthesis: 'none',
+    lineHeight: baseStyle.lineHeight || 1.35,
+  };
+};
+
+/**
+ * Resolves the exact institution/branch name for a marksheet using:
+ * 1. Explicit examSession.branchKey (normalized 'high-school' -> 'secondary')
+ * 2. Fallback getBranchKeyByClass(studentClass)
+ * 3. Configured branch name in schoolProfile.branchNames, or schoolProfile.schoolName
+ */
+const resolveMarksheetInstitutionName = (studentClass, examSession, schoolProfile) => {
+  const rawBranch = String(examSession?.branchKey || '').trim().toLowerCase();
+  const normalizedBranch =
+    rawBranch === 'high-school' || rawBranch === 'high_school'
+      ? 'secondary'
+      : ['primary', 'secondary', 'college'].includes(rawBranch)
+        ? rawBranch
+        : getBranchKeyByClass(studentClass);
+
+  if (normalizedBranch) {
+    const resolved = getResolvedBranches(schoolProfile);
+    const branchName = resolved?.[normalizedBranch]?.name;
+    if (branchName) return branchName;
+  }
+  return getSchoolNameByClass(studentClass, schoolProfile) || schoolProfile?.schoolName || '';
+};
+
+const ensureBengaliFontsLoaded = async () => {
+  if (typeof document === 'undefined' || !document.fonts) return;
+  try {
+    await Promise.race([
+      Promise.all([
+        document.fonts.ready,
+        document.fonts.load('400 16px "Noto Serif Bengali"').catch(() => []),
+        document.fonts.load('700 16px "Noto Serif Bengali"').catch(() => []),
+        document.fonts.load('800 24px "Noto Serif Bengali"').catch(() => []),
+        document.fonts.load('900 24px "Noto Serif Bengali"').catch(() => []),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
+    await new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+      } else {
+        setTimeout(resolve, 32);
+      }
+    });
+  } catch {
+    // Non-blocking fallback
+  }
+};
 
 const extractGroupLabel = (g) => {
   if (!g) return '';
@@ -240,8 +324,34 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   // Exam States
   const [examSessions, setExamSessions] = useState(() => getStoredExamSessions(activeSchoolId));
+  const [hasLoadedExamsRemote, setHasLoadedExamsRemote] = useState(false);
+  const showExamDirectorySkeleton = useDelayedLoading(!hasLoadedExamsRemote && examSessions.length === 0, 150);
   const [selectedExamSession, setSelectedExamSession] = useState(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
+  const [editingExam, setEditingExam] = useState(null);
+  const [tabulationPaperSize, setTabulationPaperSize] = useState('a4'); // 'a4' | 'a3'
+  const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+
+  useEffect(() => {
+    let active = true;
+    loadOptionalConfig(activeSchoolId).then((cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const unsubRemote = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const onCfgUpdate = (e) => {
+      if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
+        setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
+      }
+    };
+    window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    return () => {
+      active = false;
+      unsubRemote?.();
+      window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    };
+  }, [activeSchoolId]);
   const [deletedExamKeys, setDeletedExamKeys] = useState(() => {
     if (typeof window === 'undefined' || !window.localStorage) return [];
     try {
@@ -263,6 +373,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       setDeletedExamKeys([]);
     }
   }, [activeSchoolId]);
+
+  const handleEditExamSessionCard = (e, exam) => {
+    if (e) e.stopPropagation();
+    if (readOnly) return;
+    setEditingExam(exam);
+    setShowConfigModal(true);
+  };
 
   const handleDeleteExamSessionCard = async (e, exam) => {
     if (e) e.stopPropagation();
@@ -372,6 +489,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     const unsubscribe = subscribeToResults(
       (snapshot) => {
         if (!snapshot || !snapshot.docs) return;
+        setHasLoadedExamsRemote(true);
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
           const key = data.resultId || item.id;
@@ -481,6 +599,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     const unsubscribe = subscribeToExams(
       (snapshot) => {
         if (!snapshot || !snapshot.docs) return;
+        setHasLoadedExamsRemote(true);
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
           const examId = data.examId || item.id;
@@ -1184,6 +1303,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         marks: calculatedMarks,
         cqMarks: rawCq,
         mcqMarks: rawMcq,
+        isAbsent: Boolean(result.isAbsent) || String(result.resultStatus || result.status || '').toLowerCase() === 'absent',
+        resultStatus: result.resultStatus || (result.isAbsent ? 'Absent' : gradeInfo.status),
         status: gradeInfo.status,
         grade: gradeInfo.grade,
         gradePoint: gradeInfo.gradePoint,
@@ -1262,6 +1383,15 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   // Returns the expected subject list for a student based on their exam config or class+group config
   const getExpectedSubjects = (student) => {
+    if (selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled) {
+      const snap = selectedExamSession.optionalSnapshot;
+      const compulsory = (snap.compulsorySubjects || []).map((s) => String(s || '').trim()).filter(Boolean);
+      const applicableOptional = (snap.optionalSubjects || [])
+        .map((o) => String(o.subjectName || '').trim())
+        .filter((subName) => subName && isStudentApplicableForSubject(selectedExamSession, student, subName));
+      return Array.from(new Set([...compulsory, ...applicableOptional]));
+    }
+
     if (selectedExamSession?.subjectRules && Object.keys(selectedExamSession.subjectRules).length > 0) {
       return Object.keys(selectedExamSession.subjectRules).map((sub) => String(sub || '').trim()).filter(Boolean);
     }
@@ -1298,6 +1428,91 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   };
 
   const calculateResultSummary = (subjects = [], complete = true, studentObj = null) => {
+    const snap = selectedExamSession?.optionalSnapshot;
+    if (snap?.optionalSubjectEnabled) {
+      const rules = selectedExamSession?.subjectRules || {};
+      const optDefsByName = new Map(
+        (snap.optionalSubjects || []).map((o) => [String(o.subjectName || '').trim().toLowerCase(), o])
+      );
+      const enteredMap = new Map(
+        (subjects || []).map((s) => [String(s.subject || '').trim().toLowerCase(), s])
+      );
+      const expectedList = studentObj
+        ? getExpectedSubjects(studentObj)
+        : Array.from(new Set([...(snap.compulsorySubjects || []), ...(snap.optionalSubjects || []).map((o) => o.subjectName)]));
+
+      const engineInputs = expectedList.map((subName) => {
+        const key = String(subName || '').trim().toLowerCase();
+        const optDef = optDefsByName.get(key);
+        const isOptional = Boolean(optDef);
+        const entered = enteredMap.get(key);
+        const rule = rules[subName] || (optDef ? {
+          cqTotal: optDef.cqTotal,
+          cqPass: optDef.cqPass,
+          mcqTotal: optDef.mcqTotal,
+          mcqPass: optDef.mcqPass,
+          hasMcq: optDef.hasMcq,
+          totalMarks: optDef.fullMarks,
+          passMarks: optDef.passMarks,
+        } : { totalMarks: 100, passMarks: 33 });
+        const resolved = resolveRuleTotals(rule);
+
+        if (!entered) {
+          return {
+            subject: subName,
+            subjectType: isOptional ? 'optional' : 'compulsory',
+            resultStatus: 'Pending',
+            marks: null,
+            fullMarks: resolved.totalMarks,
+            passMarks: resolved.passMarks,
+            credit: optDef?.credit ?? 1,
+            weight: optDef?.weight ?? 1,
+          };
+        }
+
+        const isAbsent = Boolean(entered.isAbsent) || String(entered.status || entered.resultStatus || '').toLowerCase() === 'absent';
+        return {
+          subject: subName,
+          subjectType: isOptional ? 'optional' : 'compulsory',
+          resultStatus: isAbsent ? 'Absent' : 'Entered',
+          isAbsent,
+          marks: entered.marks,
+          cqMarks: entered.cqMarks,
+          mcqMarks: entered.mcqMarks,
+          cqPass: rule.cqPass,
+          mcqPass: rule.mcqPass,
+          hasCqMcq: resolved.hasCqMcq,
+          hasMcq: resolved.hasMcq,
+          fullMarks: resolved.totalMarks,
+          passMarks: resolved.passMarks,
+          credit: optDef?.credit ?? 1,
+          weight: optDef?.weight ?? 1,
+        };
+      });
+
+      const calc = calculateStudentResult({
+        subjects: engineInputs,
+        profile: snap.calculationSnapshot,
+        gradeScale: snap.calculationSnapshot?.gradeScaleBands,
+      });
+
+      return {
+        totalMarks: calc.totalMarks,
+        maxMarks: calc.maxMarks,
+        percentage: calc.percentage,
+        average: calc.includedSubjects.length > 0 ? Math.round((calc.totalMarks / calc.includedSubjects.length) * 10) / 10 : 0,
+        averageGrade: calc.finalGrade,
+        gradePoint: calc.finalGpa,
+        baseGpa: calc.baseGpa,
+        optionalBonus: calc.optionalBonus,
+        proficiency: calc.status === 'Pending' ? 'Result Pending' : (calc.status === 'Fail' ? 'Fail' : (snap.calculationSnapshot?.name || 'Pass')),
+        status: calc.status,
+        isOptionalMode: true,
+        compulsorySubjects: calc.compulsorySubjects,
+        optionalSubjects: calc.optionalSubjects,
+      };
+    }
+
     const rules = selectedExamSession?.subjectRules || {};
     let totalMarksObtained = 0;
     let maxConfiguredMarks = 0;
@@ -1378,11 +1593,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const rankedFilteredResults = useMemo(() => {
     const withFlags = filteredResults.map((student) => {
       const complete = isResultComplete(student);
-      const summary = calculateResultSummary(student.subjects, complete);
+      const summary = calculateResultSummary(student.subjects, complete, student);
       return {
         ...student,
         averageMarks: complete ? calculateAverageMarks(student.subjects) : 0,
-        averageGpa: complete ? calculateAverageGpa(student.subjects) : 0,
+        averageGpa: complete ? (summary.isOptionalMode ? summary.gradePoint : calculateAverageGpa(student.subjects)) : 0,
+        baseGpa: summary.baseGpa ?? null,
+        optionalBonus: summary.optionalBonus ?? null,
         isComplete: complete,
         status: summary.status,
       };
@@ -1477,8 +1694,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   };
 
   const computeMarksheetZoom = () => {
-    // Usable printable height safety limit for A4 portrait (@ 96 DPI: 289mm = ~1092px max, 900px is safe 1-page target)
-    const TARGET_H = 900;
+    // Usable printable height safety limit for A4 portrait (@ 96 DPI: 287mm = ~1085px)
+    const TARGET_H = 1085;
 
     const el = document.querySelector('.transcript-container');
     if (!el) return 1.0;
@@ -1510,14 +1727,15 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     return Math.max(0.60, Math.min(1.0, calculatedZoom));
   };
 
-  const _triggerMarksheetPrint = () => {
+  const _triggerMarksheetPrint = async () => {
+    await ensureBengaliFontsLoaded();
     document.body.classList.remove('print-mode-tabulation');
     document.body.classList.add('print-mode-transcript');
 
     const buildStyleContent = () => [
       '@media print {',
-      '  @page { size: A4 portrait !important; margin: 0mm !important; }',
-      '  @page portrait-page { size: A4 portrait !important; margin: 0mm !important; }',
+      '  @page { size: A4 portrait !important; margin: 2mm !important; }',
+      '  @page portrait-page { size: A4 portrait !important; margin: 2mm !important; }',
       '  html, body {',
       '    width: 100% !important;',
       '    min-width: 100% !important;',
@@ -1534,6 +1752,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       '  body.print-mode-transcript .mark-sheet-print-area-wrapper,',
       '  body.print-mode-transcript .print-wrapper-root,',
       '  body.print-mode-transcript .print-container,',
+      '  body.print-mode-transcript .print-single-page,',
       '  body.print-mode-transcript [data-print-container="true"] {',
       '    page: portrait-page !important;',
       '    position: static !important;',
@@ -1548,6 +1767,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       '    height: auto !important;',
       '    min-height: 0 !important;',
       '    max-height: none !important;',
+      '    zoom: 1 !important;',
       '    margin: 0 !important;',
       '    padding: 0 !important;',
       '    background: #ffffff !important;',
@@ -1593,31 +1813,45 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       '    width: 100% !important;',
       '    min-width: 100% !important;',
       '    max-width: 100% !important;',
+      '    min-height: 291mm !important;',
+      '    height: 291mm !important;',
+      '    max-height: 291mm !important;',
+      '    padding: 18px 24px !important;',
       '    box-sizing: border-box !important;',
-      '    margin: 0 !important;',
-      '    border: none !important;',
-      '    outline: none !important;',
+      '    margin: 0 auto !important;',
+      '    display: flex !important;',
+      '    flex-direction: column !important;',
+      '    border: 4px double #1e3a8a !important;',
+      '    outline: 2px solid #b91c1c !important;',
+      '    outline-offset: -7px !important;',
       '    box-shadow: none !important;',
-      '    border-radius: 0 !important;',
-      '    background: #ffffff !important;',
+      '    border-radius: 14px !important;',
+      '    background-color: #FFF2F2 !important;',
+      '    background: #FFF2F2 !important;',
       '    -webkit-print-color-adjust: exact !important;',
       '    print-color-adjust: exact !important;',
       '    overflow: visible !important;',
       '    page-break-inside: avoid !important;',
       '    break-inside: avoid !important;',
       '  }',
+      '  body.print-mode-transcript .transcript-content-body {',
+      '    flex: 1 1 auto !important;',
+      '    display: flex !important;',
+      '    flex-direction: column !important;',
+      '    justify-content: space-between !important;',
+      '  }',
       '  body.print-mode-transcript .transcript-info-label {',
       '    font-size: 11.5px !important;',
       '    color: #1e3a8a !important;',
       '    font-weight: 700 !important;',
-      '    font-family: "Times New Roman", Georgia, serif !important;',
+      '    font-family: "Times New Roman", Georgia, "Noto Serif Bengali", serif !important;',
       '    white-space: nowrap !important;',
       '  }',
       '  body.print-mode-transcript .transcript-info-value {',
       '    font-size: 13px !important;',
       '    color: #0f172a !important;',
       '    font-weight: 800 !important;',
-      '    font-family: "Times New Roman", Georgia, serif !important;',
+      '    font-family: "Times New Roman", Georgia, "Noto Serif Bengali", serif !important;',
       '    text-align: right !important;',
       '  }',
       '  body.print-mode-transcript .transcript-grading-box {',
@@ -1632,22 +1866,36 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       '  }',
       '  body.print-mode-transcript .transcript-performance-table {',
       '    width: 100% !important;',
-      '    table-layout: auto !important;',
+      '    max-width: 100% !important;',
+      '    margin: 0 !important;',
+      '    table-layout: fixed !important;',
       '  }',
       '  body.print-mode-transcript .transcript-performance-table th {',
       '    background: #1e3a8a !important;',
       '    color: #ffffff !important;',
       '    font-weight: 800 !important;',
-      '    font-family: "Times New Roman", Georgia, serif !important;',
+      '    font-family: "Times New Roman", Georgia, "Noto Serif Bengali", serif !important;',
+      '    padding: 6px 10px !important;',
+      '  }',
+      '  body.print-mode-transcript .transcript-performance-table td {',
+      '    padding: 4.5px 10px !important;',
+      '  }',
+      '  body.print-mode-transcript .transcript-performance-table th:first-child,',
+      '  body.print-mode-transcript .transcript-performance-table td:first-child {',
+      '    padding-left: 14px !important;',
       '  }',
       '  body.print-mode-transcript .transcript-performance-table th,',
       '  body.print-mode-transcript .transcript-performance-table td {',
-      '    word-break: normal !important;',
+      '    word-break: break-word !important;',
+      '    overflow-wrap: break-word !important;',
       '    white-space: normal !important;',
+      '    box-sizing: border-box !important;',
       '  }',
       '  body.print-mode-transcript .transcript-table-container {',
-      '    overflow: visible !important;',
+      '    overflow: hidden !important;',
       '    width: 100% !important;',
+      '    max-width: 100% !important;',
+      '    box-sizing: border-box !important;',
       '  }',
       '  body.print-mode-transcript .transcript-summary-grid {',
       '    display: grid !important;',
@@ -1663,17 +1911,28 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       '    border-right: none !important;',
       '    grid-column: auto !important;',
       '  }',
+      '  body.print-mode-transcript .bengali-serif-safe {',
+      '    font-family: "Noto Serif Bengali", "Times New Roman", Georgia, serif !important;',
+      '    letter-spacing: normal !important;',
+      '    word-spacing: normal !important;',
+      '    text-transform: none !important;',
+      '    font-synthesis: none !important;',
+      '    line-height: 1.35 !important;',
+      '  }',
+      '  body.print-mode-transcript .transcript-school-name.bengali-serif-safe {',
+      '    font-weight: 800 !important;',
+      '  }',
       '  body.print-mode-transcript .transcript-summary-label {',
       '    font-size: 9px !important;',
       '    color: #1e3a8a !important;',
       '    font-weight: 700 !important;',
-      '    font-family: "Times New Roman", Georgia, serif !important;',
+      '    font-family: "Times New Roman", Georgia, "Noto Serif Bengali", serif !important;',
       '  }',
       '  body.print-mode-transcript .transcript-summary-value {',
       '    font-size: 14px !important;',
       '    color: #0f172a !important;',
       '    font-weight: 800 !important;',
-      '    font-family: "Times New Roman", Georgia, serif !important;',
+      '    font-family: "Times New Roman", Georgia, "Noto Serif Bengali", serif !important;',
       '  }',
       '}',
     ].join('\n');
@@ -1696,8 +1955,9 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const handlePrintMarkSheet = async () => {
     if (typeof window === 'undefined') return;
     const element = document.querySelector('.transcript-container');
-    if (!element) {
-      _triggerMarksheetPrint();
+    await ensureBengaliFontsLoaded();
+    if (!element || containsBengali(element.textContent || '')) {
+      await _triggerMarksheetPrint();
       return;
     }
 
@@ -1867,7 +2127,11 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const handleDownloadPdf = async () => {
     if (typeof window === 'undefined') return;
     const element = document.querySelector('.transcript-container');
-    if (!element) return;
+    await ensureBengaliFontsLoaded();
+    if (!element || containsBengali(element.textContent || '')) {
+      await _triggerMarksheetPrint();
+      return;
+    }
 
     try {
       const studentName = (selectedStudent?.name || 'Student').replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
@@ -2003,10 +2267,127 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
    * Hides all DOM siblings of the tabulation sheet's ancestor chain so only
    * the sheet is in layout — allows multi-page pagination with position:static.
    */
-  const handlePrintTabulation = useCallback(() => {
+  const handlePrintTabulation = useCallback(async () => {
     if (typeof window === 'undefined') return;
+    await ensureBengaliFontsLoaded();
     const sheet = tabulationRef.current;
     if (!sheet) { window.print(); return; }
+
+    // Ensure all images (institution logo) inside tabulation sheet are fully loaded before printing
+    const imgs = Array.from(sheet.querySelectorAll('img'));
+    if (imgs.length > 0) {
+      await Promise.race([
+        Promise.all(
+          imgs.map((img) =>
+            img.complete && img.naturalWidth > 0
+              ? Promise.resolve()
+              : new Promise((resolve) => {
+                  img.addEventListener('load', resolve, { once: true });
+                  img.addEventListener('error', resolve, { once: true });
+                })
+          )
+        ),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    }
+
+    // Adjust colSpan on repeated header row to match ONLY visible print columns (ending at GPA)
+    const repeatHeaderTh = sheet.querySelector('.print-header-repeat-row th');
+    const prevColSpan = repeatHeaderTh ? repeatHeaderTh.getAttribute('colspan') : null;
+    const headRow = sheet.querySelector('.tabulation-table-head-row');
+    if (repeatHeaderTh && headRow) {
+      const visibleHeadCols = Array.from(headRow.children).filter(
+        (th) => !th.classList.contains('mark-sheet-no-print') && !th.classList.contains('tabulation-print-hide-after-gpa')
+      ).length;
+      if (visibleHeadCols > 0) {
+        repeatHeaderTh.setAttribute('colspan', String(visibleHeadCols));
+      }
+    }
+
+    // Hide .mark-sheet-no-print & .tabulation-print-hide-after-gpa <col> tracks
+    const noPrintCols = Array.from(sheet.querySelectorAll('colgroup col.mark-sheet-no-print, colgroup col.tabulation-print-hide-after-gpa')).map((col) => ({
+      col,
+      display: col.style.display,
+      width: col.style.width,
+    }));
+    noPrintCols.forEach(({ col }) => {
+      col.style.display = 'none';
+      col.style.width = '0px';
+    });
+
+    // Measure actual text widths using loaded Bengali/English fonts to size each column proportionally
+    const visibleCols = Array.from(sheet.querySelectorAll('colgroup col')).filter(
+      (col) => !col.classList.contains('mark-sheet-no-print') && !col.classList.contains('tabulation-print-hide-after-gpa')
+    );
+    const prevColWidths = visibleCols.map((col) => ({ col, width: col.style.width }));
+
+    let requiredWidthPx = 0;
+    try {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      const measureTextPx = (text, fontSpec) => {
+        if (!ctx) return String(text || '').length * 7;
+        ctx.font = fontSpec;
+        return Math.ceil(ctx.measureText(String(text || '')).width);
+      };
+
+      const headFont = '800 10px "Noto Serif Bengali", "Times New Roman", system-ui, sans-serif';
+      const studentFont = '800 10.67px "Noto Serif Bengali", "Times New Roman", system-ui, sans-serif';
+      const cellFont = '700 10px "Noto Serif Bengali", "Times New Roman", system-ui, sans-serif';
+      const badgeMinPx = measureTextPx('Pending', '800 9.33px system-ui, sans-serif') + 14;
+
+      const visibleHeadThs = headRow
+        ? Array.from(headRow.children).filter(
+            (th) => !th.classList.contains('mark-sheet-no-print') && !th.classList.contains('tabulation-print-hide-after-gpa')
+          )
+        : [];
+      const bodyRows = Array.from(sheet.querySelectorAll('tbody tr'));
+
+      const colPxWidths = visibleHeadThs.map((th, colIdx) => {
+        const headerText = th.textContent?.trim() || '';
+        const isStudentNameCol = colIdx === 1;
+        let maxW = measureTextPx(headerText, headFont) + 12;
+
+        if (isStudentNameCol) {
+          maxW = Math.max(maxW, 95);
+          bodyRows.forEach((tr) => {
+            const visibleTds = Array.from(tr.children).filter(
+              (td) => !td.classList.contains('mark-sheet-no-print') && !td.classList.contains('tabulation-print-hide-after-gpa')
+            );
+            const cell = visibleTds[colIdx];
+            if (cell) {
+              const nameText = cell.textContent?.replace(/^[A-Z0-9]\s*/i, '').trim() || cell.textContent?.trim() || '';
+              maxW = Math.max(maxW, measureTextPx(nameText, studentFont) + 14);
+            }
+          });
+        } else if (colIdx >= 5 && colIdx < visibleHeadThs.length - 3) {
+          // Subject columns: ensure enough width for complete header AND "Pending" badge
+          maxW = Math.max(maxW, badgeMinPx);
+        } else {
+          bodyRows.forEach((tr) => {
+            const visibleTds = Array.from(tr.children).filter(
+              (td) => !td.classList.contains('mark-sheet-no-print') && !td.classList.contains('tabulation-print-hide-after-gpa')
+            );
+            const cell = visibleTds[colIdx];
+            if (cell) {
+              const txt = cell.textContent?.trim() || '';
+              if (txt) maxW = Math.max(maxW, Math.min(90, measureTextPx(txt, cellFont) + 10));
+            }
+          });
+        }
+        return maxW;
+      });
+
+      if (colPxWidths.length === visibleCols.length && colPxWidths.length > 0) {
+        requiredWidthPx = colPxWidths.reduce((s, w) => s + w, 0);
+        visibleCols.forEach((col, i) => {
+          const pct = ((colPxWidths[i] / requiredWidthPx) * 100).toFixed(2);
+          col.style.width = `${pct}%`;
+        });
+      }
+    } catch {
+      // Fallback to JSX colgroup percentages
+    }
 
     // Build ancestor list (from sheet up to body)
     const ancestors = [];
@@ -2067,14 +2448,20 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     document.body.classList.remove('print-mode-transcript');
     document.body.classList.add('print-mode-tabulation');
 
+    const A4_PRINTABLE_PX = 1065; // 297mm - 12mm margins - safety buffer
+    const autoUpgradeA3 = tabulationPaperSize === 'a4' && requiredWidthPx > A4_PRINTABLE_PX;
+    const isA3 = tabulationPaperSize === 'a3' || autoUpgradeA3;
+    const pageSizeCss = isA3 ? 'A3 landscape' : 'A4 landscape';
+    const pageMarginCss = isA3 ? '6mm 8mm' : '5mm 6mm';
+
     // Create a targeted print style element for tabulation print
     const printStyleEl = document.createElement('style');
     printStyleEl.id = 'tabulation-print-override';
     printStyleEl.textContent = `
       @media print {
         @page {
-          size: A4 landscape !important;
-          margin: 6mm 8mm !important;
+          size: ${pageSizeCss} !important;
+          margin: ${pageMarginCss} !important;
         }
         html, body {
           width: 100% !important;
@@ -2094,15 +2481,22 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           border: none !important;
           overflow: hidden !important;
         }
+        .results-tabulation-sheet,
+        .results-tabulation-sheet * {
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+          color-adjust: exact !important;
+        }
         .results-tabulation-sheet {
           display: block !important;
           position: static !important;
           width: 100% !important;
-          min-width: 100% !important;
+          min-width: 0 !important;
           max-width: 100% !important;
-          margin: 0 !important;
-          padding: 0 !important;
+          margin: 0 auto !important;
+          padding: 0 1.5mm !important;
           box-sizing: border-box !important;
+          font-family: 'Noto Serif Bengali', 'Times New Roman', Georgia, system-ui, sans-serif !important;
         }
         .results-tabulation-sheet .tp-table-container {
           border: none !important;
@@ -2112,14 +2506,88 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           margin: 0 !important;
           width: 100% !important;
           max-width: 100% !important;
+          overflow: visible !important;
+          overflow-x: visible !important;
         }
         .results-tabulation-sheet table {
           width: 100% !important;
           max-width: 100% !important;
-          min-width: 100% !important;
+          min-width: 0 !important;
           border-collapse: collapse !important;
-          table-layout: auto !important;
+          table-layout: fixed !important;
           margin: 0 !important;
+          font-size: var(--print-tab-cell-size) !important;
+        }
+        .results-tabulation-sheet thead {
+          display: table-header-group !important;
+        }
+        .results-tabulation-sheet tbody tr {
+          break-inside: avoid !important;
+          page-break-inside: avoid !important;
+        }
+        .results-tabulation-sheet .tabulation-print-hide-after-gpa,
+        .results-tabulation-sheet .mark-sheet-no-print {
+          display: none !important;
+          width: 0 !important;
+        }
+        .results-tabulation-sheet th,
+        .results-tabulation-sheet td,
+        .results-tabulation-sheet .tp-cell-nowrap {
+          white-space: nowrap !important;
+          word-break: keep-all !important;
+          overflow-wrap: normal !important;
+          hyphens: none !important;
+          padding: var(--print-tab-cell-pad) !important;
+          font-size: var(--print-tab-cell-size) !important;
+          line-height: 1.25 !important;
+          letter-spacing: normal !important;
+          box-sizing: border-box !important;
+        }
+        .results-tabulation-sheet td.tp-student-cell {
+          font-size: var(--print-tab-student-size) !important;
+        }
+        .results-tabulation-sheet .tabulation-table-head-row {
+          background: linear-gradient(135deg, #1a2e4a, #1e3a8a) !important;
+        }
+        .results-tabulation-sheet .tabulation-table-head-row th {
+          background: #1e3a8a !important;
+          background-image: linear-gradient(135deg, #1a2e4a, #1e3a8a) !important;
+          font-size: var(--print-tab-th-size) !important;
+          padding: 4px 3px !important;
+          text-transform: none !important;
+          letter-spacing: normal !important;
+        }
+        .results-tabulation-sheet .tp-avatar-text {
+          display: none !important;
+        }
+        .results-tabulation-sheet .tp-badge-light,
+        .results-tabulation-sheet .tp-badge-rank,
+        .results-tabulation-sheet .tp-badge-pending,
+        .results-tabulation-sheet .grade-badge {
+          padding: 1px 5px !important;
+          font-size: var(--print-tab-badge-size) !important;
+          white-space: nowrap !important;
+          display: inline-flex !important;
+          align-items: center !important;
+          justify-content: center !important;
+          flex-shrink: 0 !important;
+        }
+        .results-tabulation-sheet .tabulation-score-val {
+          font-size: var(--print-tab-cell-size) !important;
+        }
+        .results-tabulation-sheet .tabulation-cq-mcq {
+          font-size: 6.5pt !important;
+        }
+        .results-tabulation-sheet .print-institution-name {
+          font-size: var(--print-tab-inst-size) !important;
+          letter-spacing: normal !important;
+        }
+        .results-tabulation-sheet .print-title {
+          font-size: var(--print-tab-exam-size) !important;
+          letter-spacing: normal !important;
+        }
+        .results-tabulation-sheet .print-subtitle {
+          font-size: var(--print-tab-meta-size) !important;
         }
       }
     `;
@@ -2141,13 +2609,23 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       });
       const elOverride = document.getElementById('tabulation-print-override');
       if (elOverride) elOverride.remove();
+      if (repeatHeaderTh && prevColSpan !== null) {
+        repeatHeaderTh.setAttribute('colspan', prevColSpan);
+      }
+      noPrintCols.forEach(({ col, display, width }) => {
+        col.style.display = display;
+        col.style.width = width;
+      });
+      prevColWidths.forEach(({ col, width }) => {
+        col.style.width = width;
+      });
       window.removeEventListener('afterprint', cleanup);
     };
     window.addEventListener('afterprint', cleanup);
 
-    // Small delay lets React flush DOM updates before print dialog opens
-    setTimeout(() => window.print(), 80);
-  }, []);
+    // Wait two animation frames so DOM + fonts are settled before print dialog opens
+    requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
+  }, [tabulationPaperSize, visibleSubjectColumns.length]);
 
   const selectedStudent = useMemo(() => {
     const student = rankedFilteredResults.find(student => student.key === selectedStudentKey) || null;
@@ -2723,6 +3201,30 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             borderCollapse: 'collapse',
             background: '#fff',
           }}>
+            {(() => {
+              const subCount = Math.max(1, visibleSubjectColumns.length);
+              const namePct = subCount >= 9 ? 11.5 : 14;
+              const fixedPct = 3.2 + namePct + 6.0 + 4.0 + 6.3 + 5.2 + 4.8 + 5.2 + 4.3; // SL + Name + Class + Roll + Group + Total + Avg + GPA + Rank
+              const subPct = Math.max(3, (100 - fixedPct) / subCount);
+              return (
+                <colgroup>
+                  {!readOnly && selectionMode && <col className="mark-sheet-no-print" style={{ width: '3%' }} />}
+                  <col style={{ width: '3.2%' }} />
+                  <col style={{ width: `${namePct}%` }} />
+                  <col style={{ width: '6%' }} />
+                  <col style={{ width: '4%' }} />
+                  <col style={{ width: '6.3%' }} />
+                  {visibleSubjectColumns.map((sub) => (
+                    <col key={sub} style={{ width: `${subPct.toFixed(2)}%` }} />
+                  ))}
+                  <col style={{ width: '5.2%' }} />
+                  <col style={{ width: '4.8%' }} />
+                  <col style={{ width: '5.2%' }} />
+                  <col className="tabulation-print-hide-after-gpa" style={{ width: '4.3%' }} />
+                  <col className="mark-sheet-no-print tabulation-print-hide-after-gpa" style={{ width: '6%' }} />
+                </colgroup>
+              );
+            })()}
             <thead>
               {/* ── Centered Institution, Branch & Exam Header (Repeated on Page 1, Page 2, Page 3...) ── */}
               <tr className="print-header-repeat-row">
@@ -2730,14 +3232,30 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                   <div className="print-header-centered" style={{ textAlign: 'center', width: '100%', margin: '0', paddingBottom: '6px' }}>
                     {/* Top Row: School Logo + School Name */}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '14px', flexWrap: 'wrap', paddingBottom: '6px', borderBottom: '1.5px solid #0f172a' }}>
-                      {schoolLogoUrl ? (
-                        <img src={schoolLogoUrl} alt="Logo" style={{ width: '42px', height: '42px', objectFit: 'contain', borderRadius: '6px' }} />
-                      ) : (
-                        <div style={{ width: '42px', height: '42px', background: '#1e3a8a', color: '#fff', borderRadius: '6px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', fontWeight: 800 }}>
-                          🏛️
-                        </div>
-                      )}
-                      <h1 className="print-institution-name" style={{ margin: 0, fontSize: '20pt', fontWeight: 900, color: '#1e3a8a', textTransform: 'uppercase', letterSpacing: '0.8px', fontFamily: "'Cinzel', Georgia, 'Times New Roman', serif" }}>
+                      <img
+                        src={schoolLogoUrl || defaultLogo}
+                        alt="Institution Logo"
+                        loading="eager"
+                        decoding="sync"
+                        onError={(e) => {
+                          if (e.currentTarget.dataset.fallbackApplied) return;
+                          e.currentTarget.dataset.fallbackApplied = '1';
+                          e.currentTarget.src = defaultLogo;
+                        }}
+                        style={{ width: '42px', height: '42px', objectFit: 'contain', borderRadius: '6px' }}
+                      />
+                      <h1
+                        className={`print-institution-name ${containsBengali(mainSchoolName) ? 'bengali-serif-safe' : ''}`}
+                        style={getBengaliSafeStyle(mainSchoolName, {
+                          margin: 0,
+                          fontSize: '20pt',
+                          fontWeight: 900,
+                          color: '#1e3a8a',
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.8px',
+                          fontFamily: "'Cinzel', Georgia, 'Times New Roman', 'Noto Serif Bengali', serif",
+                        })}
+                      >
                         {mainSchoolName}
                       </h1>
                     </div>
@@ -2782,8 +3300,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.total')}</th>
                 <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.avg')}</th>
                 <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.gpa')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.rank')}</th>
-                <th className="mark-sheet-no-print" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.action')}</th>
+                <th className="tabulation-print-hide-after-gpa" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.rank')}</th>
+                <th className="mark-sheet-no-print tabulation-print-hide-after-gpa" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.action')}</th>
               </tr>
             </thead>
             <tbody>
@@ -2833,6 +3351,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                     {visibleSubjectColumns.map((subjectName) => {
                       const subject = row.subjectMap[subjectName];
                       if (!subject) {
+                        const applicable = isStudentApplicableForSubject(selectedExamSession, row, subjectName);
+                        if (!applicable) {
+                          return (
+                            <td key={subjectName} style={{ padding: '12px 14px', textAlign: 'center' }}>
+                              <span style={{ color: '#64748b', fontSize: '11px', fontWeight: '700', background: '#f1f5f9', padding: '3px 8px', borderRadius: '6px', border: '1px solid #cbd5e1' }}>N/A</span>
+                            </td>
+                          );
+                        }
                         return (
                           <td key={subjectName} style={{ padding: '12px 14px', textAlign: 'center' }}>
                             <span style={{ color: '#d97706', fontSize: '11px', fontWeight: '700', background: '#fef3c7', padding: '3px 8px', borderRadius: '6px', border: '1px solid #fcd34d' }}>Pending</span>
@@ -2878,7 +3404,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                     <td className="tp-cell-nowrap tp-cell-center" style={{ padding: '12px 14px' }}>
                       {row.isComplete ? (
                         <span style={{ fontSize: '14.5px', fontWeight: '800', color: '#1a2e4a' }}>
-                          {calculateResultSummary(row.subjects, true).totalMarks}
+                          {calculateResultSummary(row.subjects, true, row).totalMarks}
                         </span>
                       ) : (
                         <span className="tp-badge-pending" style={{ background: '#fef3c7', color: '#d97706', border: '1px solid #fcd34d' }}>{t('results.pending')}</span>
@@ -2907,7 +3433,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                         <span className="tp-badge-pending" style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5' }}>{t('results.fail')}</span>
                       )}
                     </td>
-                    <td className="tp-cell-nowrap tp-cell-center" style={{ padding: '12px 14px' }}>
+                    <td className="tp-cell-nowrap tp-cell-center tabulation-print-hide-after-gpa" style={{ padding: '12px 14px' }}>
                       {row.position ? (
                         <span className="tp-badge-rank">#{row.position}</span>
                       ) : (
@@ -2925,7 +3451,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                         </span>
                       )}
                     </td>
-                    <td className="mark-sheet-no-print tp-cell-center" style={{ padding: '12px 14px' }}>
+                    <td className="mark-sheet-no-print tabulation-print-hide-after-gpa tp-cell-center" style={{ padding: '12px 14px' }}>
                       <button
                         type="button"
                         onClick={(event) => {
@@ -3030,6 +3556,33 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         {/* ── Screen-Only Bottom Action Toolbar ── */}
         <div className="results-list-actions mark-sheet-no-print" style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '10px', padding: '14px 18px', background: '#f8fafc', border: '1.5px solid #e2e8f0', borderTop: '1px solid #e2e8f0', flexWrap: 'wrap', borderRadius: '14px', marginTop: '16px' }}>
           {selectionMode && <span style={{ marginRight: 'auto', color: '#1a2e4a', fontSize: '13px', fontWeight: '700' }}>{selectedResultKeys.length} selected</span>}
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <label htmlFor="tabulation-paper-select" style={{ fontSize: 12, fontWeight: 700, color: '#475569' }}>
+              Paper:
+            </label>
+            <select
+              id="tabulation-paper-select"
+              value={tabulationPaperSize}
+              onChange={(e) => setTabulationPaperSize(e.target.value)}
+              style={{
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid #cbd5e1',
+                background: '#ffffff',
+                fontSize: 12.5,
+                fontWeight: 700,
+                color: '#0f172a',
+              }}
+            >
+              <option value="a4">A4 Landscape (Default)</option>
+              <option value="a3">A3 Landscape (Wide)</option>
+            </select>
+            {visibleSubjectColumns.length >= 8 && tabulationPaperSize === 'a4' && (
+              <span style={{ fontSize: 11, fontWeight: 700, color: '#b45309', background: '#fef3c7', padding: '3px 8px', borderRadius: 6 }}>
+                Tip: A3 recommended for {visibleSubjectColumns.length} subjects
+              </span>
+            )}
+          </div>
           <button
             type="button"
             onClick={handlePrintTabulation}
@@ -3037,6 +3590,9 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           >
             🖨️ Print Tabulation Sheet
           </button>
+          <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: '600' }}>
+            💡 Enable &ldquo;Background graphics&rdquo; in Chrome Print to keep all colors in PDF.
+          </span>
           {!readOnly && selectionMode && (
             <button
               type="button"
@@ -3206,22 +3762,55 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         };
       } else if (count <= 11) {
         return {
-          cardPadding: '10px 14px',
-          schoolNameFont: '18px',
-          headerMargin: '6px',
-          dividerMargin: '8px',
-          studentSectionMargin: '8px',
-          infoPadding: '2px 0',
-          infoLabelFont: '9.5px',
-          infoValueFont: '10.5px',
-          photoWidth: '85px',
-          photoHeight: '98px',
+          cardPadding: '20px 24px',
+          schoolNameFont: '22px',
+          headerMargin: '10px',
+          dividerMargin: '14px',
+          studentSectionMargin: '14px',
+          infoPadding: '3px 0',
+          infoLabelFont: '10.5px',
+          infoValueFont: '11.5px',
+          photoWidth: '100px',
+          photoHeight: '118px',
+          gradingFont: '9px',
+          gradingPadding: '2px 4px',
+          tableMargin: '14px',
+          tableHeaderPadding: '6px 12px',
+          tableHeaderFont: '10.5px',
+          tableCellPadding: '5px 12px',
+          subjectFont: '11.5px',
+          marksFont: '12.5px',
+          highestMarkFont: '12px',
+          badgePadding: '2px 9px',
+          badgeFont: '11px',
+          grandTotalPadding: '7px 12px',
+          grandTotalFont: '12px',
+          summaryMargin: '18px',
+          summaryPadding: '8px',
+          summaryValueFont: '13.5px',
+          footerMarginTop: '20px',
+          signatureSpacerHeight: '36px',
+          signatureLineMargin: '4px',
+          signatureLabelFont: '10.5px',
+        };
+      } else {
+        return {
+          cardPadding: '18px 24px',
+          schoolNameFont: '21px',
+          headerMargin: '8px',
+          dividerMargin: '12px',
+          studentSectionMargin: '12px',
+          infoPadding: '2.5px 0',
+          infoLabelFont: '10px',
+          infoValueFont: '11px',
+          photoWidth: '98px',
+          photoHeight: '115px',
           gradingFont: '8.5px',
-          gradingPadding: '1.5px 2px',
-          tableMargin: '8px',
-          tableHeaderPadding: '5px 10px',
-          tableHeaderFont: '9.5px',
-          tableCellPadding: '4.5px 10px',
+          gradingPadding: '2px 3px',
+          tableMargin: '12px',
+          tableHeaderPadding: '5.5px 10px',
+          tableHeaderFont: '10px',
+          tableCellPadding: '4px 10px',
           subjectFont: '11px',
           marksFont: '12px',
           highestMarkFont: '11.5px',
@@ -3229,46 +3818,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           badgeFont: '10.5px',
           grandTotalPadding: '6px 10px',
           grandTotalFont: '11.5px',
-          summaryMargin: '14px',
-          summaryPadding: '5px',
-          summaryValueFont: '12.5px',
-          footerMarginTop: '16px',
-          signatureSpacerHeight: '34px',
-          signatureLineMargin: '3px',
-          signatureLabelFont: '10px',
-        };
-      } else {
-        return {
-          cardPadding: '6px 10px',
-          schoolNameFont: '16px',
-          headerMargin: '4px',
-          dividerMargin: '5px',
-          studentSectionMargin: '5px',
-          infoPadding: '1px 0',
-          infoLabelFont: '8.5px',
-          infoValueFont: '9.5px',
-          photoWidth: '75px',
-          photoHeight: '85px',
-          gradingFont: '7.5px',
-          gradingPadding: '1px 2px',
-          tableMargin: '6px',
-          tableHeaderPadding: '3.5px 8px',
-          tableHeaderFont: '9px',
-          tableCellPadding: '3px 8px',
-          subjectFont: '10px',
-          marksFont: '11px',
-          highestMarkFont: '10.5px',
-          badgePadding: '1px 6px',
-          badgeFont: '9.5px',
-          grandTotalPadding: '4px 8px',
-          grandTotalFont: '10.5px',
-          summaryMargin: '10px',
-          summaryPadding: '4px',
-          summaryValueFont: '11.5px',
-          footerMarginTop: '12px',
-          signatureSpacerHeight: '28px',
-          signatureLineMargin: '2px',
-          signatureLabelFont: '9.5px',
+          summaryMargin: '16px',
+          summaryPadding: '7px',
+          summaryValueFont: '13px',
+          footerMarginTop: '18px',
+          signatureSpacerHeight: '32px',
+          signatureLineMargin: '4px',
+          signatureLabelFont: '10.5px',
         };
       }
     };
@@ -3322,8 +3878,9 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         }
 
         const element = document.querySelector('.transcript-container');
-        if (!element) {
-          triggerProfessionalMarksheetPrint();
+        await ensureBengaliFontsLoaded();
+        if (!element || containsBengali(element.textContent || '')) {
+          await _triggerMarksheetPrint();
           return;
         }
 
@@ -3451,7 +4008,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           <PrintContainer
             title={`${activeExamName} — Report Card`}
             subtitle={`Class: ${selectedStudent.class} · Roll No: ${selectedStudent.roll}`}
-            schoolName={getSchoolNameByClass(selectedStudent.class, schoolProfile) || schoolProfile?.schoolName}
+            schoolName={resolveMarksheetInstitutionName(selectedStudent.class, selectedExamSession, schoolProfile)}
             eiinNumber={schoolProfile?.eiinNumber || window.localStorage.getItem('schoolEiinNumber')}
             location={schoolProfile?.location || window.localStorage.getItem('schoolLocation')}
             singlePageFit={true}
@@ -3465,6 +4022,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               style={{
                 position: 'relative',
                 overflow: 'visible',
+                minHeight: '1110px',
                 padding: dynamicConfig.cardPadding,
                 backgroundColor: '#FFF2F2',
                 background: '#FFF2F2',
@@ -3482,68 +4040,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 WebkitZoom: screenScale,
               }}
             >
-              {/* Top Navy/Crimson Accent Bar */}
-              <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '4px', background: 'linear-gradient(90deg, #1e3a8a, #b91c1c, #1e3a8a)' }} />
-
-              {/* Inner Decorative Accent Frame */}
-              <div
-                className="transcript-inner-border"
-                style={{
-                  position: 'absolute',
-                  top: '12px',
-                  left: '12px',
-                  right: '12px',
-                  bottom: '12px',
-                  border: '1px dashed #1e3a8a',
-                  borderRadius: '10px',
-                  pointerEvents: 'none',
-                  zIndex: 0,
-                  opacity: 0.4,
-                }}
-              />
-
-              {/* Ornate Corner Flourishes */}
-              <svg
-                style={{ position: 'absolute', top: 14, left: 14, width: 32, height: 32, color: '#1e3a8a', opacity: 0.85, pointerEvents: 'none', zIndex: 1 }}
-                viewBox="0 0 32 32"
-                fill="none"
-                stroke="currentColor"
-              >
-                <path d="M2 30V10C2 5.58172 5.58172 2 10 2H30" strokeWidth="2.5" strokeLinecap="round" />
-                <path d="M7 25V12C7 9.23858 9.23858 7 12 7H25" strokeWidth="1.5" strokeLinecap="round" strokeDasharray="3 2" />
-                <circle cx="12" cy="12" r="3" fill="#b91c1c" stroke="none" />
-              </svg>
-              <svg
-                style={{ position: 'absolute', top: 14, right: 14, width: 32, height: 32, color: '#1e3a8a', opacity: 0.85, pointerEvents: 'none', zIndex: 1 }}
-                viewBox="0 0 32 32"
-                fill="none"
-                stroke="currentColor"
-              >
-                <path d="M30 30V10C30 5.58172 26.4183 2 22 2H2" strokeWidth="2.5" strokeLinecap="round" />
-                <path d="M25 25V12C25 9.23858 22.7614 7 20 7H7" strokeWidth="1.5" strokeLinecap="round" strokeDasharray="3 2" />
-                <circle cx="20" cy="12" r="3" fill="#b91c1c" stroke="none" />
-              </svg>
-              <svg
-                style={{ position: 'absolute', bottom: 14, left: 14, width: 32, height: 32, color: '#1e3a8a', opacity: 0.85, pointerEvents: 'none', zIndex: 1 }}
-                viewBox="0 0 32 32"
-                fill="none"
-                stroke="currentColor"
-              >
-                <path d="M2 2V22C2 26.4183 5.58172 30 10 30H30" strokeWidth="2.5" strokeLinecap="round" />
-                <path d="M7 7V20C7 22.7614 9.23858 25 12 25H25" strokeWidth="1.5" strokeLinecap="round" strokeDasharray="3 2" />
-                <circle cx="12" cy="20" r="3" fill="#b91c1c" stroke="none" />
-              </svg>
-              <svg
-                style={{ position: 'absolute', bottom: 14, right: 14, width: 32, height: 32, color: '#1e3a8a', opacity: 0.85, pointerEvents: 'none', zIndex: 1 }}
-                viewBox="0 0 32 32"
-                fill="none"
-                stroke="currentColor"
-              >
-                <path d="M30 2V22C30 26.4183 26.4183 30 22 30H2" strokeWidth="2.5" strokeLinecap="round" />
-                <path d="M25 7V20C25 22.7614 22.7614 25 20 25H7" strokeWidth="1.5" strokeLinecap="round" strokeDasharray="3 2" />
-                <circle cx="20" cy="20" r="3" fill="#b91c1c" stroke="none" />
-              </svg>
-
               {/* Background School Logo Watermark Layer */}
               <div
                 aria-hidden="true"
@@ -3585,7 +4081,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       lineHeight: '1.8',
                     }}
                   >
-                    {(getSchoolNameByClass(selectedStudent.class, schoolProfile) || schoolProfile?.schoolName || '').toUpperCase()}
+                    {resolveMarksheetInstitutionName(selectedStudent.class, selectedExamSession, schoolProfile).toUpperCase()}
                   </div>
                 )}
               </div>
@@ -3605,20 +4101,58 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               >
                 {/* Header Section — Centered */}
                 <div className="transcript-header-section" style={{ textAlign: 'center', marginBottom: dynamicConfig.headerMargin }}>
-                  <h1 className="transcript-school-name" style={{ margin: 0, fontSize: dynamicConfig.schoolNameFont, fontWeight: '900', color: '#1e3a8a', fontFamily: "'Times New Roman', Georgia, 'Merriweather', serif", textTransform: 'uppercase', letterSpacing: '0.5px', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
-                    {getSchoolNameByClass(selectedStudent.class, schoolProfile) || schoolProfile?.schoolName}
-                  </h1>
+                  {(() => {
+                    const resolvedInstName = resolveMarksheetInstitutionName(selectedStudent.class, selectedExamSession, schoolProfile);
+                    return (
+                      <h1
+                        className={`transcript-school-name ${containsBengali(resolvedInstName) ? 'bengali-serif-safe' : ''}`}
+                        style={getBengaliSafeStyle(resolvedInstName, {
+                          margin: 0,
+                          fontSize: dynamicConfig.schoolNameFont,
+                          fontWeight: '900',
+                          color: '#1e3a8a',
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.5px',
+                          wordBreak: 'break-word',
+                          overflowWrap: 'anywhere',
+                        })}
+                      >
+                        {resolvedInstName}
+                      </h1>
+                    );
+                  })()}
                   {(schoolProfile?.location || window.localStorage.getItem('schoolLocation')) && (
-                    <p className="transcript-school-location" style={{ margin: '4px 0 2px', fontSize: '12px', color: '#334155', fontWeight: '600', wordBreak: 'break-word', fontFamily: "'Times New Roman', Georgia, serif" }}>
+                    <p
+                      className={`transcript-school-location ${containsBengali(schoolProfile?.location || window.localStorage.getItem('schoolLocation')) ? 'bengali-serif-safe' : ''}`}
+                      style={getBengaliSafeStyle(schoolProfile?.location || window.localStorage.getItem('schoolLocation'), {
+                        margin: '4px 0 2px',
+                        fontSize: '12px',
+                        color: '#334155',
+                        fontWeight: '600',
+                        wordBreak: 'break-word',
+                      })}
+                    >
                       📍 {schoolProfile?.location || window.localStorage.getItem('schoolLocation')}
                     </p>
                   )}
                   {(schoolProfile?.eiinNumber || window.localStorage.getItem('schoolEiinNumber')) && (
-                    <p className="transcript-school-eiin" style={{ margin: '2px 0 4px', fontSize: '12px', fontWeight: '700', color: '#1e293b', fontFamily: "'Times New Roman', Georgia, serif" }}>
+                    <p className="transcript-school-eiin" style={{ margin: '2px 0 4px', fontSize: '12px', fontWeight: '700', color: '#1e293b', fontFamily: MARKSHEET_SERIF_FONT }}>
                       EIIN: {schoolProfile?.eiinNumber || window.localStorage.getItem('schoolEiinNumber')}
                     </p>
                   )}
-                  <div className="transcript-exam-title" style={{ fontSize: '14px', fontWeight: '800', color: '#1e3a8a', textTransform: 'uppercase', letterSpacing: '0.5px', marginTop: '4px', wordBreak: 'break-word', overflowWrap: 'anywhere', fontFamily: "'Times New Roman', Georgia, serif" }}>
+                  <div
+                    className={`transcript-exam-title ${containsBengali(activeExamName) ? 'bengali-serif-safe' : ''}`}
+                    style={getBengaliSafeStyle(activeExamName, {
+                      fontSize: containsBengali(activeExamName) ? '15.5px' : '14px',
+                      fontWeight: '800',
+                      color: '#1e3a8a',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.5px',
+                      marginTop: '4px',
+                      wordBreak: 'break-word',
+                      overflowWrap: 'anywhere',
+                    })}
+                  >
                     {activeExamName}
                   </div>
                   <p style={{ margin: '2px 0 0', fontSize: '11px', color: '#475569', fontWeight: '600', fontFamily: "'Times New Roman', Georgia, serif" }}>
@@ -3638,7 +4172,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                         <span className="transcript-info-label" style={{ fontSize: dynamicConfig.infoLabelFont, color: '#1e3a8a', fontWeight: '700', fontFamily: "'Times New Roman', Georgia, serif", letterSpacing: '0.5px' }}>
                           {info.label}
                         </span>
-                        <span className="transcript-info-value" style={{ fontSize: dynamicConfig.infoValueFont, color: '#0f172a', fontWeight: '800', fontFamily: "'Times New Roman', Georgia, serif" }}>
+                        <span
+                          className={`transcript-info-value ${containsBengali(info.value) ? 'bengali-serif-safe' : ''}`}
+                          style={getBengaliSafeStyle(info.value, {
+                            fontSize: dynamicConfig.infoValueFont,
+                            color: '#0f172a',
+                            fontWeight: '800',
+                          })}
+                        >
                           {info.value}
                         </span>
                       </div>
@@ -3714,8 +4255,15 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 </div>
 
                 {/* Subject Performance Table */}
-                <div className="transcript-table-container" style={{ width: '100%', marginBottom: dynamicConfig.tableMargin, border: '1.5px solid #1e3a8a', borderRadius: '8px', overflow: 'hidden', background: '#ffffff', boxShadow: '0 2px 8px rgba(0,0,0,0.03)' }}>
-                  <table className="transcript-performance-table" style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', background: '#ffffff' }}>
+                <div className="transcript-table-container" style={{ width: '100%', maxWidth: '100%', boxSizing: 'border-box', marginBottom: dynamicConfig.tableMargin, border: '1.5px solid #1e3a8a', borderRadius: '8px', overflow: 'hidden', background: '#ffffff', boxShadow: '0 2px 8px rgba(0,0,0,0.03)' }}>
+                  <table className="transcript-performance-table" style={{ width: '100%', maxWidth: '100%', tableLayout: 'fixed', borderCollapse: 'collapse', textAlign: 'left', background: '#ffffff' }}>
+                    <colgroup>
+                      <col style={{ width: '34%' }} />
+                      <col style={{ width: '22%' }} />
+                      <col style={{ width: '14%' }} />
+                      <col style={{ width: '13%' }} />
+                      <col style={{ width: '17%' }} />
+                    </colgroup>
                     <thead>
                       <tr style={{ background: '#1e3a8a' }}>
                         <th style={{ padding: dynamicConfig.tableHeaderPadding, color: '#ffffff', background: '#1e3a8a', fontWeight: '800', fontSize: dynamicConfig.tableHeaderFont, textTransform: 'uppercase', letterSpacing: '0.5px', borderBottom: '1.5px solid #1e3a8a', fontFamily: "'Times New Roman', Georgia, serif" }}>SUBJECT</th>
@@ -3735,8 +4283,33 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
                         return (
                           <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                            <td style={{ padding: dynamicConfig.tableCellPadding, fontSize: dynamicConfig.subjectFont, fontWeight: '700', color: '#0f172a', fontFamily: "'Times New Roman', Georgia, serif" }}>
+                            <td
+                              className={containsBengali(subject.subject) ? 'bengali-serif-safe' : ''}
+                              style={getBengaliSafeStyle(subject.subject, {
+                                padding: dynamicConfig.tableCellPadding,
+                                fontSize: dynamicConfig.subjectFont,
+                                fontWeight: '700',
+                                color: '#0f172a',
+                              })}
+                            >
                               {subject.subject}
+                              {selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled &&
+                                (selectedExamSession.optionalSnapshot.optionalSubjects || []).some(
+                                  (o) => String(o.subjectName || '').trim().toLowerCase() === String(subject.subject || '').trim().toLowerCase()
+                                ) && (
+                                  <span style={{
+                                    marginLeft: 6,
+                                    fontSize: '9.5px',
+                                    padding: '1px 6px',
+                                    borderRadius: 6,
+                                    background: '#e0e7ff',
+                                    color: '#3730a3',
+                                    fontWeight: 800,
+                                    fontFamily: 'system-ui, sans-serif',
+                                  }}>
+                                    Optional
+                                  </span>
+                                )}
                             </td>
                             <td style={{ padding: dynamicConfig.tableCellPadding, textAlign: 'center', fontFamily: "'Times New Roman', Georgia, serif" }}>
                               {subject.isPending ? (
@@ -3865,11 +4438,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
                   <div className="transcript-summary-cell" style={{ padding: dynamicConfig.summaryPadding }}>
                     <div className="transcript-summary-label" style={{ color: '#1e3a8a', fontWeight: '700', fontFamily: "'Times New Roman', Georgia, serif" }}>
-                      GRADE (GPA)
+                      {resultSummary.isOptionalMode ? 'FINAL GRADE (GPA)' : 'GRADE (GPA)'}
                     </div>
                     <div className="transcript-summary-value" style={{ fontSize: dynamicConfig.summaryValueFont, color: '#0f172a', fontWeight: '800', fontFamily: "'Times New Roman', Georgia, serif" }}>
                       {!selectedStudent.isComplete ? 'Pending' : (resultSummary.status === 'Fail' ? 'F (0.00)' : `${resultSummary.averageGrade} (${resultSummary.gradePoint.toFixed(2)})`)}
                     </div>
+                    {resultSummary.isOptionalMode && selectedStudent.isComplete && (
+                      <div style={{ fontSize: '10px', color: '#475569', marginTop: 2, fontWeight: 700 }}>
+                        Base: {Number(resultSummary.baseGpa || 0).toFixed(2)} + Bonus: {Number(resultSummary.optionalBonus || 0).toFixed(2)}
+                      </div>
+                    )}
                   </div>
 
                   <div className="transcript-summary-cell" style={{ padding: dynamicConfig.summaryPadding }}>
@@ -3943,42 +4521,90 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const renderConfigureExamModal = () => {
     if (!showConfigModal) return null;
+    const editExamId = editingExam ? (editingExam.examId || editingExam.id || editingExam.key) : null;
+    const editHasResults = editingExam
+      ? allResults.some((r) => {
+          const rExam = String(r?.examId || r?.term || 'current').trim().toLowerCase();
+          const tExam = String(editExamId || '').trim().toLowerCase();
+          const rClass = String(r?.class || '').trim().toLowerCase();
+          const tClass = String(editingExam?.targetClass || '').trim().toLowerCase();
+          return rExam === tExam && (!tClass || rClass === tClass);
+        })
+      : false;
+
     return (
       <ConfigureExamModal
         classes={classes}
-        onClose={() => setShowConfigModal(false)}
-        onSave={async (newExam) => {
-          const createdExam = { ...newExam, key: newExam.examId };
+        optionalConfig={optionalConfig}
+        initialExam={editingExam}
+        hasEnteredResults={editHasResults}
+        actorName={user?.name || user?.userId || 'Admin'}
+        onClose={() => {
+          setShowConfigModal(false);
+          setEditingExam(null);
+        }}
+        onSave={async (savedExam, meta = {}) => {
+          const isEdit = meta?.mode === 'edit' && Boolean(editingExam);
+          const resolvedId = isEdit ? (editingExam.examId || editingExam.id || editingExam.key) : savedExam.examId;
+          const finalExam = {
+            ...(isEdit ? editingExam : {}),
+            ...savedExam,
+            examId: resolvedId,
+            id: resolvedId,
+            key: resolvedId,
+          };
+
           try {
             await ensureFirebaseAuth();
-            await saveExamSession(newExam, activeSchoolId);
+            await saveExamSession(finalExam, activeSchoolId);
           } catch (err) {
-            console.warn('Firestore write warning (exam configured locally):', err?.message || err);
+            console.warn('Firestore write warning (exam saved locally):', err?.message || err);
           }
 
           setExamSessions((prev) => {
-            const next = [...prev.filter((e) => (e.examId || e.id || e.key) !== newExam.examId), createdExam];
+            let next;
+            if (isEdit) {
+              let replaced = false;
+              next = prev.map((e) => {
+                if ((e.examId || e.id || e.key) === resolvedId) {
+                  replaced = true;
+                  return finalExam;
+                }
+                return e;
+              });
+              if (!replaced) next = [...prev, finalExam];
+            } else {
+              next = [...prev.filter((e) => (e.examId || e.id || e.key) !== resolvedId), finalExam];
+            }
             saveStoredExamSessions(next, activeSchoolId);
             saveTeacherPanelData({ examSessions: next }, activeSchoolId).catch(() => { });
             return next;
           });
 
-          setDeletedExamKeys((prev) => {
-            const next = prev.filter((k) =>
-              k !== newExam.examId &&
-              k !== `${newExam.examId}::${newExam.targetClass}` &&
-              k !== `${newExam.name}::${newExam.targetClass}`
-            );
-            if (typeof window !== 'undefined' && window.localStorage) {
-              const storageKey = activeSchoolId ? `progga_deleted_exams_${activeSchoolId}` : 'progga_deleted_exams';
-              window.localStorage.setItem(storageKey, JSON.stringify(next));
+          if (!isEdit) {
+            setDeletedExamKeys((prev) => {
+              const next = prev.filter((k) =>
+                k !== finalExam.examId &&
+                k !== `${finalExam.examId}::${finalExam.targetClass}` &&
+                k !== `${finalExam.name}::${finalExam.targetClass}`
+              );
+              if (typeof window !== 'undefined' && window.localStorage) {
+                const storageKey = activeSchoolId ? `progga_deleted_exams_${activeSchoolId}` : 'progga_deleted_exams';
+                window.localStorage.setItem(storageKey, JSON.stringify(next));
+              }
+              return next;
+            });
+            setSelectedExamSession(finalExam);
+            showAlert('Exam Session configured successfully!', 'Success', 'success');
+          } else {
+            if (selectedExamSession && (selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key) === resolvedId) {
+              setSelectedExamSession(finalExam);
             }
-            return next;
-          });
+            showAlert(`Examination "${finalExam.name}" updated successfully!`, 'Examination Updated', 'success');
+          }
 
-          setSelectedExamSession(createdExam);
-          showAlert('Exam Session configured successfully!', 'Success', 'success');
           setShowConfigModal(false);
+          setEditingExam(null);
         }}
       />
     );
@@ -4159,8 +4785,10 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           )}
         </div>
 
-        {/* Empty State / Onboarding Hub (When no exams registered yet) */}
-        {examsWithResults.length === 0 ? (
+        {/* Mode A: Initial Skeleton (150ms threshold when no cached exams) | Empty State | Directory */}
+        {showExamDirectorySkeleton ? (
+          <ExamDirectorySkeleton count={4} />
+        ) : examsWithResults.length === 0 ? (
           <div className="erv-onboarding-hub">
             <div className="erv-onboarding-badge">
               🎓 Academic Examination Suite
@@ -4324,27 +4952,52 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                                     <span style={{ fontSize: '11px', background: '#f1f5f9', color: '#64748b', fontWeight: '700', padding: '3px 8px', borderRadius: '6px' }}>Legacy</span>
                                   )}
                                   {!readOnly && (
-                                    <button
-                                      type="button"
-                                      title="Delete Exam"
-                                      onClick={(e) => handleDeleteExamSessionCard(e, exam)}
-                                      style={{
-                                        background: '#fee2e2',
-                                        color: '#dc2626',
-                                        border: '1px solid #fca5a5',
-                                        borderRadius: '8px',
-                                        padding: '4px 8px',
-                                        fontSize: '11.5px',
-                                        fontWeight: '700',
-                                        cursor: 'pointer',
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        transition: 'all 0.2s ease',
-                                      }}
-                                    >
-                                      🗑️
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        title="Edit Examination"
+                                        aria-label={`Edit ${exam.name || 'Examination'}`}
+                                        onClick={(e) => handleEditExamSessionCard(e, exam)}
+                                        style={{
+                                          background: '#eff6ff',
+                                          color: '#2563eb',
+                                          border: '1px solid #bfdbfe',
+                                          borderRadius: '8px',
+                                          padding: '4px 8px',
+                                          fontSize: '11.5px',
+                                          fontWeight: '700',
+                                          cursor: 'pointer',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          transition: 'all 0.2s ease',
+                                        }}
+                                      >
+                                        ✏️
+                                      </button>
+                                      <button
+                                        type="button"
+                                        title="Delete Examination"
+                                        aria-label={`Delete ${exam.name || 'Examination'}`}
+                                        onClick={(e) => handleDeleteExamSessionCard(e, exam)}
+                                        style={{
+                                          background: '#fee2e2',
+                                          color: '#dc2626',
+                                          border: '1px solid #fca5a5',
+                                          borderRadius: '8px',
+                                          padding: '4px 8px',
+                                          fontSize: '11.5px',
+                                          fontWeight: '700',
+                                          cursor: 'pointer',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '3px',
+                                          transition: 'all 0.2s ease',
+                                        }}
+                                      >
+                                        🗑️
+                                      </button>
+                                    </>
                                   )}
                                 </div>
                               </div>
@@ -4474,23 +5127,43 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                             <span style={{ fontStyle: 'italic', color: '#94a3b8' }}>None configured (uses default 100/33 rules)</span>
                           )}
                         </td>
-                        <td style={{ padding: '12px 16px', textAlign: 'center' }}>
-                          <button
-                            type="button"
-                            onClick={(e) => handleDeleteExamSessionCard(e, exam)}
-                            style={{
-                              background: '#fee2e2',
-                              border: '1px solid #fca5a5',
-                              borderRadius: '6px',
-                              padding: '4px 10px',
-                              color: '#dc2626',
-                              fontWeight: '700',
-                              cursor: 'pointer',
-                              fontSize: '12px',
-                            }}
-                          >
-                            🗑️ Delete
-                          </button>
+                        <td style={{ padding: '12px 16px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={(e) => handleEditExamSessionCard(e, exam)}
+                              title="Edit Examination"
+                              style={{
+                                background: '#eff6ff',
+                                border: '1px solid #bfdbfe',
+                                borderRadius: '6px',
+                                padding: '4px 10px',
+                                color: '#2563eb',
+                                fontWeight: '700',
+                                cursor: 'pointer',
+                                fontSize: '12px',
+                              }}
+                            >
+                              ✏️ Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteExamSessionCard(e, exam)}
+                              title="Delete Examination"
+                              style={{
+                                background: '#fee2e2',
+                                border: '1px solid #fca5a5',
+                                borderRadius: '6px',
+                                padding: '4px 10px',
+                                color: '#dc2626',
+                                fontWeight: '700',
+                                cursor: 'pointer',
+                                fontSize: '12px',
+                              }}
+                            >
+                              🗑️ Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -4816,7 +5489,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               </div>
             </div>
 
-            {/* Quick KPI summary chips */}
+            {/* Quick KPI summary chips + Result Preview & Publishing */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <div style={{ background: '#ffffff', border: '1px solid #bfdbfe', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#1e3a8a' }}>
                 👥 {rankedFilteredResults.length} Students
@@ -4824,6 +5497,129 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               <div style={{ background: '#ffffff', border: '1px solid #bbf7d0', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#15803d' }}>
                 ✅ {rankedFilteredResults.filter((s) => s.status === 'Pass').length} Passed
               </div>
+              <div style={{ background: '#ffffff', border: '1px solid #fde68a', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#b45309' }}>
+                ⏳ {rankedFilteredResults.filter((s) => !s.isComplete).length} Pending
+              </div>
+              {selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled && (
+                <div style={{ background: '#eef2ff', border: '1px solid #c7d2fe', padding: '5px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: '700', color: '#3730a3' }}>
+                  🎯 {selectedExamSession.optionalSnapshot.calculationSnapshot?.name || 'Optional Engine'}
+                </div>
+              )}
+              {selectedExamSession?.isPublished && (
+                <span style={{ background: '#dcfce7', color: '#166534', border: '1px solid #86efac', fontSize: '12px', fontWeight: '800', padding: '5px 12px', borderRadius: '8px' }}>
+                  🔒 Published
+                </span>
+              )}
+              {!readOnly && selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled && !selectedExamSession?.isPublished && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const clsObj = (classes || []).find((c) => c.className === selectedExamSession.targetClass);
+                    const grp = selectedExamSession.targetGroup || 'General';
+                    const grpStudents = (clsObj?.students || []).filter((s) => {
+                      const sg = extractGroupLabel(s.group || s.section);
+                      return !grp || grp === 'All' || sg.toLowerCase() === grp.toLowerCase();
+                    });
+                    const ok = await confirm({
+                      title: 'Refresh Assignment Snapshot?',
+                      message: 'This will update the exam snapshot with the latest group optional subject assignments before publishing.',
+                      confirmText: 'Refresh Snapshot',
+                      cancelText: 'Cancel',
+                    });
+                    if (!ok) return;
+                    const refreshed = buildExamOptionalSnapshot({
+                      config: optionalConfig,
+                      branchKey: selectedExamSession.branchKey || getBranchKeyByClass(selectedExamSession.targetClass) || 'secondary',
+                      classKey: clsObj?.classId || clsObj?.className || selectedExamSession.targetClass,
+                      groupName: grp,
+                      sessionId: selectedExamSession.optionalSnapshot.sessionId,
+                      compulsorySubjects: selectedExamSession.optionalSnapshot.compulsorySubjects || [],
+                      groupStudents: grpStudents,
+                    });
+                    refreshed.snapshotVersion = (selectedExamSession.optionalSnapshot.snapshotVersion || 1) + 1;
+                    refreshed.auditHistory = [
+                      { action: 'snapshot_refreshed', timestamp: new Date().toISOString(), details: 'Admin refreshed assignment snapshot.' },
+                      ...(selectedExamSession.optionalSnapshot.auditHistory || []),
+                    ];
+                    const nextRules = { ...(selectedExamSession.subjectRules || {}) };
+                    (refreshed.optionalSubjects || []).forEach((opt) => {
+                      if (!nextRules[opt.subjectName]) {
+                        nextRules[opt.subjectName] = {
+                          cqTotal: opt.cqTotal ?? 70,
+                          cqPass: opt.cqPass ?? 23,
+                          mcqTotal: opt.mcqTotal ?? 30,
+                          mcqPass: opt.mcqPass ?? 10,
+                          hasMcq: opt.hasMcq !== false,
+                        };
+                      }
+                    });
+                    const updatedExam = { ...selectedExamSession, subjectRules: nextRules, optionalSnapshot: refreshed };
+                    await saveExamSession(updatedExam, activeSchoolId).catch(() => {});
+                    setExamSessions((prev) => {
+                      const next = prev.map((ex) => ((ex.examId || ex.id) === (updatedExam.examId || updatedExam.id) ? updatedExam : ex));
+                      saveStoredExamSessions(next, activeSchoolId);
+                      return next;
+                    });
+                    setSelectedExamSession(updatedExam);
+                    showAlert('Exam assignment snapshot refreshed.', 'Snapshot Updated', 'success');
+                  }}
+                  style={{
+                    background: '#ffffff',
+                    border: '1.5px solid #6366f1',
+                    color: '#4338ca',
+                    padding: '5px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                  }}
+                >
+                  🔄 Refresh Snapshot
+                </button>
+              )}
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const nextPublished = !selectedExamSession.isPublished;
+                    const ok = await confirm({
+                      title: nextPublished ? 'Publish Exam Results?' : 'Unlock Published Results?',
+                      message: nextPublished
+                        ? 'Publishing freezes the calculation and assignment snapshot so later configuration changes cannot alter these results.'
+                        : 'Unlocking allows authorized administrators to make controlled corrections.',
+                      confirmText: nextPublished ? 'Publish Results' : 'Unlock Results',
+                      cancelText: 'Cancel',
+                    });
+                    if (!ok) return;
+                    const updatedExam = {
+                      ...selectedExamSession,
+                      isPublished: nextPublished,
+                      publishedAt: nextPublished ? new Date().toISOString() : selectedExamSession.publishedAt,
+                      publishedBy: nextPublished ? (user?.name || user?.userId || 'Admin') : selectedExamSession.publishedBy,
+                    };
+                    await saveExamSession(updatedExam, activeSchoolId).catch(() => {});
+                    setExamSessions((prev) => {
+                      const next = prev.map((ex) => ((ex.examId || ex.id) === (updatedExam.examId || updatedExam.id) ? updatedExam : ex));
+                      saveStoredExamSessions(next, activeSchoolId);
+                      return next;
+                    });
+                    setSelectedExamSession(updatedExam);
+                    showAlert(nextPublished ? 'Results published and locked.' : 'Results unlocked for correction.', 'Success', 'success');
+                  }}
+                  style={{
+                    background: selectedExamSession.isPublished ? '#f1f5f9' : '#16a34a',
+                    border: selectedExamSession.isPublished ? '1px solid #cbd5e1' : 'none',
+                    color: selectedExamSession.isPublished ? '#334155' : '#ffffff',
+                    padding: '6px 14px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {selectedExamSession.isPublished ? '🔓 Unlock Results' : '📢 Publish Results'}
+                </button>
+              )}
               {selectedExamSession.isLegacy && (
                 <span style={{ background: '#e2e8f0', color: '#475569', fontSize: '11px', fontWeight: '800', padding: '4px 8px', borderRadius: '6px' }}>Legacy Result Set</span>
               )}
@@ -4849,32 +5645,61 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 /* ─────────────────────────────────────────────────────────────
    ConfigureExamModal Component
    ───────────────────────────────────────────────────────────── */
-function ConfigureExamModal({ classes = [], onClose, onSave }) {
+function ConfigureExamModal({
+  classes = [],
+  optionalConfig = null,
+  initialExam = null,
+  hasEnteredResults = false,
+  actorName = 'Administrator',
+  onClose,
+  onSave,
+}) {
   const { showAlert } = useAlert();
-  const [selectedBranch, setSelectedBranch] = useState('primary');
-  const [name, setName] = useState('');
-  const [targetGroup, setTargetGroup] = useState('All');
-  const [customSubjects, setCustomSubjects] = useState([]);
+  const confirm = useConfirm();
+  const isEditMode = Boolean(initialExam);
+  const isPublished = Boolean(initialExam?.isPublished);
+  const lockStructuralScope = isEditMode && (hasEnteredResults || isPublished);
+  const lockSubjectRules = isEditMode && isPublished;
+
+  const initialBranch = initialExam
+    ? (initialExam.branchKey || getBranchKeyByClass(initialExam.targetClass) || 'primary')
+    : 'primary';
+
+  const [selectedBranch, setSelectedBranch] = useState(initialBranch);
+  const [name, setName] = useState(initialExam?.name || initialExam?.title || '');
+  const [targetGroup, setTargetGroup] = useState(initialExam?.targetGroup || 'All');
+  const [customSubjects, setCustomSubjects] = useState(() => {
+    if (!initialExam?.subjectRules) return [];
+    return Object.keys(initialExam.subjectRules);
+  });
   const [newSubjectInput, setNewSubjectInput] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Filter classOptions dynamically based on selectedBranch
   const filteredClassOptions = useMemo(() => {
-    return classes
+    const list = classes
       .map(c => c.className)
       .filter(Boolean)
       .filter(className => getBranchKeyByClass(className) === selectedBranch);
-  }, [classes, selectedBranch]);
+    if (isEditMode && initialExam?.targetClass && !list.includes(initialExam.targetClass) && selectedBranch === initialBranch) {
+      return [initialExam.targetClass, ...list];
+    }
+    return list;
+  }, [classes, selectedBranch, isEditMode, initialExam, initialBranch]);
 
-  const [targetClass, setTargetClass] = useState('');
+  const [targetClass, setTargetClass] = useState(initialExam?.targetClass || '');
 
-  // Automatically select the first available class when filteredClassOptions changes
+  // Automatically select the first available class when filteredClassOptions changes (skip overwriting prefilled edit class)
   useEffect(() => {
+    if (isEditMode && targetClass && filteredClassOptions.includes(targetClass)) {
+      return;
+    }
     if (filteredClassOptions.length > 0) {
       setTargetClass(filteredClassOptions[0]);
-    } else {
+    } else if (!isEditMode) {
       setTargetClass('');
     }
-  }, [filteredClassOptions]);
+  }, [filteredClassOptions, isEditMode, targetClass]);
 
   const classObj = useMemo(() => {
     return (classes || []).find(c => c.className === targetClass) || null;
@@ -4896,6 +5721,9 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
   }, [classObj]);
 
   useEffect(() => {
+    if (isEditMode && targetGroup) {
+      return;
+    }
     if (availableGroups.length > 0) {
       if (!targetGroup || (targetGroup !== 'All' && !availableGroups.includes(targetGroup))) {
         setTargetGroup(availableGroups[0]);
@@ -4904,7 +5732,7 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
       setTargetGroup('General');
     }
     setCustomSubjects([]);
-  }, [targetClass, availableGroups]);
+  }, [targetClass, availableGroups, isEditMode, targetGroup]);
 
   // Extract actual assigned subjects for targetClass & targetGroup
   const assignedSubjects = useMemo(() => {
@@ -4955,30 +5783,159 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
     return Array.from(new Set((subList || []).map(s => String(s || '').trim()).filter(Boolean)));
   }, [targetClass, targetGroup, classObj, classes]);
 
-  const modalSubjects = useMemo(() => {
-    return Array.from(new Set([...assignedSubjects, ...customSubjects]));
-  }, [assignedSubjects, customSubjects]);
+  const classKeyForOpt = classObj?.classId || classObj?.className || targetClass;
+  const classOptSettings = useMemo(() => {
+    if (!optionalConfig || !targetClass) return { optionalSubjectEnabled: false };
+    return getClassOptionalSettings(optionalConfig, {
+      branchKey: selectedBranch,
+      classKey: classKeyForOpt,
+      sessionId: optionalConfig?.activeSession,
+    });
+  }, [optionalConfig, selectedBranch, classKeyForOpt, targetClass]);
 
-  const [rules, setRules] = useState({});
+  const groupOptSubjects = useMemo(() => {
+    if (!classOptSettings.optionalSubjectEnabled || !targetGroup) return [];
+    return getGroupOptionalSubjects(optionalConfig, {
+      branchKey: selectedBranch,
+      classKey: classKeyForOpt,
+      groupName: extractGroupLabel(targetGroup) || 'General',
+      sessionId: optionalConfig?.activeSession,
+    }).filter((s) => s.status !== 'Inactive');
+  }, [classOptSettings.optionalSubjectEnabled, optionalConfig, selectedBranch, classKeyForOpt, targetGroup]);
+
+  const groupStudentsForOpt = useMemo(() => {
+    if (!classObj) return [];
+    const grp = extractGroupLabel(targetGroup);
+    return (classObj.students || []).filter((s) => {
+      if (!grp || grp === 'All') return true;
+      return extractGroupLabel(s.group || s.section).toLowerCase() === grp.toLowerCase();
+    });
+  }, [classObj, targetGroup]);
+
+  const optPreviewStats = useMemo(() => {
+    if (!classOptSettings.optionalSubjectEnabled) return null;
+    return buildExamOptionalSnapshot({
+      config: optionalConfig,
+      branchKey: selectedBranch,
+      classKey: classKeyForOpt,
+      groupName: extractGroupLabel(targetGroup) || 'General',
+      sessionId: optionalConfig?.activeSession,
+      compulsorySubjects: assignedSubjects,
+      groupStudents: groupStudentsForOpt,
+    });
+  }, [classOptSettings.optionalSubjectEnabled, optionalConfig, selectedBranch, classKeyForOpt, targetGroup, assignedSubjects, groupStudentsForOpt]);
+
+  const modalSubjects = useMemo(() => {
+    const optNames = groupOptSubjects.map((o) => o.subjectName);
+    return Array.from(new Set([...assignedSubjects, ...optNames, ...customSubjects]));
+  }, [assignedSubjects, groupOptSubjects, customSubjects]);
+
+  const buildInitialRulesMap = () => {
+    if (!initialExam?.subjectRules) return {};
+    const map = {};
+    Object.entries(initialExam.subjectRules).forEach(([sub, r]) => {
+      if (!sub || !r) return;
+      const isCqMcq = r.cqTotal != null;
+      map[sub] = {
+        included: true,
+        cqTotal: isCqMcq ? Number(r.cqTotal ?? 70) : Number(r.totalMarks ?? 100),
+        cqPass: isCqMcq ? Number(r.cqPass ?? 23) : Number(r.passMarks ?? 33),
+        mcqTotal: isCqMcq ? Number(r.mcqTotal ?? 30) : 0,
+        mcqPass: isCqMcq ? Number(r.mcqPass ?? 10) : 0,
+        hasMcq: isCqMcq ? r.hasMcq !== false : false,
+      };
+    });
+    return map;
+  };
+
+  const [rules, setRules] = useState(buildInitialRulesMap);
 
   useEffect(() => {
     setRules(prev => {
       const updated = {};
+      const existingRuleKeys = initialExam?.subjectRules ? Object.keys(initialExam.subjectRules) : null;
       (modalSubjects || []).forEach(sub => {
         if (sub) {
-          updated[sub] = prev[sub] || {
-            included: true,
-            cqTotal: 70,
-            cqPass: 23,
-            mcqTotal: 30,
-            mcqPass: 10,
-            hasMcq: true,
-          };
+          if (prev[sub]) {
+            updated[sub] = prev[sub];
+          } else if (isEditMode && existingRuleKeys) {
+            // In edit mode, subjects not saved in initialExam.subjectRules start unchecked
+            updated[sub] = {
+              included: existingRuleKeys.includes(sub),
+              cqTotal: 70,
+              cqPass: 23,
+              mcqTotal: 30,
+              mcqPass: 10,
+              hasMcq: true,
+            };
+          } else {
+            updated[sub] = {
+              included: true,
+              cqTotal: 70,
+              cqPass: 23,
+              mcqTotal: 30,
+              mcqPass: 10,
+              hasMcq: true,
+            };
+          }
         }
       });
       return updated;
     });
-  }, [modalSubjects]);
+  }, [modalSubjects, isEditMode, initialExam]);
+
+  const isDirty = useMemo(() => {
+    if (!isEditMode) {
+      return Boolean(name.trim() || customSubjects.length > 0);
+    }
+    const origName = String(initialExam?.name || initialExam?.title || '').trim();
+    if (name.trim() !== origName) return true;
+    if (selectedBranch !== initialBranch) return true;
+    if (targetClass !== (initialExam?.targetClass || '')) return true;
+    if ((extractGroupLabel(targetGroup) || 'General') !== (extractGroupLabel(initialExam?.targetGroup) || 'General')) return true;
+
+    const origRules = buildInitialRulesMap();
+    const currentActiveKeys = Object.keys(rules).filter((k) => rules[k]?.included !== false);
+    const origKeys = Object.keys(origRules);
+    if (currentActiveKeys.length !== origKeys.length) return true;
+    for (const k of currentActiveKeys) {
+      const a = rules[k];
+      const b = origRules[k];
+      if (!b) return true;
+      if (
+        Number(a.cqTotal) !== Number(b.cqTotal) ||
+        Number(a.cqPass) !== Number(b.cqPass) ||
+        Boolean(a.hasMcq) !== Boolean(b.hasMcq) ||
+        Number(a.mcqTotal) !== Number(b.mcqTotal) ||
+        Number(a.mcqPass) !== Number(b.mcqPass)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [isEditMode, initialExam, name, selectedBranch, initialBranch, targetClass, targetGroup, rules, customSubjects]);
+
+  const handleRequestClose = async () => {
+    if (isSubmitting) return;
+    if (isDirty) {
+      const discard = await confirm({
+        title: 'Discard Unsaved Changes?',
+        message: 'You have unsaved changes. Are you sure you want to close without saving?',
+        confirmText: 'Discard Changes',
+        cancelText: 'Keep Editing',
+      });
+      if (!discard) return;
+    }
+    onClose();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') handleRequestClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const handleRuleChange = (subject, field, value) => {
     const coerced = field === 'hasMcq' || field === 'included'
@@ -5019,8 +5976,15 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
     });
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
+    if (isEditMode && !isDirty) {
+      onClose();
+      return;
+    }
+
     if (!name.trim()) {
       showAlert('Please enter an exam name.', 'Validation Error', 'warning');
       return;
@@ -5033,29 +5997,47 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
     const isPrimaryBranch = selectedBranch === 'primary';
     const activeRules = {};
 
-    for (const [sub, rule] of Object.entries(rules)) {
-      if (rule && rule.included !== false) {
-        if (Number(rule.cqPass) > Number(rule.cqTotal)) {
-          showAlert(`"${sub}": CQ Pass marks (${rule.cqPass}) cannot exceed CQ Total (${rule.cqTotal}).`, 'Validation Error', 'warning');
-          return;
+    if (lockSubjectRules && initialExam?.subjectRules) {
+      Object.assign(activeRules, initialExam.subjectRules);
+    } else {
+      for (const [sub, rule] of Object.entries(rules)) {
+        if (rule && rule.included !== false) {
+          if (Number(rule.cqPass) > Number(rule.cqTotal)) {
+            showAlert(`"${sub}": CQ Pass marks (${rule.cqPass}) cannot exceed CQ Total (${rule.cqTotal}).`, 'Validation Error', 'warning');
+            return;
+          }
+          if (rule.hasMcq && Number(rule.mcqPass) > Number(rule.mcqTotal)) {
+            showAlert(`"${sub}": ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Pass marks (${rule.mcqPass}) cannot exceed ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Total (${rule.mcqTotal}).`, 'Validation Error', 'warning');
+            return;
+          }
+          activeRules[sub] = {
+            cqTotal: Number(rule.cqTotal) || 0,
+            cqPass: Number(rule.cqPass) || 0,
+            mcqTotal: rule.hasMcq ? (Number(rule.mcqTotal) || 0) : 0,
+            mcqPass: rule.hasMcq ? (Number(rule.mcqPass) || 0) : 0,
+            hasMcq: rule.hasMcq !== false,
+          };
         }
-        if (rule.hasMcq && Number(rule.mcqPass) > Number(rule.mcqTotal)) {
-          showAlert(`"${sub}": ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Pass marks (${rule.mcqPass}) cannot exceed ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Total (${rule.mcqTotal}).`, 'Validation Error', 'warning');
-          return;
-        }
-        activeRules[sub] = {
-          cqTotal: Number(rule.cqTotal) || 0,
-          cqPass: Number(rule.cqPass) || 0,
-          mcqTotal: rule.hasMcq ? (Number(rule.mcqTotal) || 0) : 0,
-          mcqPass: rule.hasMcq ? (Number(rule.mcqPass) || 0) : 0,
-          hasMcq: rule.hasMcq !== false,
-        };
       }
     }
 
     if (Object.keys(activeRules).length === 0) {
       showAlert('Please select or add at least one active subject for this exam.', 'Validation Error', 'warning');
       return;
+    }
+
+    if (isEditMode && hasEnteredResults && !isPublished) {
+      const origRulesJson = JSON.stringify(initialExam?.subjectRules || {});
+      const nextRulesJson = JSON.stringify(activeRules);
+      if (origRulesJson !== nextRulesJson) {
+        const proceedRisky = await confirm({
+          title: 'Confirm Subject Rule Update',
+          message: 'Student marks have already been entered for this examination. Updating subject marks or pass thresholds will affect how results are graded. Continue?',
+          confirmText: 'Save Changes',
+          cancelText: 'Cancel',
+        });
+        if (!proceedRisky) return;
+      }
     }
 
     const sanitizeForId = (str) => {
@@ -5067,33 +6049,111 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
         .replace(/^-+|-+$/g, '');
     };
 
-    const examId = `${sanitizeForId(name)}-${selectedBranch}-${sanitizeForId(targetClass)}${targetGroup ? `-${sanitizeForId(targetGroup)}` : ''}`;
+    const examId = isEditMode
+      ? (initialExam.examId || initialExam.id || initialExam.key)
+      : `${sanitizeForId(name)}-${selectedBranch}-${sanitizeForId(targetClass)}${targetGroup ? `-${sanitizeForId(targetGroup)}` : ''}`;
 
-    onSave({
-      examId,
-      branchKey: selectedBranch,
-      name: name.trim(),
-      targetClass,
-      targetGroup: extractGroupLabel(targetGroup) || 'General',
-      subjectRules: activeRules,
-    });
+    const optNamesSet = new Set(groupOptSubjects.map((o) => o.subjectName.toLowerCase()));
+    const compulsoryForSnap = Object.keys(activeRules).filter((s) => !optNamesSet.has(s.toLowerCase()));
+
+    let optionalSnapshot = initialExam?.optionalSnapshot || { optionalSubjectEnabled: false };
+    if (!isEditMode || (!hasEnteredResults && !isPublished)) {
+      if (classOptSettings.optionalSubjectEnabled) {
+        if (optPreviewStats?.unassignedCount > 0 && classOptSettings.allocationPolicy?.allowUnassignedExamCreation === false) {
+          showAlert(
+            `${optPreviewStats.unassignedCount} student(s) in ${targetGroup} have no optional subject assigned. Assign optional subjects before saving this exam.`,
+            'Incomplete Optional Allocation',
+            'warning'
+          );
+          return;
+        }
+        optionalSnapshot = buildExamOptionalSnapshot({
+          config: optionalConfig,
+          branchKey: selectedBranch,
+          classKey: classKeyForOpt,
+          groupName: extractGroupLabel(targetGroup) || 'General',
+          sessionId: optionalConfig?.activeSession,
+          compulsorySubjects: compulsoryForSnap,
+          groupStudents: groupStudentsForOpt,
+        });
+      } else if (!isEditMode) {
+        optionalSnapshot = { optionalSubjectEnabled: false };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const auditEntry = isEditMode
+      ? {
+          action: 'exam_updated',
+          timestamp: now,
+          updatedBy: actorName,
+          previousName: initialExam?.name || '',
+          newName: name.trim(),
+        }
+      : {
+          action: 'exam_created',
+          timestamp: now,
+          createdBy: actorName,
+          name: name.trim(),
+        };
+
+    setIsSubmitting(true);
+    try {
+      await onSave(
+        {
+          examId,
+          branchKey: selectedBranch,
+          name: name.trim(),
+          targetClass,
+          targetGroup: extractGroupLabel(targetGroup) || 'General',
+          subjectRules: activeRules,
+          optionalSnapshot,
+          updatedAt: now,
+          updatedBy: actorName,
+          auditHistory: [auditEntry, ...(Array.isArray(initialExam?.auditHistory) ? initialExam.auditHistory : [])].slice(0, 50),
+        },
+        { mode: isEditMode ? 'edit' : 'create' }
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
-    <div className="tp-modal-overlay" onClick={onClose}>
+    <div className="tp-modal-overlay" onClick={handleRequestClose}>
       <div className="tp-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '780px' }}>
-        <div className="tp-modal-header" style={{ borderBottomColor: '#8b5cf6' }}>
-          <h3 className="tp-modal-title">⚙️ Configure New Exam Session</h3>
-          <button className="tp-modal-close" onClick={onClose}>✕</button>
+        <div className="tp-modal-header" style={{ borderBottomColor: isEditMode ? '#2563eb' : '#8b5cf6' }}>
+          <h3 className="tp-modal-title">{isEditMode ? '✏️ Edit Examination' : '⚙️ Configure New Exam Session'}</h3>
+          <button type="button" className="tp-modal-close" onClick={handleRequestClose}>✕</button>
         </div>
         <form className="tp-modal-body" onSubmit={handleSubmit}>
+          {isEditMode && (isPublished || hasEnteredResults) && (
+            <div
+              style={{
+                marginBottom: 14,
+                padding: '10px 14px',
+                borderRadius: 10,
+                background: isPublished ? '#f0fdf4' : '#fffbeb',
+                border: isPublished ? '1px solid #86efac' : '1px solid #fde68a',
+                color: isPublished ? '#166534' : '#92400e',
+                fontSize: 12.5,
+                fontWeight: 600,
+              }}
+            >
+              {isPublished
+                ? '🔒 Published Examination: Structural scope and subject marks rules are locked to protect published results. You can safely update the Examination Name.'
+                : '⚠️ Results Already Entered: Branch, Class, and Group are locked to protect existing student marks. Editing subject rules will require confirmation.'}
+            </div>
+          )}
+
           <div className="tp-form-group" style={{ marginBottom: '16px' }}>
             <label className="tp-form-label">Institution Branch / Track *</label>
             <select
               className="tp-form-input"
               value={selectedBranch}
+              disabled={lockStructuralScope}
               onChange={e => setSelectedBranch(e.target.value)}
-              style={{ width: '100%' }}
+              style={{ width: '100%', opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
             >
               {Object.keys(SCHOOL_BRANCHES || {}).map(key => (
                 <option key={key} value={key}>
@@ -5120,8 +6180,10 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
               <select
                 className="tp-form-input"
                 value={targetClass}
+                disabled={lockStructuralScope}
                 onChange={e => setTargetClass(e.target.value)}
                 required
+                style={{ opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
               >
                 {filteredClassOptions.length > 0 ? (
                   filteredClassOptions.map(cls => (
@@ -5140,8 +6202,9 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
             <select
               className="tp-form-input"
               value={targetGroup}
+              disabled={lockStructuralScope}
               onChange={e => setTargetGroup(e.target.value)}
-              style={{ width: '100%' }}
+              style={{ width: '100%', opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
             >
               {availableGroups.length > 0 ? (
                 <>
@@ -5155,6 +6218,64 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
               )}
             </select>
           </div>
+
+          {/* Optional Subject Snapshot Preview (only when enabled for this class) */}
+          {classOptSettings.optionalSubjectEnabled && optPreviewStats && (
+            <div style={{
+              marginTop: 16,
+              padding: '12px 14px',
+              borderRadius: 12,
+              background: '#eef2ff',
+              border: '1.5px solid #a5b4fc',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                <strong style={{ fontSize: 13, color: '#312e81' }}>
+                  🎯 Optional Subject Snapshot Active ({optPreviewStats.calculationSnapshot?.name})
+                </strong>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#4338ca' }}>
+                  {groupStudentsForOpt.length} Students in {targetGroup}
+                </span>
+              </div>
+              {groupOptSubjects.length > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                  {groupOptSubjects.map((opt) => (
+                    <span
+                      key={opt.subjectId}
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        padding: '3px 9px',
+                        borderRadius: 999,
+                        background: '#ffffff',
+                        border: '1px solid #c7d2fe',
+                        color: '#3730a3',
+                      }}
+                    >
+                      {opt.subjectName} — {optPreviewStats.subjectCounts?.[opt.subjectName] || 0} applicable student{(optPreviewStats.subjectCounts?.[opt.subjectName] || 0) !== 1 ? 's' : ''}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: '#475569' }}>
+                  No active optional subjects configured in {targetGroup}.
+                </div>
+              )}
+              {optPreviewStats.unassignedCount > 0 && (
+                <div style={{
+                  marginTop: 6,
+                  padding: '6px 10px',
+                  borderRadius: 8,
+                  background: '#fef3c7',
+                  border: '1px solid #fcd34d',
+                  color: '#92400e',
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}>
+                  ⚠️ {optPreviewStats.unassignedCount} student(s) in {targetGroup} have no optional subject assigned.
+                </div>
+              )}
+            </div>
+          )}
 
           {/* ── Assigned Class Subjects Grid ───────────────────────────── */}
           <div style={{ marginTop: '20px' }}>
@@ -5192,6 +6313,7 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
             )}
 
             {/* Quick Add Custom Subject input */}
+            {!lockSubjectRules && (
             <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
               <input
                 type="text"
@@ -5218,9 +6340,10 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
                 Add Subject
               </button>
             </div>
+            )}
 
             {/* Subject Grid Table */}
-            <div style={{ maxHeight: '300px', overflowY: 'auto', overflowX: 'auto', WebkitOverflowScrolling: 'touch', border: '1px solid #e2e8f0', borderRadius: '10px', background: '#f8fafc' }}>
+            <div style={{ maxHeight: '300px', overflowY: 'auto', overflowX: 'auto', WebkitOverflowScrolling: 'touch', border: '1px solid #e2e8f0', borderRadius: '10px', background: '#f8fafc', pointerEvents: lockSubjectRules ? 'none' : 'auto', opacity: lockSubjectRules ? 0.65 : 1 }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                 <thead>
                   <tr style={{ background: '#eff6ff', borderBottom: '1.5px solid #bfdbfe' }}>
@@ -5353,9 +6476,14 @@ function ConfigureExamModal({ classes = [], onClose, onSave }) {
           </div>
 
           <div className="tp-modal-footer" style={{ marginTop: '24px' }}>
-            <button type="button" className="tp-modal-cancel-btn" onClick={onClose}>Cancel</button>
-            <button type="submit" className="tp-modal-submit-btn" style={{ background: '#8b5cf6' }}>
-              Create Exam Session
+            <button type="button" className="tp-modal-cancel-btn" onClick={handleRequestClose} disabled={isSubmitting}>Cancel</button>
+            <button
+              type="submit"
+              className="tp-modal-submit-btn"
+              disabled={isSubmitting}
+              style={{ background: isEditMode ? '#2563eb' : '#8b5cf6', opacity: isSubmitting ? 0.7 : 1 }}
+            >
+              {isSubmitting ? 'Saving...' : (isEditMode ? 'Save Changes' : 'Create Exam Session')}
             </button>
           </div>
         </form>

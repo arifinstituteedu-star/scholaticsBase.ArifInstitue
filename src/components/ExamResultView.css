@@ -4,6 +4,14 @@
    EXAM RESULTS VIEW — MODERN DESIGN SYSTEM & VARIABLES
    ───────────────────────────────────────────────────────────── */
 :root {
+  --print-tab-inst-size: 15pt;
+  --print-tab-exam-size: 10pt;
+  --print-tab-meta-size: 7.5pt;
+  --print-tab-th-size: 7.5pt;
+  --print-tab-student-size: 8pt;
+  --print-tab-cell-size: 7.5pt;
+  --print-tab-badge-size: 7pt;
+  --print-tab-cell-pad: 3px 4px;
   --erv-primary: #1e3a8a;
   --erv-primary-light: #2563eb;
   --erv-primary-dark: #0f172a;
@@ -609,29 +617,39 @@
 }
 
 /* ─────────────────────────────────────────────────────────────
-   Screen layout styles for transcript (Single Marksheet)
+   1. MARKSHEET LAYOUT LAYER (Container, Borders, Spacing, Grid)
    ───────────────────────────────────────────────────────────── */
 .transcript-container {
+  width: 794px;
+  max-width: 100%;
+  min-height: 1085px;
   border: 4px double #1e3a8a;
   outline: 2px solid #b91c1c;
   outline-offset: -7px;
-  padding: 30px;
+  padding: 24px 28px;
   border-radius: 14px;
   background-color: #FFF2F2 !important;
   background: #FFF2F2 !important;
-  max-width: 850px;
   margin: 20px auto;
   box-shadow: 0 12px 45px rgba(30, 58, 138, 0.12), inset 0 0 0 1px rgba(255, 255, 255, 0.6);
-  font-family: var(--erv-marksheet-font, 'Times New Roman', Georgia, serif);
   color: #0f172a;
   box-sizing: border-box;
   position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   2. MARKSHEET TYPOGRAPHY LAYER (Scoped & Bengali-Safe)
+   ───────────────────────────────────────────────────────────── */
+.transcript-container {
+  font-family: var(--erv-marksheet-font, 'Times New Roman', Georgia, serif);
 }
 
 /* Header Section */
 .transcript-header {
   text-align: center;
-  margin-bottom: 24px;
+  margin-bottom: 20px;
 }
 
 .transcript-logo-wrapper {
@@ -647,9 +665,19 @@
 .transcript-school-name {
   font-size: 26px;
   font-weight: 800;
-  color: #0f172a;
+  color: #1e3a8a;
   margin: 0 0 4px 0;
   letter-spacing: -0.5px;
+}
+
+.transcript-school-name.bengali-serif-safe {
+  letter-spacing: normal !important;
+  word-spacing: normal !important;
+  text-transform: none !important;
+  font-weight: 800 !important;
+  font-synthesis: none !important;
+  font-family: 'Noto Serif Bengali', 'Times New Roman', Georgia, serif !important;
+  line-height: 1.35 !important;
 }
 
 .transcript-school-meta {
@@ -999,7 +1027,7 @@
   /* ── A4 Portrait Named Page for individual Transcript/Mark-sheet ── */
   @page portrait-page {
     size: A4 portrait;
-    margin: 5mm;
+    margin: 2mm;
   }
 
   @page tabulation-landscape {
@@ -1247,6 +1275,13 @@
   }
 
   /* ── 5c. Tabulation Sheet — Clean natural print flow with professional academic typography ── */
+  .results-tabulation-sheet,
+  .results-tabulation-sheet * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+
   .results-tabulation-sheet {
     display: block !important;
     position: static !important;
@@ -1290,7 +1325,7 @@
     min-width: 0 !important;
     border-collapse: collapse !important;
     page-break-inside: auto !important;
-    table-layout: auto !important;
+    table-layout: fixed !important;
     border: 1.5px solid #0f172a !important;
     margin-bottom: 6px !important;
   }
@@ -1308,19 +1343,28 @@
     display: table-row-group !important;
   }
 
-  /* Table Header Row */
+  /* Exclude columns positioned after GPA from print (Rank & Action) */
+  .results-tabulation-sheet .tabulation-print-hide-after-gpa {
+    display: none !important;
+    width: 0 !important;
+  }
+
+  /* Table Header Row — Fixed typography, no-wrap, navy gradient preserved */
   .results-tabulation-sheet table thead tr:last-child th,
   .results-tabulation-sheet .tabulation-table-head-row th {
-    background: #f1f5f9 !important;
-    color: #0f172a !important;
-    font-size: 8.5pt !important;
+    background: #1e3a8a !important;
+    background-image: linear-gradient(135deg, #1a2e4a, #1e3a8a) !important;
+    font-size: var(--print-tab-th-size) !important;
     font-weight: 800 !important;
     border: 1px solid #334155 !important;
     border-bottom: 2px solid #0f172a !important;
-    padding: 6px 7px !important;
-    text-transform: uppercase !important;
-    letter-spacing: 0.02em !important;
+    padding: 4px 3px !important;
+    text-transform: none !important;
+    letter-spacing: normal !important;
     white-space: nowrap !important;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
+    hyphens: none !important;
     vertical-align: middle !important;
     text-align: center !important;
   }
@@ -1330,64 +1374,69 @@
     text-align: left !important;
   }
 
-  /* Table Body Cells */
+  /* Table Body Cells — Fixed typography & alternating rows */
   .results-tabulation-sheet table tbody td {
-    font-size: 9pt !important;
+    font-size: var(--print-tab-cell-size) !important;
     border: 1px solid #cbd5e1 !important;
-    padding: 5px 7px !important;
-    color: #0f172a !important;
+    padding: var(--print-tab-cell-pad) !important;
     vertical-align: middle !important;
     text-align: center !important;
     background: #ffffff !important;
+    white-space: nowrap !important;
   }
 
   .results-tabulation-sheet table tbody tr:nth-child(even) td {
     background: #f8fafc !important;
   }
 
-  /* Student name column */
+  /* Student name column — Single-line fixed 8pt, no truncation */
   .results-tabulation-sheet table td.tp-student-cell,
   .results-tabulation-sheet table td:nth-child(2),
   .results-tabulation-sheet table td.student-name-col {
-    font-size: 9.5pt !important;
+    font-size: var(--print-tab-student-size) !important;
     font-weight: 800 !important;
     color: #0f172a !important;
     text-align: left !important;
     white-space: nowrap !important;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
   }
 
   /* Total, Avg, GPA cells */
   .results-tabulation-sheet table td .tabulation-score-val,
   .results-tabulation-sheet table td span[style*="15px"],
   .results-tabulation-sheet table td span[style*="font-size: 15"] {
-    font-size: 9.5pt !important;
+    font-size: var(--print-tab-cell-size) !important;
     font-weight: 800 !important;
+    white-space: nowrap !important;
   }
 
   /* CQ/MCQ detail line */
   .results-tabulation-sheet table td .tabulation-cq-mcq,
   .results-tabulation-sheet table td div[style*="10px"],
   .results-tabulation-sheet table td div[style*="font-size: 10"] {
-    font-size: 7.5pt !important;
+    font-size: 6.5pt !important;
     line-height: 1.15 !important;
     color: #475569 !important;
+    white-space: nowrap !important;
   }
 
-  /* Fail / Pending / Grade label */
+  /* Fail / Pending / Grade / N/A badges — Fixed 7pt, strictly single-line, colors preserved */
   .results-tabulation-sheet .grade-badge,
   .results-tabulation-sheet [class*="grade"],
   .results-tabulation-sheet .tp-badge-pending,
   .results-tabulation-sheet .tp-badge-rank,
   .results-tabulation-sheet table td span[style*="border-radius"],
   .results-tabulation-sheet table td span[style*="borderRadius"] {
-    font-size: 7.5pt !important;
+    font-size: var(--print-tab-badge-size) !important;
     padding: 1px 5px !important;
-    border-radius: 3px !important;
+    border-radius: 4px !important;
     font-weight: 800 !important;
-    border: 1px solid #94a3b8 !important;
-    display: inline-block !important;
-    background: #f1f5f9 !important;
-    color: #0f172a !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
@@ -1437,7 +1486,17 @@
     color: #1e3a8a !important;
     margin: 0 !important;
     line-height: 1.2 !important;
-    font-family: 'Cinzel', Georgia, 'Times New Roman', serif !important;
+    font-family: 'Cinzel', Georgia, 'Times New Roman', 'Noto Serif Bengali', serif !important;
+  }
+
+  .results-tabulation-sheet .print-institution-name.bengali-serif-safe {
+    font-family: 'Noto Serif Bengali', Georgia, 'Times New Roman', serif !important;
+    font-weight: 800 !important;
+    letter-spacing: normal !important;
+    word-spacing: normal !important;
+    text-transform: none !important;
+    font-synthesis: none !important;
+    line-height: 1.35 !important;
   }
 
   /* Exam title */
@@ -1489,27 +1548,29 @@
     padding-top: 14px !important;
   }
 
-  /* ── 6. Transcript container — dynamic 1-page fit for all subject counts ── */
+  /* ── 6. Transcript container — Full A4 portrait frame matching target ── */
   .transcript-container {
     page: portrait-page !important;
     position: relative !important;
     width: 100% !important;
     max-width: 100% !important;
-    min-height: auto !important;
-    height: auto !important;
+    min-height: 291mm !important;
+    height: 291mm !important;
+    max-height: 291mm !important;
     margin: 0 auto !important;
+    padding: 18px 24px !important;
     box-sizing: border-box !important;
 
-    /* Flex layout: content grows, signature stays at bottom */
+    /* Flex layout: evenly distribute sections across full A4 page */
     display: flex !important;
     flex-direction: column !important;
     justify-content: flex-start !important;
 
-    /* Decorative frame */
-    border: 3px double #1e3a8a !important;
+    /* Decorative frame: double blue border + crimson inner outline */
+    border: 4px double #1e3a8a !important;
     outline: 2px solid #b91c1c !important;
-    outline-offset: -6px !important;
-    border-radius: 12px !important;
+    outline-offset: -7px !important;
+    border-radius: 14px !important;
     background-color: #FFF2F2 !important;
     background: #FFF2F2 !important;
     font-family: 'Times New Roman', Georgia, serif !important;
@@ -1527,11 +1588,12 @@
     overflow: visible !important;
   }
 
-  /* Inner content wrapper — fill available space, flex column for footer push */
+  /* Inner content wrapper — fill available space, flex column for full-page vertical balance */
   .transcript-content-body {
     flex: 1 1 auto !important;
     display: flex !important;
     flex-direction: column !important;
+    justify-content: space-between !important;
     min-height: 0 !important;
     position: relative !important;
     z-index: 1 !important;
@@ -1599,16 +1661,22 @@
 
   /* ── Academic Performance Table — dynamic sizing via inline styles ── */
   .transcript-table-container {
+    width: 100% !important;
+    max-width: 100% !important;
     border: 1.5px solid #1e3a8a !important;
     border-radius: 6px !important;
     background: #ffffff !important;
     overflow: hidden !important;
+    box-sizing: border-box !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
 
   .transcript-performance-table {
     width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    table-layout: fixed !important;
     border-collapse: collapse !important;
   }
 
@@ -1617,14 +1685,21 @@
     color: #ffffff !important;
     border: 1px solid #1e3a8a !important;
     font-weight: 800 !important;
+    padding: 6px 10px !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
 
   .transcript-performance-table td {
     border: 1px solid #e2e8f0 !important;
+    padding: 4.5px 10px !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
+  }
+
+  .transcript-performance-table th:first-child,
+  .transcript-performance-table td:first-child {
+    padding-left: 14px !important;
   }
 
   .transcript-grand-total-row td {

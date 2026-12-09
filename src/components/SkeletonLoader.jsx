@@ -278,10 +278,192 @@ export function ImageWithSkeleton({
   );
 }
 
+export const SkeletonBox = ({ width = '100%', height = '16px', borderRadius = '8px', style = {}, className = '' }) => (
+  <BaseSkeleton width={width} height={height} borderRadius={borderRadius} style={style} className={className} />
+);
+
+export const SkeletonText = ({ lines = 2, width = '100%', height = '14px', gap = '8px', style = {} }) => (
+  <div style={{ display: 'flex', flexDirection: 'column', gap, ...style }}>
+    {Array.from({ length: lines }).map((_, idx) => (
+      <BaseSkeleton
+        key={idx}
+        width={idx === lines - 1 && lines > 1 ? '72%' : width}
+        height={height}
+        borderRadius="6px"
+      />
+    ))}
+  </div>
+);
+
+export const SkeletonAvatar = ({ size = 44, style = {} }) => (
+  <BaseSkeleton circle width={`${size}px`} height={`${size}px`} style={{ flexShrink: 0, ...style }} />
+);
+
+export const SkeletonButton = ({ width = '120px', height = '36px', borderRadius = '10px', style = {} }) => (
+  <BaseSkeleton width={width} height={height} borderRadius={borderRadius} style={style} />
+);
+
+export const SkeletonStatCard = () => (
+  <div
+    style={{
+      background: '#ffffff',
+      borderRadius: '14px',
+      padding: '16px',
+      border: '1px solid #e2e8f0',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '12px',
+    }}
+  >
+    <SkeletonAvatar size={42} />
+    <div style={{ flex: 1 }}>
+      <SkeletonBox width="55%" height="12px" />
+      <SkeletonBox width="40%" height="22px" style={{ marginTop: 8 }} />
+    </div>
+  </div>
+);
+
+export const SkeletonCard = ({ height = 140 }) => (
+  <div
+    style={{
+      background: '#ffffff',
+      padding: '18px',
+      borderRadius: '16px',
+      border: '1px solid #e2e8f0',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '12px',
+      minHeight: `${height}px`,
+    }}
+  >
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <SkeletonBox width="90px" height="22px" borderRadius="999px" />
+      <div style={{ display: 'flex', gap: '6px' }}>
+        <SkeletonBox width="28px" height="28px" borderRadius="8px" />
+        <SkeletonBox width="28px" height="28px" borderRadius="8px" />
+      </div>
+    </div>
+    <SkeletonBox width="70%" height="20px" />
+    <SkeletonText lines={2} height="13px" />
+    <SkeletonButton width="100%" height="36px" borderRadius="10px" style={{ marginTop: 'auto' }} />
+  </div>
+);
+
+export const SkeletonTable = ({ rows = 5, columns = 5 }) => (
+  <TableSkeleton rows={rows} columns={columns} />
+);
+
+export const SkeletonList = ({ rows = 5 }) => (
+  <SkeletonWrapper>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+      {Array.from({ length: rows }).map((_, idx) => (
+        <div
+          key={idx}
+          style={{
+            background: '#ffffff',
+            border: '1px solid #e2e8f0',
+            borderRadius: '12px',
+            padding: '12px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+          }}
+        >
+          <SkeletonAvatar size={40} />
+          <div style={{ flex: 1 }}>
+            <SkeletonBox width="45%" height="15px" />
+            <SkeletonBox width="30%" height="12px" style={{ marginTop: 6 }} />
+          </div>
+          <SkeletonButton width="110px" height="32px" borderRadius="8px" />
+        </div>
+      ))}
+    </div>
+  </SkeletonWrapper>
+);
+
+export const SkeletonForm = ({ fields = 4 }) => (
+  <SkeletonWrapper>
+    <div style={{ background: '#ffffff', borderRadius: '16px', padding: '20px', border: '1px solid #e2e8f0', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px' }}>
+      {Array.from({ length: fields }).map((_, idx) => (
+        <div key={idx}>
+          <SkeletonBox width="45%" height="12px" style={{ marginBottom: 8 }} />
+          <SkeletonBox width="100%" height="38px" borderRadius="10px" />
+        </div>
+      ))}
+    </div>
+  </SkeletonWrapper>
+);
+
+export const SkeletonDashboard = () => (
+  <SkeletonWrapper>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' }}>
+        {Array.from({ length: 4 }).map((_, idx) => (
+          <SkeletonStatCard key={idx} />
+        ))}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px' }}>
+        {Array.from({ length: 3 }).map((_, idx) => (
+          <SkeletonCard key={idx} height={170} />
+        ))}
+      </div>
+    </div>
+  </SkeletonWrapper>
+);
+
+export const ExamDirectorySkeleton = ({ count = 4 }) => (
+  <SkeletonWrapper>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '16px' }}>
+      {Array.from({ length: count }).map((_, idx) => (
+        <SkeletonCard key={idx} height={190} />
+      ))}
+    </div>
+  </SkeletonWrapper>
+);
+
+export const StudentRosterSkeleton = ({ count = 6 }) => (
+  <SkeletonWrapper>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '14px' }}>
+      {Array.from({ length: count }).map((_, idx) => (
+        <div
+          key={idx}
+          style={{
+            background: '#ffffff',
+            borderRadius: '14px',
+            padding: '14px 16px',
+            border: '1px solid #e2e8f0',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+          }}
+        >
+          <SkeletonAvatar size={44} />
+          <div style={{ flex: 1 }}>
+            <SkeletonBox width="65%" height="15px" />
+            <SkeletonBox width="45%" height="12px" style={{ marginTop: 6 }} />
+          </div>
+        </div>
+      ))}
+    </div>
+  </SkeletonWrapper>
+);
+
 export default {
   preloadImages,
   BaseSkeleton,
   SkeletonWrapper,
+  SkeletonBox,
+  SkeletonText,
+  SkeletonAvatar,
+  SkeletonButton,
+  SkeletonStatCard,
+  SkeletonCard,
+  SkeletonTable,
+  SkeletonList,
+  SkeletonForm,
+  SkeletonDashboard,
+  ExamDirectorySkeleton,
+  StudentRosterSkeleton,
   CardSkeleton,
   TableSkeleton,
   PortalSkeleton,

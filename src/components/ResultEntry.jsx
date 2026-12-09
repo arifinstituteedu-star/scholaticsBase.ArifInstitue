@@ -7,6 +7,7 @@ import useConfirm from '../hooks/useConfirm.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useViewMode } from '../context/ViewModeContext.jsx';
+import { isStudentApplicableForSubject } from '../api/optionalSubjects.js';
 
 const BRANCH_ORDER = ['primary', 'secondary', 'college'];
 const fallbackSubjects = ['Mathematics', 'Physics', 'English', 'Science', 'History', 'Geography', 'Computer Science'];
@@ -284,7 +285,20 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   }, [rawGroupOptions]);
 
   const configuredSubjects = selectedClassData?.groupSubjects?.[selectedSection] || [];
-  const subjectOptions = configuredSubjects.length > 0 ? configuredSubjects : fallbackSubjects;
+  const examRuleSubjects = selectedExam?.subjectRules ? Object.keys(selectedExam.subjectRules) : [];
+  const examOptionalSubjects = selectedExam?.optionalSnapshot?.optionalSubjectEnabled
+    ? (selectedExam.optionalSnapshot.optionalSubjects || []).map((o) => o.subjectName).filter(Boolean)
+    : [];
+  const mergedExamSubjects = Array.from(new Set([...configuredSubjects, ...examRuleSubjects, ...examOptionalSubjects]));
+  const subjectOptions = mergedExamSubjects.length > 0 ? mergedExamSubjects : fallbackSubjects;
+
+  const isSelectedSubjectOptional = useMemo(() => {
+    if (!selectedExam?.optionalSnapshot?.optionalSubjectEnabled) return false;
+    const subClean = normalizeKey(selectedSubject);
+    return (selectedExam.optionalSnapshot.optionalSubjects || []).some(
+      (o) => normalizeKey(o.subjectName) === subClean
+    );
+  }, [selectedExam, selectedSubject]);
 
   const isClassAllowed = useMemo(() => {
     if (!hasTeacherRestrictions || teacherAccess.classNames.size === 0) return true;
@@ -362,10 +376,11 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           : String(student?.group || '');
         return normalizeKey(stGroup) === normalizeKey(selectedSection);
       })
-      .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '' }));
+      .filter((student) => isStudentApplicableForSubject(selectedExam, student, selectedSubject))
+      .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '', isAbsent: false }));
     setStudents(rosterForSelection);
     setFeedback('');
-  }, [selectedClassData, selectedSection]);
+  }, [selectedClassData, selectedSection, selectedExam, selectedSubject]);
 
   useEffect(() => {
     if (!allowedSubjectOptions.includes(selectedSubject)) {
@@ -378,7 +393,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     const maxCq = hasCqMcqRule ? Number(currentSubjectRule.cqTotal) : resolvedRule.totalMarks;
     if (value !== '' && (Number(value) < 0 || Number(value) > maxCq)) return;
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, marks: '' } : s)
+      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, marks: '', isAbsent: false } : s)
     );
     setFeedback('');
   };
@@ -387,7 +402,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     const maxMcq = hasCqMcqRule && hasMcqComponent ? Number(currentSubjectRule.mcqTotal) : 0;
     if (value !== '' && (Number(value) < 0 || Number(value) > maxMcq)) return;
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, mcqMarks: value, marks: '' } : s)
+      prev.map((s) => s.roll === roll ? { ...s, mcqMarks: value, marks: '', isAbsent: false } : s)
     );
     setFeedback('');
   };
@@ -395,7 +410,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const handleMarksChange = (roll, value) => {
     if (value !== '' && (Number(value) < 0 || Number(value) > resolvedRule.totalMarks)) return;
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, mcqMarks: '', marks: value } : s)
+      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, mcqMarks: '', marks: value, isAbsent: false } : s)
     );
     setFeedback('');
   };
@@ -422,7 +437,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
 
   const handleSetStudentAbsent = (roll) => {
     setStudents((prev) =>
-      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: '0', mcqMarks: hasMcqComponent ? '0' : '' } : s))
+      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: '0', mcqMarks: hasMcqComponent ? '0' : '', isAbsent: true } : s))
     );
   };
 
@@ -430,7 +445,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     const maxCq = hasCqMcqRule ? String(currentSubjectRule.cqTotal) : String(resolvedRule.totalMarks);
     const maxMcq = hasCqMcqRule && hasMcqComponent ? String(currentSubjectRule.mcqTotal) : '';
     setStudents((prev) =>
-      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: maxCq, mcqMarks: maxMcq } : s))
+      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: maxCq, mcqMarks: maxMcq, isAbsent: false } : s))
     );
   };
 
@@ -503,7 +518,9 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           mcqMarks = 0;
         }
 
-        const gradeInfo = getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, currentSubjectRule);
+        const gradeInfo = student.isAbsent
+          ? { grade: 'F', gradePoint: 0.0, status: 'Absent', remarks: 'Absent' }
+          : getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, currentSubjectRule);
         const studentId = student.id || `${selectedClass}-${selectedSection}-${student.roll}`.replace(/\s+/g, '-');
         const resultId  = buildResultDocId({ studentId, subject: selectedSubject, examId: selectedExamId });
 
@@ -522,6 +539,9 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           marks,
           cqMarks,
           mcqMarks,
+          isAbsent: Boolean(student.isAbsent),
+          resultStatus: student.isAbsent ? 'Absent' : 'Entered',
+          subjectType: isSelectedSubjectOptional ? 'optional' : 'compulsory',
           grade: gradeInfo.grade,
           gradePoint: gradeInfo.gradePoint,
           status: gradeInfo.status,
@@ -762,6 +782,29 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
               <strong>No Exam Session configured for {selectedClass}.</strong>
               <div>Please configure an exam session with rules in the "Results" tab to grade student marks.</div>
             </div>
+          </div>
+        )}
+
+        {/* ── Optional Subject Applicability Banner ── */}
+        {isSelectedSubjectOptional && (
+          <div style={{
+            padding: '10px 14px',
+            borderRadius: 12,
+            background: '#eef2ff',
+            border: '1px solid #a5b4fc',
+            color: '#312e81',
+            fontSize: 13,
+            fontWeight: 600,
+            marginBottom: 14,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+          }}>
+            <span>
+              🎯 <strong>Optional Subject Mode:</strong> Showing only the <strong>{students.length}</strong> applicable student{students.length !== 1 ? 's' : ''} assigned to <strong>{selectedSubject}</strong>. Non-assigned students are marked N/A and excluded.
+            </span>
           </div>
         )}
 

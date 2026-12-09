@@ -90,7 +90,22 @@ if (typeof window !== 'undefined') {
 
 const inFlightRequests = new Map();
 const readCache = new Map();
-const CACHE_TTL_MS = 2500;
+const CACHE_TTL_MS = 5000;
+const pendingLocalMutations = new Map(); // `${collection}:${docId}` -> { type, timestamp, data }
+
+export function markPendingMutation(collection, docId, type = 'save', data = null) {
+  if (!collection || !docId) return;
+  pendingLocalMutations.set(`${collection}:${String(docId)}`, {
+    type,
+    timestamp: Date.now(),
+    data,
+  });
+}
+
+export function clearPendingMutation(collection, docId) {
+  if (!collection || !docId) return;
+  pendingLocalMutations.delete(`${collection}:${String(docId)}`);
+}
 
 export function invalidateApiCache(collection, docId) {
   if (collection && docId) {
@@ -197,6 +212,11 @@ export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !docId || !isFirebaseActive) return null;
   const cacheKey = `doc:${collection}:${docId}`;
 
+  const cached = readCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
   if (inFlightRequests.has(cacheKey)) {
     return inFlightRequests.get(cacheKey);
   }
@@ -274,6 +294,11 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !isFirebaseActive) return [];
   const cacheKey = `docs:${collection}:${schoolId}`;
 
+  const cached = readCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
   if (inFlightRequests.has(cacheKey)) {
     return inFlightRequests.get(cacheKey);
   }
@@ -328,12 +353,19 @@ export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAUL
     ...payloadData,
     schoolId: payloadData.schoolId || schoolId || 'PROGGA_DEFAULT',
   });
+  const safeDocId = String(docId);
+  markPendingMutation(collection, safeDocId, 'save', { id: safeDocId, _docId: safeDocId, ...firestorePayload });
+  // Instant optimistic cache & subscriber notification before network round-trip settles
+  readCache.set(`doc:${collection}:${safeDocId}`, { data: { id: safeDocId, ...firestorePayload }, time: Date.now() });
+  notifySubscribers('save', { collection, docId: safeDocId, schoolId, data: firestorePayload });
   try {
-    await fsSetDoc(fsDoc(firestoreDb, collection, String(docId)), firestorePayload, { merge: true });
+    await fsSetDoc(fsDoc(firestoreDb, collection, safeDocId), firestorePayload, { merge: true });
     reportDbSyncHealthy();
-    notifySubscribers('save', { collection, docId: String(docId), schoolId, data: firestorePayload });
+    clearPendingMutation(collection, safeDocId);
     return true;
   } catch (err) {
+    clearPendingMutation(collection, safeDocId);
+    invalidateApiCache(collection, safeDocId);
     reportDbSyncError(err, `saveDoc(${collection}/${docId})`);
     throw err;
   }
@@ -346,12 +378,18 @@ export async function deleteDoc(collection, docId, schoolId = null) {
   if (!collection || !docId || !isFirebaseActive) return false;
 
   await ensureFirebaseAnonymousAuth();
+  const safeDocId = String(docId);
+  markPendingMutation(collection, safeDocId, 'delete', null);
+  readCache.delete(`doc:${collection}:${safeDocId}`);
+  notifySubscribers('delete', { collection, docId: safeDocId, schoolId });
   try {
-    await fsDeleteDoc(fsDoc(firestoreDb, collection, String(docId)));
+    await fsDeleteDoc(fsDoc(firestoreDb, collection, safeDocId));
     reportDbSyncHealthy();
-    notifySubscribers('delete', { collection, docId: String(docId), schoolId });
+    clearPendingMutation(collection, safeDocId);
     return true;
   } catch (err) {
+    clearPendingMutation(collection, safeDocId);
+    invalidateApiCache(collection, safeDocId);
     reportDbSyncError(err, `deleteDoc(${collection}/${docId})`);
     throw err;
   }
@@ -432,6 +470,10 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
             if (!snap.metadata?.fromCache) {
               reportDbSyncHealthy();
             }
+            const pending = pendingLocalMutations.get(`${collection}:${safeDocId}`);
+            if (pending && Date.now() - pending.timestamp < 5000) {
+              return;
+            }
             const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
             const serialized = JSON.stringify(data);
             if (serialized !== lastDataSerialized) {
@@ -464,8 +506,34 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
 export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
   let isSubscribed = true;
   let lastDocsSerialized = null;
+  const currentDocsMap = new Map();
 
-  const localListener = () => {};
+  const emitIfChanged = (docsArray) => {
+    const serialized = JSON.stringify(docsArray);
+    if (serialized !== lastDocsSerialized) {
+      lastDocsSerialized = serialized;
+      if (onNext) onNext(docsArray);
+    }
+  };
+
+  const localListener = (type, payload) => {
+    if (!isSubscribed || !payload || payload.collection !== collection) return;
+    const docId = String(payload.docId || '');
+    if (!docId) return;
+
+    if (type === 'save' && payload.data) {
+      const item = { id: docId, _docId: docId, ...payload.data };
+      if (matchesSchoolScope(collection, item, schoolId)) {
+        currentDocsMap.set(docId, item);
+        emitIfChanged(Array.from(currentDocsMap.values()));
+      }
+    } else if (type === 'delete') {
+      if (currentDocsMap.has(docId)) {
+        currentDocsMap.delete(docId);
+        emitIfChanged(Array.from(currentDocsMap.values()));
+      }
+    }
+  };
   subscribers.add(localListener);
 
   if (!isFirebaseActive) {
@@ -488,14 +556,38 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
             if (!snap.metadata?.fromCache) {
               reportDbSyncHealthy();
             }
-            const docs = snap.docs
-              .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
-              .filter((item) => matchesSchoolScope(collection, item, schoolId));
-            const serialized = JSON.stringify(docs);
-            if (serialized !== lastDocsSerialized) {
-              lastDocsSerialized = serialized;
-              if (onNext) onNext(docs);
-            }
+            const nextMap = new Map();
+            snap.docs.forEach((d) => {
+              const item = { id: d.id, _docId: d.id, ...d.data() };
+              if (matchesSchoolScope(collection, item, schoolId)) {
+                // Reconcile against active in-flight local mutations to prevent stale snapshot flicker
+                const pending = pendingLocalMutations.get(`${collection}:${d.id}`);
+                if (pending && Date.now() - pending.timestamp < 5000) {
+                  if (pending.type === 'delete') return;
+                  if (pending.type === 'save' && pending.data) {
+                    nextMap.set(d.id, pending.data);
+                    return;
+                  }
+                }
+                nextMap.set(d.id, item);
+              }
+            });
+
+            // Also include any optimistically added items not yet echoed by server
+            pendingLocalMutations.forEach((pending, key) => {
+              if (key.startsWith(`${collection}:`) && Date.now() - pending.timestamp < 5000) {
+                const docId = key.slice(collection.length + 1);
+                if (pending.type === 'save' && pending.data && !nextMap.has(docId)) {
+                  if (matchesSchoolScope(collection, pending.data, schoolId)) {
+                    nextMap.set(docId, pending.data);
+                  }
+                }
+              }
+            });
+
+            currentDocsMap.clear();
+            nextMap.forEach((v, k) => currentDocsMap.set(k, v));
+            emitIfChanged(Array.from(currentDocsMap.values()));
           },
           (err) => {
             reportDbSyncError(err, `subscribeToCollection(${collection})`);

@@ -3,6 +3,43 @@
    Industry-Standard Web-to-Print & Paged Media Stylesheet (@media print)
    ========================================================================== */
 
+@font-face {
+  font-family: 'Noto Serif Bengali';
+  src: url('/fonts/NotoSerifBengali-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: 'Noto Serif Bengali';
+  src: url('/fonts/NotoSerifBengali-Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+  font-family: 'Noto Serif Bengali';
+  src: url('/fonts/NotoSerifBengali-ExtraBold.ttf') format('truetype');
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+.bengali-serif-safe {
+  font-family: 'Noto Serif Bengali', 'Times New Roman', Georgia, serif !important;
+  letter-spacing: normal !important;
+  word-spacing: normal !important;
+  text-transform: none !important;
+  font-synthesis: none !important;
+  font-feature-settings: "kern" 1, "liga" 1, "clig" 1;
+  text-rendering: optimizeLegibility;
+}
+
 /* --------------------------------------------------------------------------
    1. Screen-Only Controls (Visible on screen, hidden on print)
    -------------------------------------------------------------------------- */
@@ -428,6 +465,11 @@
     .printable-area,
     .print-container:not(.mark-sheet-print-area-wrapper) {
       zoom: 0.90 !important;
+    }
+    body.print-mode-transcript .print-single-page,
+    body.print-mode-transcript .printable-area,
+    body.print-mode-transcript .print-container {
+      zoom: 1 !important;
     }
   }
 

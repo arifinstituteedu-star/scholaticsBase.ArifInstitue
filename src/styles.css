@@ -53,6 +53,47 @@
 }
 
 /* ─────────────────────────────────────────────────────────────
+   LOCAL BENGALI SERIF FONT (@font-face) FOR MARKSHEET & PRINT
+   Scoped via unicode-range so English serif fonts remain untouched.
+   ───────────────────────────────────────────────────────────── */
+@font-face {
+    font-family: 'Noto Serif Bengali';
+    src: url('/fonts/NotoSerifBengali-Regular.ttf') format('truetype');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+    font-family: 'Noto Serif Bengali';
+    src: url('/fonts/NotoSerifBengali-Bold.ttf') format('truetype');
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+@font-face {
+    font-family: 'Noto Serif Bengali';
+    src: url('/fonts/NotoSerifBengali-ExtraBold.ttf') format('truetype');
+    font-weight: 800;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0980-09FF, U+200C-200D, U+25CC;
+}
+
+.bengali-serif-safe {
+    font-family: 'Noto Serif Bengali', 'Times New Roman', Georgia, serif !important;
+    letter-spacing: normal !important;
+    word-spacing: normal !important;
+    text-transform: none !important;
+    font-synthesis: none !important;
+    font-feature-settings: "kern" 1, "liga" 1, "clig" 1;
+    text-rendering: optimizeLegibility;
+}
+
+/* ─────────────────────────────────────────────────────────────
    GLOBAL SKELETON SHIMMER ANIMATIONS & STYLES
    ───────────────────────────────────────────────────────────── */
 @keyframes skeleton-shimmer {
@@ -66,11 +107,36 @@
 }
 
 .skeleton-shimmer {
-    background: linear-gradient(90deg, #cbd5e1 25%, #f1f5f9 50%, #cbd5e1 75%);
+    background: linear-gradient(90deg, #e2e8f0 25%, #f8fafc 50%, #e2e8f0 75%);
     background-size: 200% 100%;
-    animation: skeleton-shimmer 1.5s ease-in-out infinite;
+    animation: skeleton-shimmer 1.4s ease-in-out infinite;
     display: inline-block;
     border-radius: 8px;
+}
+
+@keyframes sb-fade-in {
+    from {
+        opacity: 0;
+        transform: translateY(3px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.sb-fade-in {
+    animation: sb-fade-in 0.18s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .skeleton-shimmer {
+        animation: none;
+        background: #e2e8f0;
+    }
+    .sb-fade-in {
+        animation: none;
+    }
 }
 
 body,
