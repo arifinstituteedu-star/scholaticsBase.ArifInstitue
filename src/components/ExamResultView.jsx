@@ -5689,9 +5689,9 @@ function ConfigureExamModal({
 
   const [targetClass, setTargetClass] = useState(initialExam?.targetClass || '');
 
-  // Automatically select the first available class when filteredClassOptions changes (skip overwriting prefilled edit class)
+  // Automatically select the first available class when filteredClassOptions changes (only when current selection is empty or not in the active branch)
   useEffect(() => {
-    if (isEditMode && targetClass && filteredClassOptions.includes(targetClass)) {
+    if (targetClass && filteredClassOptions.includes(targetClass)) {
       return;
     }
     if (filteredClassOptions.length > 0) {
