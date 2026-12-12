@@ -126,6 +126,13 @@ export function invalidateApiCache(collection, docId) {
   }
 }
 
+export function syncCacheAfterTransaction(collection, docId, data, schoolId = 'PROGGA_DEFAULT') {
+  if (!collection || !docId) return;
+  const safeDocId = String(docId);
+  readCache.set(`doc:${collection}:${safeDocId}`, { data: { id: safeDocId, ...data }, time: Date.now() });
+  notifySubscribers('save', { collection, docId: safeDocId, schoolId, data });
+}
+
 function notifySubscribers(type, payload, shouldBroadcast = true) {
   if (payload?.collection) {
     invalidateApiCache(payload.collection, payload.docId);

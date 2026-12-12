@@ -307,13 +307,31 @@ export const saveSubjectRecord = (subjectName, schoolId) => {
   );
 };
 
-export const saveGroupSubjectRecord = ({ classId, className, classIdx, groupName, subjects = [], schoolId }) => {
+export const saveGroupSubjectRecord = ({
+  classId,
+  className,
+  classIdx,
+  groupName,
+  subjects = [],
+  subjectOrders = null,
+  nextSubjectOrder = null,
+  schoolId,
+}) => {
   const effectiveClassKey = classId ?? classIdx;
   const docId = buildGroupSubjectDocId(effectiveClassKey, groupName);
   return saveDocument(
     withSchoolRef(refs.groupSubject(effectiveClassKey, groupName), schoolId),
     withWriteMetadata(
-      { id: docId, classId: effectiveClassKey, className, classIdx, groupName, subjects },
+      {
+        id: docId,
+        classId: effectiveClassKey,
+        className,
+        classIdx,
+        groupName,
+        subjects,
+        ...(subjectOrders ? { subjectOrders } : {}),
+        ...(nextSubjectOrder != null ? { nextSubjectOrder } : {}),
+      },
       schoolId ? { schoolId } : {}
     )
   );

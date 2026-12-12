@@ -8,6 +8,8 @@ import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useViewMode } from '../context/ViewModeContext.jsx';
 import { isStudentApplicableForSubject } from '../api/optionalSubjects.js';
+import { sortSubjectsByOrder } from '../utils/subjectOrder.js';
+import { sortStudentsByRoll, normalizeRoll } from '../utils/studentRoll.js';
 
 const BRANCH_ORDER = ['primary', 'secondary', 'college'];
 const fallbackSubjects = ['Mathematics', 'Physics', 'English', 'Science', 'History', 'Geography', 'Computer Science'];
@@ -289,7 +291,14 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const examOptionalSubjects = selectedExam?.optionalSnapshot?.optionalSubjectEnabled
     ? (selectedExam.optionalSnapshot.optionalSubjects || []).map((o) => o.subjectName).filter(Boolean)
     : [];
-  const mergedExamSubjects = Array.from(new Set([...configuredSubjects, ...examRuleSubjects, ...examOptionalSubjects]));
+  const mergedExamSubjects = sortSubjectsByOrder(
+    Array.from(new Set([...configuredSubjects, ...examRuleSubjects, ...examOptionalSubjects])),
+    {
+      classData: selectedClassData,
+      groupName: selectedSection,
+      examSession: selectedExam,
+    }
+  );
   const subjectOptions = mergedExamSubjects.length > 0 ? mergedExamSubjects : fallbackSubjects;
 
   const isSelectedSubjectOptional = useMemo(() => {
@@ -378,7 +387,8 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
       })
       .filter((student) => isStudentApplicableForSubject(selectedExam, student, selectedSubject))
       .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '', isAbsent: false }));
-    setStudents(rosterForSelection);
+    const sortedRoster = sortStudentsByRoll(rosterForSelection);
+    setStudents(sortedRoster);
     setFeedback('');
   }, [selectedClassData, selectedSection, selectedExam, selectedSubject]);
 
@@ -588,7 +598,8 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     const rosterForSelection = (selectedClassData?.students || [])
       .filter((student) => !selectedSection || student.group === selectedSection)
       .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '' }));
-    setStudents(rosterForSelection);
+    const sortedRoster = sortStudentsByRoll(rosterForSelection);
+    setStudents(sortedRoster);
     setFeedback('Marks cleared.');
     setFeedbackType('info');
   };
@@ -935,7 +946,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                   >
                     <div className="re-card-header">
                       <div className="re-student-meta">
-                        <div className="re-student-roll">#{String(student.roll).padStart(2, '0')}</div>
+                        <div className="re-student-roll">#{normalizeRoll(student.roll) || 'N/A'}</div>
                         <div className="re-student-name-box">
                           <span className="re-student-name">{student.name}</span>
                           <span className="re-student-sub">{selectedClass} {selectedSection ? `• ${selectedSection}` : ''}</span>
@@ -1113,7 +1124,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                     return (
                       <tr key={student.id || student.roll} className={index % 2 === 0 ? 're-tr-even' : 're-tr-odd'}>
                         <td style={{ textAlign: 'center', fontWeight: 700, color: '#64748b' }}>
-                          #{String(student.roll).padStart(2, '0')}
+                          #{normalizeRoll(student.roll) || 'N/A'}
                         </td>
                         <td style={{ fontWeight: 700, color: '#1e293b' }}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>

@@ -7,7 +7,9 @@ import ExamResultView from './ExamResultView.jsx';
 import ResultEntry from './ResultEntry.jsx';
 import SchoolRoutineManager, { TeacherRoutineReadOnly } from './RoutineView.jsx';
 import { getTeacherPanelData, saveTeacherPanelData, subscribeToTeacherPanelData, saveClassRecord, purgeResultsForStudents, saveStudentProfile } from '../api/dataSchema.js';
-import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore } from '../api/groupSubjects.js';
+import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore, subscribeToGroupSubjects, normalizeGroupSubjectList, classifyFirebaseError } from '../api/groupSubjects.js';
+import { ensureSubjectOrderMetadata, normalizeSubjectKey } from '../utils/subjectOrder.js';
+import { normalizeRoll, findDuplicateRollStudent, sortStudentsByRoll } from '../utils/studentRoll.js';
 import { getBranchKeyByClass, extractClassNumber, getResolvedBranches, getActiveBranchKeys, filterClassesByBranch, SCHOOL_BRANCHES, sortClasses } from '../utils/schoolResolver.js';
 import { useViewMode } from '../context/ViewModeContext.jsx';
 import { notifySchoolDataChanged } from '../utils/schoolData.js';
@@ -529,24 +531,23 @@ function AddStudentModal({ onClose, onAdd, classColor, existingRolls = [], group
   const handleSubmit = (e) => {
     e.preventDefault();
     const name = form.name.trim();
-    const roll = form.roll.trim();
+    const roll = normalizeRoll(form.roll);
 
     if (!name || !roll) {
       setError('Student name and roll number are required.');
       return;
     }
 
-    const normalizedRoll = roll.toUpperCase();
-    const duplicateRoll = (existingRolls || []).some((existing) => String(existing || '').trim().toUpperCase() === normalizedRoll);
+    const duplicateRoll = (existingRolls || []).some((existing) => normalizeRoll(existing).toLowerCase() === roll.toLowerCase());
     if (duplicateRoll) {
-      setError('This roll number already exists in this group.');
+      setError(`Roll number "${roll}" already exists in this group.`);
       return;
     }
 
     onAdd({
       id: `std-${Date.now()}`,
       name,
-      roll: normalizedRoll,
+      roll,
       phone: form.phone.trim(),
       fatherName: form.fatherName.trim(),
       motherName: form.motherName.trim(),
@@ -1255,9 +1256,19 @@ function StudentRoster({
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [showConfirm, setShowConfirm] = useState(false);
   const [subjectDraft, setSubjectDraft] = useState('');
+  const [subjectOpBusy, setSubjectOpBusy] = useState(false);
+  const [deletingSubjectName, setDeletingSubjectName] = useState(null);
+  const [subjectStatusMsg, setSubjectStatusMsg] = useState(null);
   const [activeMenuId, setActiveMenuId] = useState(null);
+
+  useEffect(() => {
+    setSubjectStatusMsg(null);
+    setSubjectDraft('');
+    setDeletingSubjectName(null);
+  }, [classIdx, safeGroupName]);
   const [editingStudent, setEditingStudent] = useState(null);
   const [editDraft, setEditDraft] = useState({ name: '', roll: '' });
+  const [editError, setEditError] = useState('');
 
   const classColor = CLASS_COLORS[(classData.classNum - 1) % CLASS_COLORS.length];
   const canManage = Boolean(canModifyClass);
@@ -1284,24 +1295,64 @@ function StudentRoster({
     setShowConfirm(false);
   };
 
-  const handleAddSubject = (subjectValue) => {
+  const handleAddSubject = async (subjectValue) => {
+    if (subjectOpBusy || isReadOnly) return;
     const nextValue = String(subjectValue ?? subjectDraft ?? '').trim();
     if (!nextValue) return;
+    const alreadyExists = savedSubjects.some(
+      (item) => String(item || '').trim().toLowerCase() === nextValue.toLowerCase()
+    );
+    if (alreadyExists) {
+      setSubjectStatusMsg({ type: 'error', text: `"${nextValue}" is already in this group.` });
+      return;
+    }
     const nextSubjects = Array.from(new Set([...savedSubjects, nextValue]));
-    onUpdateGroupSubjects?.(classIdx, safeGroupName, nextSubjects);
-    setSubjectDraft('');
+    setSubjectOpBusy(true);
+    setSubjectStatusMsg(null);
+    try {
+      const res = await onUpdateGroupSubjects?.(classIdx, safeGroupName, nextSubjects);
+      if (res && res.ok === false) {
+        setSubjectStatusMsg({ type: 'error', text: res.error || 'Failed to save subject to Firebase.' });
+        return;
+      }
+      setSubjectDraft('');
+      setSubjectStatusMsg({ type: 'success', text: `Added "${nextValue}" and synced to Firebase.` });
+    } catch (err) {
+      setSubjectStatusMsg({ type: 'error', text: err?.message || 'Failed to save subject to Firebase.' });
+    } finally {
+      setSubjectOpBusy(false);
+    }
   };
 
-  const handleRemoveSubject = (subject) => {
+  const handleRemoveSubject = async (subject) => {
+    if (subjectOpBusy || isReadOnly) return;
     const nextSubjects = savedSubjects.filter((item) => item !== subject);
-    onUpdateGroupSubjects?.(classIdx, safeGroupName, nextSubjects);
+    setSubjectOpBusy(true);
+    setDeletingSubjectName(subject);
+    setSubjectStatusMsg(null);
+    try {
+      const res = await onUpdateGroupSubjects?.(classIdx, safeGroupName, nextSubjects);
+      if (res && res.ok === false) {
+        setSubjectStatusMsg({ type: 'error', text: res.error || 'Failed to delete subject from Firebase.' });
+        return;
+      }
+      setSubjectStatusMsg({ type: 'success', text: `Removed "${subject}" from ${safeGroupName}.` });
+    } catch (err) {
+      setSubjectStatusMsg({ type: 'error', text: err?.message || 'Failed to delete subject from Firebase.' });
+    } finally {
+      setDeletingSubjectName(null);
+      setSubjectOpBusy(false);
+    }
   };
+
+  const sortedStudents = useMemo(() => sortStudentsByRoll(students), [students]);
 
   const openEditStudent = (student) => {
+    setEditError('');
     setEditingStudent(student);
     setEditDraft({
       name: student?.name || '',
-      roll: student?.roll || '',
+      roll: normalizeRoll(student?.roll),
       phone: student?.phone || '',
       fatherName: student?.fatherName || '',
       motherName: student?.motherName || '',
@@ -1324,13 +1375,28 @@ function StudentRoster({
     }
   };
 
-  const saveEditedStudent = (e) => {
+  const saveEditedStudent = async (e) => {
     e.preventDefault();
     if (!editingStudent) return;
-    onUpdateStudent?.(classIdx, {
+    const cleanName = editDraft.name.trim();
+    const cleanRoll = normalizeRoll(editDraft.roll);
+    if (!cleanName || !cleanRoll) {
+      setEditError('Student name and roll number are required.');
+      return;
+    }
+    const duplicate = findDuplicateRollStudent(students, cleanRoll, {
+      groupName: safeGroupName,
+      excludeStudentId: editingStudent.id,
+    });
+    if (duplicate) {
+      setEditError(`Roll number "${cleanRoll}" is already assigned to ${duplicate.name || 'another student'} in ${safeGroupName}.`);
+      return;
+    }
+    setEditError('');
+    await onUpdateStudent?.(classIdx, {
       ...editingStudent,
-      name: editDraft.name.trim(),
-      roll: editDraft.roll.trim(),
+      name: cleanName,
+      roll: cleanRoll,
       phone: editDraft.phone?.trim() || '',
       fatherName: editDraft.fatherName?.trim() || '',
       motherName: editDraft.motherName?.trim() || '',
@@ -1406,6 +1472,11 @@ function StudentRoster({
                 </div>
 
                 <div className="tp-form-grid">
+                  {editError && (
+                    <div className="tp-form-group tp-form-full" style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
+                      {editError}
+                    </div>
+                  )}
                   <div className="tp-form-group tp-form-full">
                     <label className="tp-form-label">Student Name *</label>
                     <input className="tp-form-input" value={editDraft.name} onChange={(e) => setEditDraft(prev => ({ ...prev, name: e.target.value }))} required />
@@ -1610,6 +1681,7 @@ function StudentRoster({
                 type="text"
                 placeholder="Type new subject name..."
                 value={subjectDraft}
+                disabled={subjectOpBusy}
                 onChange={(e) => setSubjectDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
@@ -1622,10 +1694,11 @@ function StudentRoster({
             </div>
             <button
               type="button"
+              disabled={subjectOpBusy || !subjectDraft.trim()}
               onClick={() => handleAddSubject()}
-              style={{ background: classColor || '#4f46e5', color: '#ffffff', border: 'none', padding: '0 16px', height: 42, borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+              style={{ background: classColor || '#4f46e5', color: '#ffffff', border: 'none', padding: '0 16px', height: 42, borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: subjectOpBusy ? 'wait' : 'pointer', opacity: subjectOpBusy ? 0.7 : 1, display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
             >
-              + Add Subject
+              {subjectOpBusy && !deletingSubjectName ? 'Saving...' : '+ Add Subject'}
             </button>
           </div>
         )}
@@ -1633,12 +1706,13 @@ function StudentRoster({
         {/* Quick Suggestion Pills */}
         {!isReadOnly && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
-            {commonSubjects.filter((subject) => !savedSubjects.includes(subject)).map((subject) => (
+            {commonSubjects.filter((subject) => !savedSubjects.some((s) => String(s).toLowerCase() === subject.toLowerCase())).map((subject) => (
               <button
                 key={subject}
                 type="button"
+                disabled={subjectOpBusy}
                 onClick={() => handleAddSubject(subject)}
-                style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '6px 12px', borderRadius: 999, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'all 0.15s' }}
+                style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', padding: '6px 12px', borderRadius: 999, fontSize: 12, fontWeight: 600, cursor: subjectOpBusy ? 'wait' : 'pointer', opacity: subjectOpBusy ? 0.6 : 1, transition: 'all 0.15s' }}
                 onMouseEnter={(e) => { e.currentTarget.style.background = '#e2e8f0'; e.currentTarget.style.color = '#0f172a'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.background = '#f1f5f9'; e.currentTarget.style.color = '#334155'; }}
               >
@@ -1648,12 +1722,44 @@ function StudentRoster({
           </div>
         )}
 
+        {subjectStatusMsg && (
+          <div
+            role="status"
+            style={{
+              marginBottom: 12,
+              padding: '8px 12px',
+              borderRadius: 8,
+              fontSize: 12.5,
+              fontWeight: 600,
+              background: subjectStatusMsg.type === 'error' ? '#fef2f2' : '#f0fdf4',
+              color: subjectStatusMsg.type === 'error' ? '#b91c1c' : '#15803d',
+              border: `1px solid ${subjectStatusMsg.type === 'error' ? '#fecaca' : '#bbf7d0'}`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span>{subjectStatusMsg.text}</span>
+            <button
+              type="button"
+              onClick={() => setSubjectStatusMsg(null)}
+              style={{ border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', fontWeight: 800, fontSize: 14, padding: 0 }}
+              aria-label="Dismiss status"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         {/* Active Subjects List */}
         <div style={{ marginBottom: 16 }}>
           <p style={{ margin: '0 0 8px', fontSize: 12, fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '.05em' }}>Current Active Subjects:</p>
           {savedSubjects.length > 0 ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {savedSubjects.map((subject) => (
+              {savedSubjects.map((subject) => {
+                const isDeletingThis = deletingSubjectName === subject;
+                return (
                 <span
                   key={subject}
                   style={{
@@ -1666,22 +1772,25 @@ function StudentRoster({
                     color: '#166534',
                     border: '1px solid #86efac',
                     fontSize: 12.5,
-                    fontWeight: 700
+                    fontWeight: 700,
+                    opacity: isDeletingThis ? 0.6 : 1,
                   }}
                 >
                   <span>📘 {subject}</span>
                   {!isReadOnly && (
                     <button
                       type="button"
+                      disabled={subjectOpBusy}
                       aria-label={`Remove ${subject}`}
                       onClick={() => handleRemoveSubject(subject)}
-                      style={{ border: 0, background: 'rgba(22, 101, 52, 0.15)', color: '#166534', borderRadius: '50%', width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', fontSize: 13, fontWeight: 800, padding: 0 }}
+                      style={{ border: 0, background: 'rgba(22, 101, 52, 0.15)', color: '#166534', borderRadius: '50%', width: 18, height: 18, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: subjectOpBusy ? 'wait' : 'pointer', fontSize: 13, fontWeight: 800, padding: 0 }}
                     >
-                      ×
+                      {isDeletingThis ? '…' : '×'}
                     </button>
                   )}
                 </span>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <p style={{ margin: 0, fontSize: 13, color: '#94a3b8', fontStyle: 'italic' }}>No subjects added to this group yet.</p>
@@ -1771,7 +1880,7 @@ function StudentRoster({
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 14 }}>
-            {students.map((student, index) => {
+            {sortedStudents.map((student, index) => {
               const isMenuOpen = activeMenuId === String(student.id);
               const isSelected = selectedIds.has(student.id);
 
@@ -3411,10 +3520,66 @@ export default function TeacherPanel() {
 
   const isRemoteUpdate = useRef(false);
   const skipSyncRef = useRef(false);
+  const classesRef = useRef(classes);
+  classesRef.current = classes;
+  const groupSubjectsDocsRef = useRef([]);
+
+  const matchesClassForGroupSubject = (cls, idx, entry) => {
+    if (!cls || !entry) return false;
+    if (cls.classId && entry.classId && String(entry.classId) === String(cls.classId)) return true;
+    if (cls.classNum != null && entry.classId != null && String(entry.classId) === String(cls.classNum)) return true;
+    if (cls.className && entry.className && String(entry.className).trim().toLowerCase() === String(cls.className).trim().toLowerCase()) return true;
+    if (!entry.classId && !entry.className && entry.classIdx != null && Number(entry.classIdx) === idx) return true;
+    return false;
+  };
+
+  const applyGroupSubjectDocsToClasses = (classList, docs, remoteUpdatedAt = null) => {
+    if (!Array.isArray(classList) || !Array.isArray(docs) || docs.length === 0) return classList;
+    return classList.map((cls, idx) => {
+      const mergedGroupSubjects = { ...(cls.groupSubjects || {}) };
+      const mergedGroupSubjectOrders = { ...(cls.groupSubjectOrders || {}) };
+      const mergedGroupSubjectNextOrder = { ...(cls.groupSubjectNextOrder || {}) };
+      let changed = false;
+      docs.forEach((entry) => {
+        if (!entry?.groupName || !matchesClassForGroupSubject(cls, idx, entry)) return;
+        const meta = ensureSubjectOrderMetadata(
+          normalizeGroupSubjectList(entry.subjects),
+          entry.subjectOrders || mergedGroupSubjectOrders[entry.groupName] || null,
+          entry.nextSubjectOrder ?? mergedGroupSubjectNextOrder[entry.groupName] ?? null
+        );
+        const entryTime = entry.updatedAt ? Date.parse(entry.updatedAt) : 0;
+        const remoteTime = remoteUpdatedAt ? Date.parse(remoteUpdatedAt) : 0;
+        const hasExisting = Array.isArray(mergedGroupSubjects[entry.groupName]);
+        // Apply groupSubjects doc if teacherPanel had no entry for this group or if groupSubjects doc is newer/equal
+        if (!hasExisting || !remoteTime || entryTime >= remoteTime) {
+          const prevStr = JSON.stringify(mergedGroupSubjects[entry.groupName] || []);
+          const nextStr = JSON.stringify(meta.subjects);
+          const prevOrdStr = JSON.stringify(mergedGroupSubjectOrders[entry.groupName] || {});
+          const nextOrdStr = JSON.stringify(meta.subjectOrders || {});
+          if (prevStr !== nextStr || prevOrdStr !== nextOrdStr || !hasExisting) {
+            mergedGroupSubjects[entry.groupName] = meta.subjects;
+            mergedGroupSubjectOrders[entry.groupName] = meta.subjectOrders;
+            mergedGroupSubjectNextOrder[entry.groupName] = meta.nextSubjectOrder;
+            changed = true;
+          }
+        }
+      });
+      return changed
+        ? {
+            ...cls,
+            groupSubjects: mergedGroupSubjects,
+            groupSubjectOrders: mergedGroupSubjectOrders,
+            groupSubjectNextOrder: mergedGroupSubjectNextOrder,
+          }
+        : cls;
+    });
+  };
 
   useEffect(() => {
     let active = true;
     setHasLoadedRemoteData(false);
+    isRemoteUpdate.current = false;
+    skipSyncRef.current = false;
 
     const cachedClasses = readStoredData(CLASSES_STORAGE_KEY, null, activeSchoolId);
     const cachedTeachers = readStoredData(TEACHERS_STORAGE_KEY, null, activeSchoolId);
@@ -3429,8 +3594,13 @@ export default function TeacherPanel() {
 
         if (Array.isArray(remoteData?.classes)) {
           const filteredClasses = filterAndBindClasses(remoteData.classes, schoolProfile, activeSchoolId);
-          setClasses(filteredClasses);
-          writeStoredData(CLASSES_STORAGE_KEY, filteredClasses, activeSchoolId);
+          const reconciledClasses = applyGroupSubjectDocsToClasses(
+            filteredClasses,
+            groupSubjectsDocsRef.current,
+            remoteData.updatedAt || null
+          );
+          setClasses(reconciledClasses);
+          writeStoredData(CLASSES_STORAGE_KEY, reconciledClasses, activeSchoolId);
         }
 
         if (Array.isArray(remoteData?.teachers)) {
@@ -3490,9 +3660,14 @@ export default function TeacherPanel() {
   }, [timeSlots, activeSchoolId]);
 
   useEffect(() => {
-    if (!hasLoadedRemoteData) return;
+    if (!hasLoadedRemoteData) {
+      isRemoteUpdate.current = false;
+      skipSyncRef.current = false;
+      return;
+    }
     if (isRemoteUpdate.current) {
       isRemoteUpdate.current = false;
+      skipSyncRef.current = false;
       return;
     }
     if (skipSyncRef.current) {
@@ -3507,44 +3682,90 @@ export default function TeacherPanel() {
     });
   }, [classes, teachers, teacherRoutines, timeSlots, hasLoadedRemoteData, activeSchoolId]);
 
+  const migratedOrderKeysRef = useRef(new Set());
+
   useEffect(() => {
+    if (!hasLoadedRemoteData) return undefined;
     let active = true;
 
-    const syncGroupSubjects = async () => {
-      const remoteSubjects = await loadGroupSubjectsFromFirestore(activeSchoolId);
-      if (!active || !remoteSubjects || Object.keys(remoteSubjects).length === 0) return;
-
-      skipSyncRef.current = true;
-      setClasses(prev => prev.map((cls, idx) => {
-        const mergedGroupSubjects = { ...(cls.groupSubjects || {}) };
-        Object.values(remoteSubjects).forEach((entry) => {
-          const matchesIdx = Number(entry?.classIdx) === idx;
-          const matchesId = cls?.classId && entry?.classId && String(entry.classId) === String(cls.classId);
-          if (!matchesIdx && !matchesId) return;
-          if (!entry?.groupName) return;
-          mergedGroupSubjects[entry.groupName] = Array.isArray(entry.subjects) ? entry.subjects : [];
-        });
-        return { ...cls, groupSubjects: mergedGroupSubjects };
-      }));
-    };
-    // First, merge any locally stored group subjects (from previous session)
-    try {
-      const localMap = readStoredData(GROUP_SUBJECTS_STORAGE_KEY, null);
-      if (localMap && typeof localMap === 'object') {
-        skipSyncRef.current = true;
-        setClasses(prev => prev.map((cls, idx) => {
-          const localEntry = localMap[String(cls.classNum)] || localMap[String(idx)];
-          if (!localEntry) return cls;
-          return { ...cls, groupSubjects: { ...(cls.groupSubjects || {}), ...localEntry } };
-        }));
+    const migrateMissingOrdersOnce = async (docs) => {
+      const docsList = Array.isArray(docs) ? docs : [];
+      // 1. Migrate existing groupSubjects docs that lack subjectOrders / orderMigratedAt
+      for (const entry of docsList) {
+        if (!active || !entry?.groupName) continue;
+        if (entry.orderMigratedAt || (entry.subjectOrders && Object.keys(entry.subjectOrders).length > 0)) continue;
+        const rawSubs = normalizeGroupSubjectList(entry.subjects);
+        if (rawSubs.length === 0) continue;
+        const migrationKey = `doc:${entry.id || entry.docId || `${entry.classId}-${entry.groupName}`}`;
+        if (migratedOrderKeysRef.current.has(migrationKey)) continue;
+        migratedOrderKeysRef.current.add(migrationKey);
+        try {
+          await saveGroupSubjectsToFirestore({
+            classId: entry.classId ?? entry.classIdx,
+            className: entry.className || '',
+            classIdx: entry.classIdx ?? null,
+            groupName: entry.groupName,
+            subjects: rawSubs,
+          }, activeSchoolId);
+        } catch (err) {
+          console.warn('[TeacherPanel] One-time subjectOrder migration skipped:', err?.message || err);
+        }
       }
-    } catch (e) {
-      // ignore
-    }
 
-    syncGroupSubjects();
-    return () => { active = false; };
-  }, []);
+      // 2. Migrate classes[].groupSubjects groups that exist only on teacherPanel and lack groupSubjectOrders
+      const currentClasses = Array.isArray(classesRef.current) ? classesRef.current : [];
+      currentClasses.forEach((cls, idx) => {
+        if (!active || !cls?.groupSubjects) return;
+        Object.entries(cls.groupSubjects).forEach(([grpName, subList]) => {
+          const rawSubs = normalizeGroupSubjectList(subList);
+          if (rawSubs.length === 0) return;
+          const hasOrders = cls.groupSubjectOrders?.[grpName] && Object.keys(cls.groupSubjectOrders[grpName]).length > 0;
+          if (hasOrders) return;
+          const migrationKey = `cls:${cls.classId || cls.classNum || idx}:${grpName}`;
+          if (migratedOrderKeysRef.current.has(migrationKey)) return;
+          migratedOrderKeysRef.current.add(migrationKey);
+          saveGroupSubjectsToFirestore({
+            classId: cls.classId || cls.classNum || idx,
+            className: cls.className || '',
+            classIdx: idx,
+            groupName: grpName,
+            subjects: rawSubs,
+          }, activeSchoolId).catch(() => {});
+        });
+      });
+    };
+
+    const applyRemoteGroupDocs = (docs) => {
+      if (!active || !Array.isArray(docs) || docs.length === 0) return;
+      groupSubjectsDocsRef.current = docs;
+      setClasses((prev) => {
+        const next = applyGroupSubjectDocsToClasses(prev, docs);
+        if (next === prev) return prev;
+        skipSyncRef.current = true;
+        return next;
+      });
+    };
+
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      applyRemoteGroupDocs(docs);
+      migrateMissingOrdersOnce(docs);
+    });
+
+    const unsubGroupSubjects = subscribeToGroupSubjects(
+      (docs) => {
+        applyRemoteGroupDocs(docs);
+      },
+      (err) => {
+        console.warn('[TeacherPanel] groupSubjects realtime listener error:', err?.message || err);
+      },
+      activeSchoolId
+    );
+
+    return () => {
+      active = false;
+      unsubGroupSubjects?.();
+    };
+  }, [activeSchoolId, hasLoadedRemoteData]);
 
   const handleAddTeacher = (newTeacher) => {
     if (isReadOnly) return;
@@ -3601,22 +3822,37 @@ export default function TeacherPanel() {
   const handleAddStudent = async (classIdx, student, groupName) => {
     if (!canModifyClass(classIdx)) return;
 
-    let addedStudentObj = null;
-    const nextClasses = classes.map((cls, i) => {
+    const finalRoll = normalizeRoll(student?.roll);
+    if (!finalRoll) {
+      showAlert?.('Student roll number is required.', 'Validation Error', 'warning');
+      return;
+    }
+
+    const currentClasses = Array.isArray(classesRef.current) ? classesRef.current : classes;
+    const targetCls = currentClasses[classIdx];
+    if (!targetCls) return;
+
+    const duplicate = findDuplicateRollStudent(targetCls.students || [], finalRoll, { groupName });
+    if (duplicate) {
+      showAlert?.(`Roll number "${finalRoll}" already exists in ${groupName || targetCls.className}.`, 'Duplicate Roll Number', 'warning');
+      return;
+    }
+
+    const addedStudentObj = {
+      ...student,
+      roll: finalRoll,
+      group: groupName,
+      class: targetCls.className,
+      className: targetCls.className,
+      classId: targetCls.classId || targetCls.className,
+    };
+
+    const nextClasses = currentClasses.map((cls, i) => {
       if (i !== classIdx) return cls;
-      const provided = String(student?.roll || '').trim();
-      const finalRoll = provided ? provided : String((cls.students || []).length + 1).padStart(2, '0');
-      addedStudentObj = {
-        ...student,
-        roll: finalRoll,
-        group: groupName,
-        class: cls.className,
-        className: cls.className,
-        classId: cls.classId || cls.className,
-      };
       return { ...cls, students: [...(cls.students || []), addedStudentObj] };
     });
 
+    skipSyncRef.current = true;
     setClasses(nextClasses);
     writeStoredData(CLASSES_STORAGE_KEY, nextClasses, activeSchoolId);
     notifySchoolDataChanged();
@@ -3630,11 +3866,10 @@ export default function TeacherPanel() {
         timeSlots,
       }, activeSchoolId);
 
-      if (addedStudentObj) {
-        await saveStudentProfile(addedStudentObj, activeSchoolId);
-      }
+      await saveStudentProfile(addedStudentObj, activeSchoolId);
     } catch (err) {
       console.error('Failed to save added student to Firestore:', err);
+      showAlert?.('Failed to save student to Firebase. Please check your connection and try again.', 'Save Failed', 'error');
     }
   };
 
@@ -3762,61 +3997,162 @@ export default function TeacherPanel() {
   };
 
   const handleUpdateGroupSubjects = async (classIdx, groupName, subjects) => {
-    if (!canModifyClass(classIdx)) return;
-    const normalizedSubjects = Array.isArray(subjects) ? [...new Set(subjects.filter(Boolean))] : [];
-
-    setClasses(prev => prev.map((cls, i) => {
-      if (i !== classIdx) return cls;
-      return {
-        ...cls,
-        groupSubjects: {
-          ...cls.groupSubjects,
-          [groupName]: normalizedSubjects,
-        },
-      };
-    }));
-
-    try {
-      const existing = readStoredData(GROUP_SUBJECTS_STORAGE_KEY, {}, activeSchoolId);
-      const next = { ...(existing || {}) };
-      const classNumKey = String(classes[classIdx]?.classNum ?? classIdx);
-      const classIdxKey = String(classIdx);
-      next[classNumKey] = { ...(next[classNumKey] || {}), [groupName]: normalizedSubjects };
-      next[classIdxKey] = { ...(next[classIdxKey] || {}), [groupName]: normalizedSubjects };
-      writeStoredData(GROUP_SUBJECTS_STORAGE_KEY, next, activeSchoolId);
-    } catch (e) {
-      // ignore local write errors
+    if (!canModifyClass(classIdx)) {
+      return { ok: false, error: 'You do not have permission to modify subjects for this class.' };
+    }
+    const prevClasses = Array.isArray(classesRef.current) ? classesRef.current : classes;
+    const targetCls = prevClasses[classIdx];
+    if (!targetCls) {
+      return { ok: false, error: 'Selected class could not be found.' };
+    }
+    const cleanGroupName = String(groupName || '').trim();
+    if (!cleanGroupName) {
+      return { ok: false, error: 'Selected group could not be found.' };
     }
 
+    const normalizedSubjects = normalizeGroupSubjectList(subjects);
+    const existingOrders = targetCls?.groupSubjectOrders?.[cleanGroupName] || {};
+    const existingNextOrder = targetCls?.groupSubjectNextOrder?.[cleanGroupName] ?? null;
+
+    // Compute local optimistic order metadata (authoritative monotonic order is finalized in Firestore transaction)
+    let optimisticNextOrder = Number.isFinite(Number(existingNextOrder))
+      ? Number(existingNextOrder)
+      : Math.max(0, ...Object.values(existingOrders).map((v) => Number(v) || 0)) + 1;
+    const optimisticOrders = {};
+    for (const sub of normalizedSubjects) {
+      const key = normalizeSubjectKey(sub);
+      if (existingOrders[key] != null) {
+        optimisticOrders[key] = existingOrders[key];
+      } else {
+        optimisticOrders[key] = optimisticNextOrder;
+        optimisticNextOrder += 1;
+      }
+    }
+    const orderedOptimisticSubjects = [...normalizedSubjects].sort((a, b) => {
+      const oa = optimisticOrders[normalizeSubjectKey(a)] ?? Number.MAX_SAFE_INTEGER;
+      const ob = optimisticOrders[normalizeSubjectKey(b)] ?? Number.MAX_SAFE_INTEGER;
+      return oa - ob;
+    });
+
+    const buildClassesWithGroupSubjects = (baseClasses, subs, ordersMap, nextOrderVal) =>
+      baseClasses.map((cls, i) => {
+        if (i !== classIdx) return cls;
+        return {
+          ...cls,
+          groupSubjects: {
+            ...cls.groupSubjects,
+            [cleanGroupName]: subs,
+          },
+          groupSubjectOrders: {
+            ...(cls.groupSubjectOrders || {}),
+            [cleanGroupName]: ordersMap,
+          },
+          groupSubjectNextOrder: {
+            ...(cls.groupSubjectNextOrder || {}),
+            [cleanGroupName]: nextOrderVal,
+          },
+        };
+      });
+
+    const nextClasses = buildClassesWithGroupSubjects(
+      prevClasses,
+      orderedOptimisticSubjects,
+      optimisticOrders,
+      optimisticNextOrder
+    );
+
+    skipSyncRef.current = true;
+    setClasses(nextClasses);
+
+    const writeGroupSubjectsLocal = (classList) => {
+      try {
+        const groupSubjectsMap = (classList || []).reduce((acc, cls, idx) => {
+          const key = String(cls.classNum ?? idx);
+          if (cls.groupSubjects && Object.keys(cls.groupSubjects).length > 0) {
+            acc[key] = cls.groupSubjects;
+          }
+          return acc;
+        }, {});
+        writeStoredData(GROUP_SUBJECTS_STORAGE_KEY, groupSubjectsMap, activeSchoolId);
+        writeStoredData(CLASSES_STORAGE_KEY, classList, activeSchoolId);
+      } catch {
+        // ignore local write errors
+      }
+    };
+
+    writeGroupSubjectsLocal(nextClasses);
+
     try {
-      const targetCls = classes[classIdx];
-      await saveGroupSubjectsToFirestore({
+      const savedGroupResult = await saveGroupSubjectsToFirestore({
         classId: targetCls?.classId || targetCls?.classNum || classIdx,
         className: targetCls?.className || '',
         classIdx,
-        groupName,
-        subjects: normalizedSubjects,
+        groupName: cleanGroupName,
+        subjects: orderedOptimisticSubjects,
+        subjectOrders: optimisticOrders,
+        nextSubjectOrder: optimisticNextOrder,
       }, activeSchoolId);
-    } catch (e) {
-      // Local storage already keeps subjects available after refresh.
+
+      const finalSubjects = savedGroupResult?.subjects || orderedOptimisticSubjects;
+      const finalOrders = savedGroupResult?.subjectOrders || optimisticOrders;
+      const finalNextOrder = savedGroupResult?.nextSubjectOrder ?? optimisticNextOrder;
+      const finalClasses = buildClassesWithGroupSubjects(prevClasses, finalSubjects, finalOrders, finalNextOrder);
+
+      skipSyncRef.current = true;
+      setClasses(finalClasses);
+      writeGroupSubjectsLocal(finalClasses);
+
+      await saveTeacherPanelDataToFirestore({
+        classes: finalClasses,
+        teachers,
+        teacherRoutines,
+        timeSlots,
+      }, activeSchoolId);
+      return { ok: true, subjects: finalSubjects, subjectOrders: finalOrders };
+    } catch (err) {
+      // Roll back optimistic state and local cache on Firebase failure
+      skipSyncRef.current = true;
+      setClasses(prevClasses);
+      writeGroupSubjectsLocal(prevClasses);
+
+      const classified = classifyFirebaseError(err);
+      console.error('[handleUpdateGroupSubjects] Firebase persistence failed:', err?.message || err);
+      showAlert?.(classified.userMessage, 'Subject Sync Error', 'error');
+      return { ok: false, error: classified.userMessage };
     }
   };
 
-  const handleDeleteStudents = (classIdx, ids) => {
+  const handleDeleteStudents = async (classIdx, ids) => {
     if (!canModifyClass(classIdx)) return;
     const idSet = new Set(ids);
-    const targetClass = classes[classIdx];
+    const currentClasses = Array.isArray(classesRef.current) ? classesRef.current : classes;
+    const targetClass = currentClasses[classIdx];
     const deletedStudentObjects = (targetClass?.students || [])
       .filter((s) => idSet.has(s.id))
       .map((s) => ({ ...s, class: targetClass?.className || s.class }));
 
-    setClasses(prev => prev.map((cls, i) => {
+    // Never renumber remaining students' roll numbers on deletion
+    const nextClasses = currentClasses.map((cls, i) => {
       if (i !== classIdx) return cls;
-      const remaining = (cls.students || [])
-        .filter(s => !idSet.has(s.id))
-        .map((s, j) => ({ ...s, roll: String(j + 1).padStart(2, '0') }));
+      const remaining = (cls.students || []).filter(s => !idSet.has(s.id));
       return { ...cls, students: remaining };
-    }));
+    });
+
+    skipSyncRef.current = true;
+    setClasses(nextClasses);
+    writeStoredData(CLASSES_STORAGE_KEY, nextClasses, activeSchoolId);
+    notifySchoolDataChanged();
+
+    try {
+      await saveTeacherPanelDataToFirestore({
+        classes: nextClasses,
+        teachers,
+        teacherRoutines,
+        timeSlots,
+      }, activeSchoolId);
+    } catch (err) {
+      console.error('Failed to sync student deletion to Firestore:', err);
+    }
 
     if (deletedStudentObjects.length > 0) {
       purgeResultsForStudents(deletedStudentObjects, activeSchoolId).catch((err) => {
@@ -3825,15 +4161,60 @@ export default function TeacherPanel() {
     }
   };
 
-  const handleUpdateStudent = (classIdx, updatedStudent) => {
+  const handleUpdateStudent = async (classIdx, updatedStudent) => {
     if (!canModifyClass(classIdx)) return;
-    setClasses(prev => prev.map((cls, i) => {
+    const currentClasses = Array.isArray(classesRef.current) ? classesRef.current : classes;
+    const targetClass = currentClasses[classIdx];
+    if (!targetClass) return;
+
+    const cleanRoll = normalizeRoll(updatedStudent?.roll);
+    if (!cleanRoll) {
+      showAlert?.('Student roll number cannot be empty.', 'Validation Error', 'warning');
+      return;
+    }
+
+    const groupName = typeof updatedStudent?.group === 'object' && updatedStudent?.group !== null
+      ? (updatedStudent.group.name || updatedStudent.group.id || '')
+      : (updatedStudent?.group || '');
+    const duplicate = findDuplicateRollStudent(targetClass.students || [], cleanRoll, {
+      groupName: groupName || null,
+      excludeStudentId: updatedStudent.id,
+    });
+    if (duplicate) {
+      showAlert?.(`Roll number "${cleanRoll}" already exists in this group.`, 'Duplicate Roll Number', 'warning');
+      return;
+    }
+
+    const normalizedStudent = { ...updatedStudent, roll: cleanRoll };
+    const nextClasses = currentClasses.map((cls, i) => {
       if (i !== classIdx) return cls;
       const updatedStudents = (cls.students || []).map(s =>
-        s.id === updatedStudent.id ? updatedStudent : s
+        s.id === normalizedStudent.id ? normalizedStudent : s
       );
       return { ...cls, students: updatedStudents };
-    }));
+    });
+
+    skipSyncRef.current = true;
+    setClasses(nextClasses);
+    writeStoredData(CLASSES_STORAGE_KEY, nextClasses, activeSchoolId);
+    notifySchoolDataChanged();
+
+    try {
+      await saveTeacherPanelDataToFirestore({
+        classes: nextClasses,
+        teachers,
+        teacherRoutines,
+        timeSlots,
+      }, activeSchoolId);
+      await saveStudentProfile({
+        ...normalizedStudent,
+        class: targetClass.className,
+        className: targetClass.className,
+        classId: targetClass.classId || targetClass.className,
+      }, activeSchoolId);
+    } catch (err) {
+      console.error('Failed to save updated student to Firestore:', err);
+    }
   };
 
   const handleAddClass = async (className, explicitBranchKey = null) => {

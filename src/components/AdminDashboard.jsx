@@ -19,6 +19,7 @@ import { convertToWebP } from '../utils/imageOptimizer.js';
 import SectionErrorBoundary from './SectionErrorBoundary.jsx';
 import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
 import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
+import { normalizeRoll, findDuplicateRollStudent, sortStudentsByRoll } from '../utils/studentRoll.js';
 
 /* ──────────────────────────────────────────
    SVG Icons
@@ -264,9 +265,10 @@ function AddTeacherModal({ onClose, onAdd }) {
 }
 
 /* Add Student Modal */
-function AddStudentModal({ onClose, onAdd, classNum }) {
-  const [form, setForm] = useState({ name: '', age: '', birthday: '', fatherName: '', motherName: '', admissionDate: new Date().toISOString().split('T')[0] });
+function AddStudentModal({ onClose, onAdd, classNum, existingStudents = [] }) {
+  const [form, setForm] = useState({ name: '', roll: '', age: '', birthday: '', fatherName: '', motherName: '', admissionDate: new Date().toISOString().split('T')[0] });
   const [profilePicPreview, setProfilePicPreview] = useState(null);
+  const [error, setError] = useState('');
 
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
@@ -284,9 +286,22 @@ function AddStudentModal({ onClose, onAdd, classNum }) {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!form.name.trim() || !form.age) return;
+    const cleanName = form.name.trim();
+    const cleanRoll = normalizeRoll(form.roll);
+    if (!cleanName || !cleanRoll || !form.age) {
+      setError('Full name, roll number, and age are required.');
+      return;
+    }
+    const duplicate = findDuplicateRollStudent(existingStudents, cleanRoll);
+    if (duplicate) {
+      setError(`Roll number "${cleanRoll}" already exists in this class.`);
+      return;
+    }
+    setError('');
     onAdd({
       ...form,
+      name: cleanName,
+      roll: cleanRoll,
       profilePic: profilePicPreview,
       id: `STU-${Date.now().toString().slice(-6)}`,
     });
@@ -314,9 +329,18 @@ function AddStudentModal({ onClose, onAdd, classNum }) {
             <input id="adm-student-pic" type="file" accept="image/*" onChange={handleFileChange} style={{ display: 'none' }} />
           </div>
           <div className="tp-form-grid">
+            {error && (
+              <div className="tp-form-group tp-form-full" style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
+                {error}
+              </div>
+            )}
             <div className="tp-form-group tp-form-full">
               <label className="tp-form-label">Full Name *</label>
               <input className="tp-form-input" type="text" placeholder="e.g. John Doe" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
+            </div>
+            <div className="tp-form-group">
+              <label className="tp-form-label">Roll Number *</label>
+              <input className="tp-form-input" type="text" placeholder="e.g. 100" value={form.roll} onChange={e => { setForm({ ...form, roll: e.target.value }); setError(''); }} required />
             </div>
             <div className="tp-form-group">
               <label className="tp-form-label">Age *</label>
@@ -350,7 +374,7 @@ function AddStudentModal({ onClose, onAdd, classNum }) {
 }
 
 /* Edit Student Modal */
-function EditStudentModal({ student, classColor, onClose, onSave }) {
+function EditStudentModal({ student, classColor, onClose, onSave, existingStudents = [] }) {
   const [form, setForm] = useState({
     name: student.name || '',
     roll: student.roll || '',
@@ -362,6 +386,7 @@ function EditStudentModal({ student, classColor, onClose, onSave }) {
     address: student.address || '',
   });
   const [profilePicPreview, setProfilePicPreview] = useState(student.profilePic || null);
+  const [error, setError] = useState('');
 
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
@@ -379,12 +404,23 @@ function EditStudentModal({ student, classColor, onClose, onSave }) {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!form.name.trim()) return;
+    const cleanName = form.name.trim();
+    const cleanRoll = normalizeRoll(form.roll);
+    if (!cleanName || !cleanRoll) {
+      setError('Full name and roll number are required.');
+      return;
+    }
+    const duplicate = findDuplicateRollStudent(existingStudents, cleanRoll, { excludeStudentId: student.id });
+    if (duplicate) {
+      setError(`Roll number "${cleanRoll}" already exists in this class.`);
+      return;
+    }
+    setError('');
     onSave({
       ...student,
       ...form,
-      name: form.name.trim(),
-      roll: form.roll.trim(),
+      name: cleanName,
+      roll: cleanRoll,
       age: form.age,
       profilePic: profilePicPreview,
     });
@@ -412,6 +448,11 @@ function EditStudentModal({ student, classColor, onClose, onSave }) {
             <input id="adm-edit-student-pic" type="file" accept="image/*" onChange={handleFileChange} style={{ display: 'none' }} />
           </div>
           <div className="tp-form-grid">
+            {error && (
+              <div className="tp-form-group tp-form-full" style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
+                {error}
+              </div>
+            )}
             <div className="tp-form-group tp-form-full">
               <label className="tp-form-label">Full Name *</label>
               <input className="tp-form-input" type="text" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
@@ -3108,7 +3149,7 @@ export default function AdminDashboard() {
                     </div>
                   ) : (
                     <div className="tp-student-roster-grid" style={{ padding: 0 }}>
-                      {targetStudents.map((s, idx) => (
+                      {sortStudentsByRoll(targetStudents).map((s, idx) => (
                         <div key={s?.id || idx} className={`tp-student-roster-card ${deleteMode && selectedIds.has(s?.id) ? 'tp-card-selected' : ''}`} onClick={deleteMode ? () => toggleSelect(s?.id) : undefined} style={{ cursor: deleteMode ? 'pointer' : 'default' }}>
                           {deleteMode && (
                             <div className={`tp-roster-checkbox ${selectedIds.has(s?.id) ? 'tp-cb-checked' : ''}`}>
@@ -3157,7 +3198,7 @@ export default function AdminDashboard() {
                       signatures={['Prepared By', 'Class Teacher', 'Headmaster']}
                     >
                       <div className="printable-credentials-grid print-grid-2col">
-                        {targetStudents.map((student, idx) => (
+                        {sortStudentsByRoll(targetStudents).map((student, idx) => (
                           <div key={student?.id || idx} className="printable-card print-card-box">
                             <div className="printable-card-header">
                               <span className="printable-card-school school-mini-name">{schoolProfile?.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase'}</span>
@@ -3195,6 +3236,7 @@ export default function AdminDashboard() {
                   {editingStudent && (
                     <EditStudentModal
                       student={editingStudent}
+                      existingStudents={targetStudents}
                       classColor={CLASS_COLORS[selectedClassIdx % CLASS_COLORS.length]}
                       onClose={() => setEditingStudent(null)}
                       onSave={handleUpdateStudent}
@@ -3218,13 +3260,15 @@ export default function AdminDashboard() {
                   {showAddStudent && (
                     <AddStudentModal
                       classNum={targetClass.classNum}
+                      existingStudents={targetStudents}
                       onClose={() => setShowAddStudent(false)}
                       onAdd={async (newS) => {
                         const existingStudents = Array.isArray(targetClass?.students) ? targetClass.students : [];
-                        const nextRoll = String(existingStudents.length + 1).padStart(2, '0');
+                        const manualRoll = normalizeRoll(newS?.roll);
+                        if (!manualRoll) return;
                         const studentWithDetails = {
                           ...newS,
-                          roll: nextRoll,
+                          roll: manualRoll,
                           className: targetClass?.className,
                           classNum: targetClass?.classNum,
                           schoolId: activeSchoolId,

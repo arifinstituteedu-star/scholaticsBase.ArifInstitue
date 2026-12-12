@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { deleteResultEntry, saveResultEntry, subscribeToResults, subscribeToExams, saveExamSession, deleteExamSession, getStoredResultsFromLocal, subscribeToTeacherPanelData, saveTeacherPanelData, ensureFirebaseAuth } from '../api/dataSchema.js';
+import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
+import { sortSubjectsByOrder } from '../utils/subjectOrder.js';
 import { getBangladeshGradeInfo, getDynamicGradeInfo, getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -293,6 +295,25 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   ]);
   const [enteredResults, setEnteredResults] = useState([]);
   const [firestoreResults, setFirestoreResults] = useState(() => getStoredResultsFromLocal(activeSchoolId));
+  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
+
+  useEffect(() => {
+    let active = true;
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+    });
+    const unsub = subscribeToGroupSubjects(
+      (docs) => {
+        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+      },
+      () => {},
+      activeSchoolId
+    );
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [activeSchoolId]);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedResultKeys, setSelectedResultKeys] = useState([]);
   const [deletedResultKeys, setDeletedResultKeys] = useState([]);
@@ -725,8 +746,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     const groupSubjects = selectedClassData?.groupSubjects?.[entryMeta.group] || [];
     const classSubjects = Object.values(selectedClassData?.groupSubjects || {}).flat();
     const subjects = normalizeSubjects(groupSubjects.length > 0 ? groupSubjects : classSubjects);
-    return subjects.length > 0 ? subjects : DEFAULT_SUBJECTS;
-  }, [selectedClassData, entryMeta.group]);
+    const ordered = sortSubjectsByOrder(subjects, {
+      classData: selectedClassData,
+      groupName: entryMeta.group,
+      examSession: selectedExamSession,
+      groupSubjectsDocs,
+    });
+    return ordered.length > 0 ? ordered : DEFAULT_SUBJECTS;
+  }, [selectedClassData, entryMeta.group, selectedExamSession, groupSubjectsDocs]);
 
   const handleEntryMetaChange = (field) => (event) => {
     setEntryMeta(prev => ({ ...prev, [field]: event.target.value }));
@@ -1316,8 +1343,19 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       });
     });
 
-    return Object.values(grouped);
-  }, [classes, enteredResults, firestoreResults, selectedExamSession, isResultInAllowedClass]);
+    return Object.values(grouped).map((student) => {
+      const classObj = (classes || []).find((c) => c && c.className === student.class);
+      return {
+        ...student,
+        subjects: sortSubjectsByOrder(student.subjects || [], {
+          classData: classObj,
+          groupName: student.group,
+          examSession: selectedExamSession,
+          groupSubjectsDocs,
+        }),
+      };
+    });
+  }, [classes, enteredResults, firestoreResults, selectedExamSession, isResultInAllowedClass, groupSubjectsDocs]);
 
   // Filter based on search criteria
   const subjectOptions = useMemo(() => {
@@ -1327,8 +1365,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         if (subject?.subject) subjects.add(subject.subject);
       });
     });
-    return [...subjects].sort();
-  }, [studentResults]);
+    const classObj = (classes || []).find((c) => c && c.className === (searchClass || selectedExamSession?.targetClass));
+    return sortSubjectsByOrder([...subjects], {
+      classData: classObj,
+      groupName: searchGroup || selectedExamSession?.targetGroup,
+      examSession: selectedExamSession,
+      groupSubjectsDocs,
+    });
+  }, [studentResults, classes, searchClass, searchGroup, selectedExamSession, groupSubjectsDocs]);
 
   const filteredResults = useMemo(() => {
     const hasClassFilter = Boolean(searchClass);
@@ -1383,23 +1427,33 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   // Returns the expected subject list for a student based on their exam config or class+group config
   const getExpectedSubjects = (student) => {
+    const classData = (classes || []).find((c) => c.className === student.class);
+    const studentGroup = String(student.group || '').trim();
+    const sortCtx = {
+      classData,
+      groupName: studentGroup,
+      examSession: selectedExamSession,
+      groupSubjectsDocs,
+    };
+
     if (selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled) {
       const snap = selectedExamSession.optionalSnapshot;
       const compulsory = (snap.compulsorySubjects || []).map((s) => String(s || '').trim()).filter(Boolean);
       const applicableOptional = (snap.optionalSubjects || [])
         .map((o) => String(o.subjectName || '').trim())
         .filter((subName) => subName && isStudentApplicableForSubject(selectedExamSession, student, subName));
-      return Array.from(new Set([...compulsory, ...applicableOptional]));
+      return sortSubjectsByOrder(Array.from(new Set([...compulsory, ...applicableOptional])), sortCtx);
     }
 
     if (selectedExamSession?.subjectRules && Object.keys(selectedExamSession.subjectRules).length > 0) {
-      return Object.keys(selectedExamSession.subjectRules).map((sub) => String(sub || '').trim()).filter(Boolean);
+      return sortSubjectsByOrder(
+        Object.keys(selectedExamSession.subjectRules).map((sub) => String(sub || '').trim()).filter(Boolean),
+        sortCtx
+      );
     }
 
-    const classData = (classes || []).find((c) => c.className === student.class);
     if (!classData || !classData.groupSubjects) return [];
 
-    const studentGroup = String(student.group || '').trim();
     let expected = [];
     if (studentGroup && classData.groupSubjects[studentGroup]) {
       expected = classData.groupSubjects[studentGroup] || [];
@@ -1414,7 +1468,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         expected = [...new Set(allSubjects)];
       }
     }
-    return expected.map((sub) => String(sub || '').trim()).filter(Boolean);
+    return sortSubjectsByOrder(expected.map((sub) => String(sub || '').trim()).filter(Boolean), sortCtx);
   };
 
   // A student's result is complete only when ALL expected subjects have been entered
@@ -1682,8 +1736,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       }
     }
 
-    return [...subjectsSet].filter(Boolean);
-  }, [selectedExamSession, classes, rankedFilteredResults, searchSubject]);
+    const targetClassName = searchClass || selectedExamSession?.targetClass || rankedFilteredResults?.[0]?.class || '';
+    const targetClassObj = (classes || []).find((c) => c && c.className === targetClassName);
+    const targetGroupName = searchGroup || selectedExamSession?.targetGroup || rankedFilteredResults?.[0]?.group || '';
+    return sortSubjectsByOrder([...subjectsSet].filter(Boolean), {
+      classData: targetClassObj,
+      groupName: targetGroupName,
+      examSession: selectedExamSession,
+      groupSubjectsDocs,
+    });
+  }, [selectedExamSession, classes, rankedFilteredResults, searchSubject, searchClass, searchGroup, groupSubjectsDocs]);
 
   const handleReset = () => {
     setSearchClass('');
@@ -3690,6 +3752,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       }
     });
 
+    const studentClassObj = (classes || []).find((c) => c && c.className === selectedStudent.class);
+    const orderedReportCardSubjectList = sortSubjectsByOrder(reportCardSubjectList, {
+      classData: studentClassObj,
+      groupName: selectedStudent.group,
+      examSession: selectedExamSession,
+      groupSubjectsDocs,
+    });
+    reportCardSubjectList.length = 0;
+    reportCardSubjectList.push(...orderedReportCardSubjectList);
+
     const subjectCount = reportCardSubjectList.length;
 
     // Pure helper function for dynamic scale calculation (prevents React Rules of Hooks error)
@@ -5689,9 +5761,9 @@ function ConfigureExamModal({
 
   const [targetClass, setTargetClass] = useState(initialExam?.targetClass || '');
 
-  // Automatically select the first available class when filteredClassOptions changes (only when current selection is empty or not in the active branch)
+  // Automatically select the first available class when filteredClassOptions changes (skip overwriting prefilled edit class)
   useEffect(() => {
-    if (targetClass && filteredClassOptions.includes(targetClass)) {
+    if (isEditMode && targetClass && filteredClassOptions.includes(targetClass)) {
       return;
     }
     if (filteredClassOptions.length > 0) {
@@ -5780,8 +5852,13 @@ function ConfigureExamModal({
       subList = classObj.subjects;
     }
 
-    return Array.from(new Set((subList || []).map(s => String(s || '').trim()).filter(Boolean)));
-  }, [targetClass, targetGroup, classObj, classes]);
+    const uniqueAssigned = Array.from(new Set((subList || []).map(s => String(s || '').trim()).filter(Boolean)));
+    return sortSubjectsByOrder(uniqueAssigned, {
+      classData: classObj,
+      groupName: targetGroup,
+      examSession: initialExam,
+    });
+  }, [targetClass, targetGroup, classObj, classes, initialExam]);
 
   const classKeyForOpt = classObj?.classId || classObj?.className || targetClass;
   const classOptSettings = useMemo(() => {
@@ -6097,6 +6174,12 @@ function ConfigureExamModal({
           name: name.trim(),
         };
 
+    const orderedActiveSubjects = sortSubjectsByOrder(Object.keys(activeRules), {
+      classData: classObj,
+      groupName: targetGroup,
+      examSession: initialExam,
+    });
+
     setIsSubmitting(true);
     try {
       await onSave(
@@ -6107,6 +6190,7 @@ function ConfigureExamModal({
           targetClass,
           targetGroup: extractGroupLabel(targetGroup) || 'General',
           subjectRules: activeRules,
+          subjectOrder: orderedActiveSubjects,
           optionalSnapshot,
           updatedAt: now,
           updatedBy: actorName,
