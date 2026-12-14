@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { deleteResultEntry, saveResultEntry, subscribeToResults, subscribeToExams, saveExamSession, deleteExamSession, getStoredResultsFromLocal, subscribeToTeacherPanelData, saveTeacherPanelData, ensureFirebaseAuth } from '../api/dataSchema.js';
 import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
+import { sanitizeExamAgainstClassSubjects, getExamActiveSubjects } from '../api/subjectCascade.js';
 import { sortSubjectsByOrder } from '../utils/subjectOrder.js';
+import { addDecimals, sumDecimals, divideDecimals, toCleanDecimalNumber } from '../utils/decimalMath.js';
 import { getBangladeshGradeInfo, getDynamicGradeInfo, getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -575,12 +577,33 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         const remoteData = docSnap.data();
 
         if (Array.isArray(remoteData?.examSessions)) {
-          const freshExams = remoteData.examSessions.filter((exam) => {
-            const k = exam?.examId || exam?.id || exam?.key;
-            return k && !isExamDeleted(k, exam?.targetClass, exam?.name);
+          const freshExams = remoteData.examSessions
+            .filter((exam) => {
+              const k = exam?.examId || exam?.id || exam?.key;
+              return k && !isExamDeleted(k, exam?.targetClass, exam?.name);
+            })
+            .map((exam) => sanitizeExamAgainstClassSubjects(exam, classes));
+
+          setExamSessions((prev) => {
+            const mergedMap = new Map();
+            (prev || []).forEach((item) => {
+              const k = String(item?.examId || item?.id || item?.key || '');
+              if (k) mergedMap.set(k, item);
+            });
+            freshExams.forEach((remoteItem) => {
+              const k = String(remoteItem?.examId || remoteItem?.id || remoteItem?.key || '');
+              if (!k) return;
+              const existing = mergedMap.get(k);
+              const existingTime = existing?.updatedAt ? Date.parse(existing.updatedAt) : 0;
+              const remoteTime = remoteItem?.updatedAt ? Date.parse(remoteItem.updatedAt) : 0;
+              if (!existing || remoteTime >= existingTime) {
+                mergedMap.set(k, remoteItem);
+              }
+            });
+            const merged = Array.from(mergedMap.values());
+            saveStoredExamSessions(merged, activeSchoolId);
+            return merged;
           });
-          setExamSessions(freshExams);
-          saveStoredExamSessions(freshExams, activeSchoolId);
         }
 
         if (Array.isArray(remoteData?.storedResults) && remoteData.storedResults.length > 0) {
@@ -657,7 +680,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           }
         }
 
-        const merged = Array.from(map.values());
+        const merged = Array.from(map.values()).map((ex) => sanitizeExamAgainstClassSubjects(ex, classes));
         setExamSessions(merged);
         saveStoredExamSessions(merged, activeSchoolId);
       },
@@ -994,12 +1017,12 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
       let cqMarks, mcqMarks, marks;
       if (resolved.hasCqMcq) {
-        cqMarks = Number(row.cqMarks ?? 0);
-        mcqMarks = resolved.hasMcq ? Number(row.mcqMarks ?? 0) : 0;
-        marks = cqMarks + mcqMarks;
+        cqMarks = toCleanDecimalNumber(row.cqMarks ?? 0, 0);
+        mcqMarks = resolved.hasMcq ? toCleanDecimalNumber(row.mcqMarks ?? 0, 0) : 0;
+        marks = addDecimals(cqMarks, mcqMarks);
       } else {
         // Legacy: cqMarks holds the single combined mark
-        marks = parseInt(row.cqMarks ?? row.marks, 10);
+        marks = toCleanDecimalNumber(row.cqMarks ?? row.marks, NaN);
         if (Number.isNaN(marks)) return;
         cqMarks = marks;
         mcqMarks = 0;
@@ -1046,14 +1069,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
         let cqMarks, mcqMarks, marks;
         if (resolved.hasCqMcq) {
-          cqMarks = Number(row.cqMarks ?? 0);
-          mcqMarks = resolved.hasMcq ? Number(row.mcqMarks ?? 0) : 0;
-          marks = cqMarks + mcqMarks;
+          cqMarks = toCleanDecimalNumber(row.cqMarks ?? 0, 0);
+          mcqMarks = resolved.hasMcq ? toCleanDecimalNumber(row.mcqMarks ?? 0, 0) : 0;
+          marks = addDecimals(cqMarks, mcqMarks);
         } else {
-          marks = parseInt(row.cqMarks ?? row.marks, 10);
-          cqMarks = Number.isNaN(marks) ? 0 : marks;
+          marks = toCleanDecimalNumber(row.cqMarks ?? row.marks, 0);
+          cqMarks = marks;
           mcqMarks = 0;
-          marks = Number.isNaN(marks) ? 0 : marks;
         }
 
         const gradeInfo = getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, rule);
@@ -1314,8 +1336,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       const hasCqMcqData = rawCq != null && Number.isFinite(rawCq);
 
       const calculatedMarks = hasCqMcqData
-        ? (rawCq + (rawMcq != null && Number.isFinite(rawMcq) ? rawMcq : 0))
-        : Number(result.marks ?? 0);
+        ? addDecimals(rawCq, rawMcq != null && Number.isFinite(rawMcq) ? rawMcq : 0)
+        : toCleanDecimalNumber(result.marks ?? 0, 0);
 
       const gradeInfo = hasCqMcqData || resolved.hasCqMcq
         ? getDynamicGradeInfoWithComponents(
@@ -1393,7 +1415,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       .filter((value) => Number.isFinite(value));
 
     if (marks.length === 0) return 0;
-    return Math.round((marks.reduce((sum, value) => sum + value, 0) / marks.length) * 10) / 10;
+    return divideDecimals(sumDecimals(marks), marks.length, 2);
   };
 
   const calculateAverageGpa = (subjects = []) => {
@@ -1593,7 +1615,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       const resolved = resolveRuleTotals(rule);
       const marks = Number(sub.marks);
       if (Number.isFinite(marks)) {
-        totalMarksObtained += marks;
+        totalMarksObtained = addDecimals(totalMarksObtained, marks);
       }
       if (!countedSubjectKeys.has(key)) {
         countedSubjectKeys.add(key);
@@ -2882,8 +2904,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             const cqV = String(row.cqMarks ?? '');
             const mcqV = String(row.mcqMarks ?? '');
             const liveTotal = rowHasCqMcq
-              ? (cqV !== '' || mcqV !== '' ? Number(cqV || 0) + Number(mcqV || 0) : null)
-              : (cqV !== '' ? Number(cqV) : null);
+              ? (cqV !== '' || mcqV !== '' ? addDecimals(toCleanDecimalNumber(cqV, 0), toCleanDecimalNumber(mcqV, 0)) : null)
+              : (cqV !== '' ? toCleanDecimalNumber(cqV, null) : null);
             const rowCqFail = rowHasCqMcq && cqV !== '' && Number(cqV) < Number(rowRule.cqPass);
             const rowMcqFail = rowHasCqMcq && rowHasMcq && mcqV !== '' && Number(mcqV) < Number(rowRule.mcqPass);
 
@@ -2926,6 +2948,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                     value={cqV}
                     onChange={handleRowChange(row.id, 'cqMarks')}
                     type="number"
+                    inputMode="decimal"
+                    step="any"
                     min="0"
                     max={cqMax}
                     placeholder={`0–${cqMax}`}
@@ -2952,6 +2976,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       value={mcqV}
                       onChange={handleRowChange(row.id, 'mcqMarks')}
                       type="number"
+                      inputMode="decimal"
+                      step="any"
                       min="0"
                       max={mcqMax}
                       placeholder={`0–${mcqMax}`}
@@ -4618,13 +4644,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         onSave={async (savedExam, meta = {}) => {
           const isEdit = meta?.mode === 'edit' && Boolean(editingExam);
           const resolvedId = isEdit ? (editingExam.examId || editingExam.id || editingExam.key) : savedExam.examId;
-          const finalExam = {
+          const finalExam = sanitizeExamAgainstClassSubjects({
             ...(isEdit ? editingExam : {}),
             ...savedExam,
             examId: resolvedId,
             id: resolvedId,
             key: resolvedId,
-          };
+          }, classes);
 
           try {
             await ensureFirebaseAuth();
@@ -4633,25 +4659,27 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             console.warn('Firestore write warning (exam saved locally):', err?.message || err);
           }
 
-          setExamSessions((prev) => {
-            let next;
-            if (isEdit) {
-              let replaced = false;
-              next = prev.map((e) => {
-                if ((e.examId || e.id || e.key) === resolvedId) {
-                  replaced = true;
-                  return finalExam;
-                }
-                return e;
-              });
-              if (!replaced) next = [...prev, finalExam];
-            } else {
-              next = [...prev.filter((e) => (e.examId || e.id || e.key) !== resolvedId), finalExam];
-            }
-            saveStoredExamSessions(next, activeSchoolId);
-            saveTeacherPanelData({ examSessions: next }, activeSchoolId).catch(() => { });
-            return next;
-          });
+          const nextExamSessions = isEdit
+            ? (() => {
+                let replaced = false;
+                const mapped = (examSessions || []).map((e) => {
+                  if ((e.examId || e.id || e.key) === resolvedId) {
+                    replaced = true;
+                    return finalExam;
+                  }
+                  return e;
+                });
+                return replaced ? mapped : [...mapped, finalExam];
+              })()
+            : [...(examSessions || []).filter((e) => (e.examId || e.id || e.key) !== resolvedId), finalExam];
+
+          setExamSessions(nextExamSessions);
+          saveStoredExamSessions(nextExamSessions, activeSchoolId);
+          saveTeacherPanelData({ examSessions: nextExamSessions }, activeSchoolId).catch(() => { });
+
+          if (selectedExamSession && (selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key) === resolvedId) {
+            setSelectedExamSession(finalExam);
+          }
 
           if (!isEdit) {
             setDeletedExamKeys((prev) => {
@@ -4996,7 +5024,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       {branchExams.map((exam) => {
                         const resultsForExam = getEnrolledResultsForExamCard(exam.examId, exam.targetClass);
                         const uniqueStudents = new Set(resultsForExam.map((r) => `${r.class}-${r.roll}-${r.name || r.studentName}`));
-                        const evaluatedSubjects = [...new Set(resultsForExam.map((r) => r.subject))];
+                        const evaluatedSubjects = getExamActiveSubjects(exam, resultsForExam, classes);
 
                         // Determine class enrolled total from classes prop
                         const classData = (classes || []).find((c) => c && c.className === exam.targetClass);
@@ -5737,12 +5765,18 @@ function ConfigureExamModal({
     ? (initialExam.branchKey || getBranchKeyByClass(initialExam.targetClass) || 'primary')
     : 'primary';
 
+  const sanitizedInitialExam = useMemo(
+    () => sanitizeExamAgainstClassSubjects(initialExam, classes),
+    [initialExam, classes]
+  );
+
   const [selectedBranch, setSelectedBranch] = useState(initialBranch);
   const [name, setName] = useState(initialExam?.name || initialExam?.title || '');
   const [targetGroup, setTargetGroup] = useState(initialExam?.targetGroup || 'All');
   const [customSubjects, setCustomSubjects] = useState(() => {
-    if (!initialExam?.subjectRules) return [];
-    return Object.keys(initialExam.subjectRules);
+    const cleanInit = sanitizeExamAgainstClassSubjects(initialExam, classes);
+    if (!cleanInit?.subjectRules) return [];
+    return Object.keys(cleanInit.subjectRules);
   });
   const [newSubjectInput, setNewSubjectInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -5811,20 +5845,25 @@ function ConfigureExamModal({
     if (!targetClass || !classObj) return [];
 
     let subList = [];
+    let hasExplicitGroupSubjects = false;
     if (classObj.groupSubjects) {
       if (targetGroup && targetGroup !== 'All' && Array.isArray(classObj.groupSubjects[targetGroup])) {
         subList = classObj.groupSubjects[targetGroup];
-      } else {
+        hasExplicitGroupSubjects = true;
+      } else if (!targetGroup || targetGroup === 'All') {
         const merged = new Set();
         Object.values(classObj.groupSubjects).forEach(list => {
-          if (Array.isArray(list)) list.forEach(s => s && merged.add(String(s).trim()));
+          if (Array.isArray(list)) {
+            hasExplicitGroupSubjects = true;
+            list.forEach(s => s && merged.add(String(s).trim()));
+          }
         });
         subList = Array.from(merged);
       }
     }
 
-    // Fallback to LocalStorage teacherPanelGroupSubjects if classObj.groupSubjects was empty
-    if ((!subList || subList.length === 0) && typeof window !== 'undefined' && window.localStorage) {
+    // Fallback to LocalStorage teacherPanelGroupSubjects ONLY if classObj.groupSubjects has no explicit configuration
+    if (!hasExplicitGroupSubjects && (!subList || subList.length === 0) && typeof window !== 'undefined' && window.localStorage) {
       try {
         const rawStorage = window.localStorage.getItem('teacherPanelGroupSubjects');
         if (rawStorage) {
@@ -5908,9 +5947,10 @@ function ConfigureExamModal({
   }, [assignedSubjects, groupOptSubjects, customSubjects]);
 
   const buildInitialRulesMap = () => {
-    if (!initialExam?.subjectRules) return {};
+    const sourceRules = sanitizedInitialExam?.subjectRules;
+    if (!sourceRules) return {};
     const map = {};
-    Object.entries(initialExam.subjectRules).forEach(([sub, r]) => {
+    Object.entries(sourceRules).forEach(([sub, r]) => {
       if (!sub || !r) return;
       const isCqMcq = r.cqTotal != null;
       map[sub] = {
@@ -5930,7 +5970,7 @@ function ConfigureExamModal({
   useEffect(() => {
     setRules(prev => {
       const updated = {};
-      const existingRuleKeys = initialExam?.subjectRules ? Object.keys(initialExam.subjectRules) : null;
+      const existingRuleKeys = sanitizedInitialExam?.subjectRules ? Object.keys(sanitizedInitialExam.subjectRules) : null;
       (modalSubjects || []).forEach(sub => {
         if (sub) {
           if (prev[sub]) {
@@ -6074,8 +6114,8 @@ function ConfigureExamModal({
     const isPrimaryBranch = selectedBranch === 'primary';
     const activeRules = {};
 
-    if (lockSubjectRules && initialExam?.subjectRules) {
-      Object.assign(activeRules, initialExam.subjectRules);
+    if (lockSubjectRules && sanitizedInitialExam?.subjectRules) {
+      Object.assign(activeRules, sanitizedInitialExam.subjectRules);
     } else {
       for (const [sub, rule] of Object.entries(rules)) {
         if (rule && rule.included !== false) {
@@ -6133,7 +6173,7 @@ function ConfigureExamModal({
     const optNamesSet = new Set(groupOptSubjects.map((o) => o.subjectName.toLowerCase()));
     const compulsoryForSnap = Object.keys(activeRules).filter((s) => !optNamesSet.has(s.toLowerCase()));
 
-    let optionalSnapshot = initialExam?.optionalSnapshot || { optionalSubjectEnabled: false };
+    let optionalSnapshot = sanitizedInitialExam?.optionalSnapshot || { optionalSubjectEnabled: false };
     if (!isEditMode || (!hasEnteredResults && !isPublished)) {
       if (classOptSettings.optionalSubjectEnabled) {
         if (optPreviewStats?.unassignedCount > 0 && classOptSettings.allocationPolicy?.allowUnassignedExamCreation === false) {

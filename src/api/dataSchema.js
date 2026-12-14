@@ -369,8 +369,43 @@ export const removeStoredResultFromLocal = (resultId, schoolId) => {
 
 export const saveResultEntry = async (result, schoolId) => {
   if (!result) return false;
-  const resultId = result.id || result.resultId || buildResultDocId(result);
   const resolvedSchoolId = schoolId || result.schoolId;
+
+  // Enforce exam -> class -> group -> subject relationship before persisting
+  if (result.examId && result.examId !== 'current') {
+    const examDoc = await getDocumentData(withSchoolRef(refs.exam(result.examId), resolvedSchoolId)).catch(() => null);
+    if (examDoc && examDoc.status !== 'deleted') {
+      const norm = (v) => String(v || '').trim().toLowerCase();
+      if (examDoc.targetClass && result.class && norm(examDoc.targetClass) !== norm(result.class)) {
+        throw new Error(`Invalid class "${result.class}" for exam "${examDoc.name || result.examId}".`);
+      }
+      const examGroup = norm(examDoc.targetGroup);
+      const resGroup = norm(result.group || result.section);
+      if (examGroup && examGroup !== 'all' && resGroup && examGroup !== resGroup) {
+        throw new Error(`Invalid group "${result.group || result.section}" for exam "${examDoc.name || result.examId}" (expected "${examDoc.targetGroup}").`);
+      }
+      const allowedSet = new Set();
+      if (examDoc.subjectRules && typeof examDoc.subjectRules === 'object') {
+        Object.entries(examDoc.subjectRules).forEach(([sub, rule]) => {
+          if (sub && rule && rule.included !== false) allowedSet.add(norm(sub));
+        });
+      }
+      if (allowedSet.size === 0 && Array.isArray(examDoc.subjectOrder)) {
+        examDoc.subjectOrder.forEach((sub) => sub && allowedSet.add(norm(sub)));
+      }
+      if (examDoc.optionalSnapshot?.optionalSubjectEnabled) {
+        (examDoc.optionalSnapshot.compulsorySubjects || []).forEach((s) => s && allowedSet.add(norm(s)));
+        (examDoc.optionalSnapshot.optionalSubjects || []).forEach((o) => {
+          if (o?.subjectName && o.status !== 'Inactive') allowedSet.add(norm(o.subjectName));
+        });
+      }
+      if (allowedSet.size > 0 && result.subject && !allowedSet.has(norm(result.subject))) {
+        throw new Error(`Subject "${result.subject}" is not configured in exam "${examDoc.name || result.examId}".`);
+      }
+    }
+  }
+
+  const resultId = result.id || result.resultId || buildResultDocId(result);
   const updatedResult = { ...result, id: resultId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) };
   saveStoredResultToLocal(updatedResult, resolvedSchoolId);
   return saveDocument(withSchoolRef(refs.result(resultId), resolvedSchoolId), withWriteMetadata(updatedResult));

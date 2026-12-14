@@ -15,6 +15,8 @@ import { useViewMode } from '../context/ViewModeContext.jsx';
 import { notifySchoolDataChanged } from '../utils/schoolData.js';
 import FeeManagementSystem from './FeeManagementSystem.jsx';
 import { useAlert } from '../hooks/useAlert.js';
+import useConfirm from '../hooks/useConfirm.js';
+import { inspectSubjectCascadeImpact, cascadeDeleteClassGroupSubjects } from '../api/subjectCascade.js';
 import NotificationBell from './NotificationBell.jsx';
 import ScholasticBaseLogo from './ScholasticBaseLogo.jsx';
 import SafeImage from './SafeImage.jsx';
@@ -1246,6 +1248,7 @@ function StudentRoster({
   activeSchoolId = '',
   actorName = 'Administrator',
 }) {
+  const confirm = useConfirm();
   const safeGroupName = typeof groupName === 'object' && groupName !== null
     ? (groupName.name || groupName.id || 'Group')
     : String(groupName || '');
@@ -1326,17 +1329,43 @@ function StudentRoster({
 
   const handleRemoveSubject = async (subject) => {
     if (subjectOpBusy || isReadOnly) return;
-    const nextSubjects = savedSubjects.filter((item) => item !== subject);
     setSubjectOpBusy(true);
     setDeletingSubjectName(subject);
     setSubjectStatusMsg(null);
     try {
+      const impact = await inspectSubjectCascadeImpact({
+        schoolId: activeSchoolId,
+        classData,
+        groupName: safeGroupName,
+        subjectName: subject,
+      });
+
+      if (impact.affectedExamCount > 0 || impact.affectedResultCount > 0) {
+        const parts = [];
+        if (impact.affectedExamCount > 0) {
+          parts.push(`${impact.affectedExamCount} exam${impact.affectedExamCount > 1 ? 's' : ''}${impact.publishedExamCount > 0 ? ` (${impact.publishedExamCount} published)` : ''}`);
+        }
+        if (impact.affectedResultCount > 0) {
+          parts.push(`${impact.affectedResultCount} student result record${impact.affectedResultCount > 1 ? 's' : ''}`);
+        }
+        const ok = await confirm({
+          title: `Remove "${subject}" from ${classData?.className || 'Class'} (${safeGroupName})?`,
+          message: `Deleting "${subject}" will also remove it from ${parts.join(' and ')} belonging to ${classData?.className || 'this class'} (${safeGroupName}), as well as any optional subject allocations for this group. Other classes and unrelated subjects will not be affected.`,
+          confirmText: 'Yes, Remove Subject',
+          cancelText: 'Cancel',
+        });
+        if (!ok) {
+          return;
+        }
+      }
+
+      const nextSubjects = savedSubjects.filter((item) => item !== subject);
       const res = await onUpdateGroupSubjects?.(classIdx, safeGroupName, nextSubjects);
       if (res && res.ok === false) {
         setSubjectStatusMsg({ type: 'error', text: res.error || 'Failed to delete subject from Firebase.' });
         return;
       }
-      setSubjectStatusMsg({ type: 'success', text: `Removed "${subject}" from ${safeGroupName}.` });
+      setSubjectStatusMsg({ type: 'success', text: `Removed "${subject}" from ${safeGroupName} and synced all related exams.` });
     } catch (err) {
       setSubjectStatusMsg({ type: 'error', text: err?.message || 'Failed to delete subject from Firebase.' });
     } finally {
@@ -4011,6 +4040,28 @@ export default function TeacherPanel() {
     }
 
     const normalizedSubjects = normalizeGroupSubjectList(subjects);
+    const prevGroupSubjects = Array.isArray(targetCls?.groupSubjects?.[cleanGroupName])
+      ? targetCls.groupSubjects[cleanGroupName]
+      : [];
+    const nextSubjectKeys = new Set(normalizedSubjects.map(normalizeSubjectKey));
+    const removedSubjects = prevGroupSubjects.filter((s) => {
+      const k = normalizeSubjectKey(s);
+      return k && !nextSubjectKeys.has(k);
+    });
+
+    const prevRemovedList = Array.isArray(targetCls?.removedGroupSubjects?.[cleanGroupName])
+      ? targetCls.removedGroupSubjects[cleanGroupName]
+      : [];
+    const nextRemovedSet = new Map();
+    [...prevRemovedList, ...removedSubjects].forEach((s) => {
+      const clean = String(s || '').trim();
+      const k = normalizeSubjectKey(clean);
+      if (k && !nextSubjectKeys.has(k) && !nextRemovedSet.has(k)) {
+        nextRemovedSet.set(k, clean);
+      }
+    });
+    const nextRemovedList = Array.from(nextRemovedSet.values());
+
     const existingOrders = targetCls?.groupSubjectOrders?.[cleanGroupName] || {};
     const existingNextOrder = targetCls?.groupSubjectNextOrder?.[cleanGroupName] ?? null;
 
@@ -4050,6 +4101,10 @@ export default function TeacherPanel() {
           groupSubjectNextOrder: {
             ...(cls.groupSubjectNextOrder || {}),
             [cleanGroupName]: nextOrderVal,
+          },
+          removedGroupSubjects: {
+            ...(cls.removedGroupSubjects || {}),
+            [cleanGroupName]: nextRemovedList,
           },
         };
       });
@@ -4108,6 +4163,17 @@ export default function TeacherPanel() {
         teacherRoutines,
         timeSlots,
       }, activeSchoolId);
+
+      if (removedSubjects.length > 0) {
+        await cascadeDeleteClassGroupSubjects({
+          schoolId: activeSchoolId,
+          classData: finalClasses[classIdx] || targetCls,
+          classIdx,
+          groupName: cleanGroupName,
+          deletedSubjects: removedSubjects,
+          actorName: activeUser?.name || activeUser?.userId || 'Administrator',
+        });
+      }
       return { ok: true, subjects: finalSubjects, subjectOrders: finalOrders };
     } catch (err) {
       // Roll back optimistic state and local cache on Firebase failure
