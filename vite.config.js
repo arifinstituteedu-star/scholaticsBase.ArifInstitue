@@ -14,6 +14,7 @@ export default defineConfig({
   },
   server: {
     host: true, // Exposes the server on local network (0.0.0.0) so it can be accessed via IP address from mobile/other devices
+    ...(process.env.VITE_ALLOWED_HOST ? { allowedHosts: [process.env.VITE_ALLOWED_HOST] } : {}),
     hmr: {
       overlay: true,
     },
