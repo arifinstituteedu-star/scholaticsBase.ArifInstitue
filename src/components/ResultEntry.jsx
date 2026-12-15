@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState, useRef } from 'react';
-import { buildResultDocId, saveResultEntry, subscribeToExams } from '../api/dataSchema.js';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { readUiRouteState, writeUiRouteState } from '../utils/routePersistence.js';
+import { buildResultDocId, getStoredResultsFromLocal, saveResultEntry, subscribeToExams, subscribeToResults } from '../api/dataSchema.js';
 import { getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { getSchoolNameByClass, getBranchKeyByClass, SCHOOL_BRANCHES, filterClassesByBranch, sortClasses, getClassSortIndex, getActiveBranchKeys } from '../utils/schoolResolver.js';
 import useTranslation from '../hooks/useTranslation.js';
@@ -7,10 +9,28 @@ import useConfirm from '../hooks/useConfirm.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useViewMode } from '../context/ViewModeContext.jsx';
-import { isStudentApplicableForSubject } from '../api/optionalSubjects.js';
+import {
+  isStudentApplicableForSubject,
+  loadOptionalConfig,
+  readOptionalConfigLocal,
+  subscribeToOptionalConfig,
+} from '../api/optionalSubjects.js';
 import { getExamActiveSubjects, sanitizeExamAgainstClassSubjects } from '../api/subjectCascade.js';
+import { sanitizeExamAgainstOptionalConfig } from '../utils/examSubjectSync.js';
+import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
 import { sortSubjectsByOrder } from '../utils/subjectOrder.js';
 import { sortStudentsByRoll, normalizeRoll } from '../utils/studentRoll.js';
+import {
+  extractGroupIdentity,
+  findMatchingStudent,
+  getCanonicalStudentId,
+  getEligibleStudentsForExam,
+  getExamGroupScope,
+  isResultEligibleForExam,
+  isStudentEligibleForExam,
+  isStudentInGroup,
+  resolveClassGroupEntry,
+} from '../utils/examStudentFilter.js';
 import {
   addDecimals,
   sumDecimals,
@@ -22,6 +42,9 @@ import {
 
 const BRANCH_ORDER = ['primary', 'secondary', 'college'];
 const fallbackSubjects = ['Mathematics', 'Physics', 'English', 'Science', 'History', 'Geography', 'Computer Science'];
+
+const normalizeValue = (value) => String(value || '').trim();
+const normalizeKey = (value) => normalizeValue(value).toLowerCase();
 
 const getStoredExamSessions = (schoolId) => {
   if (typeof window === 'undefined' || !window.localStorage) return [];
@@ -73,6 +96,9 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
         : '')
     || '';
 
+  const location = useLocation();
+  const navigate = useNavigate();
+
   // Determine initial branch
   const defaultBranch = useMemo(() => {
     for (const key of BRANCH_ORDER) {
@@ -81,21 +107,151 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     return BRANCH_ORDER[0];
   }, [classOptions]);
 
-  const [selectedBranch, setSelectedBranch] = useState(defaultBranch);
-  const [selectedClass, setSelectedClass] = useState('');
-  const [selectedSection, setSelectedSection] = useState('');
-  const [selectedSubject, setSelectedSubject] = useState('');
+  const initialPersistedRe = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    const saved = readUiRouteState(`resultEntry_${activeSchoolId || 'default'}`);
+    return {
+      branch: params.get('reBranch') || saved.branch || '',
+      cls: params.get('reClass') || saved.cls || '',
+      exam: params.get('reExam') || saved.exam || '',
+      group: params.get('reGroup') || saved.group || '',
+      subject: params.get('reSubject') || saved.subject || '',
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSchoolId]);
+
+  const [selectedBranch, setSelectedBranch] = useState(() =>
+    BRANCH_ORDER.includes(initialPersistedRe.branch) ? initialPersistedRe.branch : defaultBranch
+  );
+  const [selectedClass, setSelectedClass] = useState(() => initialPersistedRe.cls || '');
+  const [selectedSection, setSelectedSection] = useState(() => initialPersistedRe.group || '');
+  const [selectedSubject, setSelectedSubject] = useState(() => initialPersistedRe.subject || '');
   const [students, setStudents] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [feedback, setFeedback] = useState('');
   const [feedbackType, setFeedbackType] = useState('info'); // 'info' | 'success' | 'error'
   const [isSaving, setIsSaving] = useState(false);
   const [examSessions, setExamSessions] = useState(() => getStoredExamSessions(activeSchoolId));
-  const [selectedExamId, setSelectedExamId] = useState('');
+  const [hasLoadedExams, setHasLoadedExams] = useState(() => getStoredExamSessions(activeSchoolId).length > 0);
+  const [selectedExamId, setSelectedExamId] = useState(() => initialPersistedRe.exam || '');
+  const [firestoreResults, setFirestoreResults] = useState(() => getStoredResultsFromLocal(activeSchoolId));
+  const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
   const [viewLayout, setViewLayout] = useState('auto'); // 'auto' | 'cards' | 'table'
+  const dirtyStudentKeysRef = useRef(new Set());
+  const lastRosterContextRef = useRef('');
+  const optionalConfigRef = useRef(optionalConfig);
+  const groupSubjectsDocsRef = useRef(groupSubjectsDocs);
+
+  useEffect(() => {
+    optionalConfigRef.current = optionalConfig;
+  }, [optionalConfig]);
+
+  useEffect(() => {
+    groupSubjectsDocsRef.current = groupSubjectsDocs;
+  }, [groupSubjectsDocs]);
+
+  useEffect(() => {
+    let active = true;
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+    });
+    const unsub = subscribeToGroupSubjects(
+      (docs) => {
+        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+      },
+      () => {},
+      activeSchoolId
+    );
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [activeSchoolId]);
+
+  // Subscribe to Optional Subject config updates for real-time synchronization
+  useEffect(() => {
+    let active = true;
+    loadOptionalConfig(activeSchoolId).then((cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const unsubOpt = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
+      if (active && cfg) setOptionalConfig(cfg);
+    });
+    const onCfgUpdate = (e) => {
+      if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
+        setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
+      }
+    };
+    window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    return () => {
+      active = false;
+      unsubOpt?.();
+      window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+    };
+  }, [activeSchoolId]);
+
+  // Subscribe to saved results so existing marks are loaded for eligible students
+  useEffect(() => {
+    const initialLocal = getStoredResultsFromLocal(activeSchoolId);
+    if (initialLocal.length > 0) {
+      setFirestoreResults(initialLocal);
+    }
+
+    const unsubscribe = subscribeToResults(
+      (snapshot) => {
+        if (!snapshot || !snapshot.docs) return;
+        const firestoreDocs = snapshot.docs.map((item) => {
+          const data = item.data() || {};
+          const key = data.resultId || item.id;
+          return { key, id: key, resultId: key, ...data };
+        });
+        const localDocs = getStoredResultsFromLocal(activeSchoolId);
+        const map = new Map();
+        localDocs.forEach((item) => {
+          const key = item?.key || item?.id || item?.resultId;
+          if (key) map.set(key, item);
+        });
+        firestoreDocs.forEach((item) => {
+          const key = item?.key || item?.id || item?.resultId;
+          if (key) map.set(key, item);
+        });
+        setFirestoreResults(Array.from(map.values()));
+      },
+      () => {
+        const localDocs = getStoredResultsFromLocal(activeSchoolId);
+        if (localDocs.length > 0) setFirestoreResults(localDocs);
+      },
+      activeSchoolId
+    );
+
+    const handleCustomResultsUpdate = (e) => {
+      if (e?.detail?.schoolId && e.detail.schoolId !== activeSchoolId) return;
+      const updatedLocal = Array.isArray(e?.detail?.results)
+        ? e.detail.results
+        : getStoredResultsFromLocal(activeSchoolId);
+      setFirestoreResults(updatedLocal);
+    };
+    window.addEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
+
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe();
+      window.removeEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
+    };
+  }, [activeSchoolId]);
 
   // Subscribe to Exam Sessions
   useEffect(() => {
+    const sanitizeItem = (item) => {
+      const classClean = sanitizeExamAgainstClassSubjects(item, safeClasses);
+      return sanitizeExamAgainstOptionalConfig(
+        classClean,
+        optionalConfigRef.current,
+        safeClasses,
+        groupSubjectsDocsRef.current
+      ).exam;
+    };
+
     const unsubscribe = subscribeToExams(
       (snapshot) => {
         if (!snapshot || !snapshot.docs) return;
@@ -105,20 +261,32 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
         [...localDocs, ...firestoreDocs].forEach((item) => {
           const id = item?.examId || item?.id || item?.key;
           if (id && item?.status !== 'deleted') {
-            map.set(id, sanitizeExamAgainstClassSubjects({ ...map.get(id), ...item }, safeClasses));
+            map.set(id, sanitizeItem({ ...map.get(id), ...item }));
           }
         });
         const merged = Array.from(map.values());
         setExamSessions(merged);
+        setHasLoadedExams(true);
         saveStoredExamSessions(merged, activeSchoolId);
       },
       (err) => {
         console.warn('Could not subscribe to exam sessions in ResultEntry:', err);
+        setHasLoadedExams(true);
       },
       activeSchoolId
     );
+
+    const handleCustomExamsUpdate = () => {
+      const localDocs = getStoredExamSessions(activeSchoolId);
+      if (Array.isArray(localDocs)) {
+        setExamSessions(localDocs.filter((it) => it && it.status !== 'deleted').map(sanitizeItem));
+      }
+    };
+    window.addEventListener('schoolExamsUpdate', handleCustomExamsUpdate);
+
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
+      window.removeEventListener('schoolExamsUpdate', handleCustomExamsUpdate);
     };
   }, [activeSchoolId, safeClasses]);
 
@@ -139,25 +307,33 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const filteredExamSessions = useMemo(() => {
     // When no exam is selected and a specific group is chosen, filter exams to that group (Scenario B: Group-first)
     if (!selectedExamId && selectedSection) {
-      const grpNorm = String(selectedSection || '').trim().toLowerCase();
+      const targetClassObj = safeClasses.find((cls) => cls?.className === selectedClass) || null;
       return classExamSessions.filter((exam) => {
-        const examGrp = String(exam?.targetGroup || '').trim().toLowerCase();
-        return !examGrp || examGrp === 'all' || examGrp === grpNorm;
+        const scope = getExamGroupScope(exam, targetClassObj);
+        if (!scope.isGroupScoped) return true;
+        const targetGroup = resolveClassGroupEntry(targetClassObj, selectedSection);
+        const examIdLower = normalizeKey(scope.groupId);
+        const targetIdLower = normalizeKey(targetGroup.id);
+        if (examIdLower && targetIdLower) return examIdLower === targetIdLower;
+        return normalizeKey(scope.groupName || scope.displayLabel) === normalizeKey(targetGroup.name || selectedSection);
       });
     }
     return classExamSessions;
-  }, [classExamSessions, selectedExamId, selectedSection]);
+  }, [classExamSessions, selectedExamId, selectedSection, safeClasses, selectedClass]);
 
   useEffect(() => {
+    if (!hasLoadedExams && classExamSessions.length === 0) return;
     if (selectedExamId && !classExamSessions.some((exam) => (exam.examId || exam.key || exam.id) === selectedExamId)) {
       setSelectedExamId('');
     }
-  }, [classExamSessions, selectedExamId]);
+  }, [classExamSessions, selectedExamId, hasLoadedExams]);
 
   const selectedExam = useMemo(() => {
     if (!selectedExamId) return null;
-    return classExamSessions.find((exam) => (exam.examId || exam.key || exam.id) === selectedExamId) || null;
-  }, [classExamSessions, selectedExamId]);
+    const raw = classExamSessions.find((exam) => (exam.examId || exam.key || exam.id) === selectedExamId) || null;
+    if (!raw) return null;
+    return sanitizeExamAgainstOptionalConfig(raw, optionalConfig, safeClasses, groupSubjectsDocs).exam;
+  }, [classExamSessions, selectedExamId, optionalConfig, safeClasses, groupSubjectsDocs]);
 
   const currentSubjectRule = useMemo(() => {
     if (!selectedExam || !selectedExam.subjectRules) return { totalMarks: 100, passMarks: 33 };
@@ -167,9 +343,6 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const resolvedRule = useMemo(() => resolveRuleTotals(currentSubjectRule), [currentSubjectRule]);
   const hasCqMcqRule = resolvedRule.hasCqMcq;
   const hasMcqComponent = resolvedRule.hasMcq;
-
-  const normalizeValue = (value) => String(value || '').trim();
-  const normalizeKey = (value) => normalizeValue(value).toLowerCase();
 
   const getGradeForTable = (cqMarks, mcqMarks) => {
     const cqVal = String(cqMarks ?? '');
@@ -309,29 +482,36 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
       .filter(Boolean);
   }, [rawGroupOptions]);
 
-  // Resolve exam's authoritative target group
+  // Resolve exam's authoritative target group (by ID first, then name)
+  const examGroupScope = useMemo(
+    () => getExamGroupScope(selectedExam, selectedClassData),
+    [selectedExam, selectedClassData]
+  );
+
   const resolvedExamGroup = useMemo(() => {
-    if (!selectedExam) return '';
-    const rawGrp = typeof selectedExam.targetGroup === 'object' && selectedExam.targetGroup !== null
-      ? (selectedExam.targetGroup.name || selectedExam.targetGroup.id || '')
-      : String(selectedExam.targetGroup || '').trim();
-    if (!rawGrp || normalizeKey(rawGrp) === 'all') return '';
-    const matched = groupOptions.find((g) => normalizeKey(g) === normalizeKey(rawGrp));
-    return matched || rawGrp;
-  }, [selectedExam, groupOptions]);
+    if (!selectedExam || !examGroupScope.isGroupScoped) return '';
+    const resolved = resolveClassGroupEntry(selectedClassData, {
+      id: examGroupScope.groupId,
+      name: examGroupScope.groupName,
+    });
+    const targetName = resolved.name || examGroupScope.groupName || examGroupScope.groupId;
+    const matched = groupOptions.find((g) => normalizeKey(g) === normalizeKey(targetName));
+    return matched || targetName;
+  }, [selectedExam, examGroupScope, selectedClassData, groupOptions]);
 
-  const isGroupLockedByExam = Boolean(selectedExam && resolvedExamGroup);
+  const isGroupLockedByExam = Boolean(selectedExam && examGroupScope.isGroupScoped && resolvedExamGroup);
 
-  // Authoritative subject list: strictly derived from the selected exam's configured subjects
+  // Authoritative subject list: strictly derived from the selected exam's configured & valid subjects
   const subjectOptions = useMemo(() => {
     if (!selectedExam) return [];
-    const examSubjects = getExamActiveSubjects(selectedExam, [], safeClasses);
+    const examSubjects = getExamActiveSubjects(selectedExam, [], safeClasses, optionalConfig, groupSubjectsDocs);
     return sortSubjectsByOrder(examSubjects, {
       classData: selectedClassData,
       groupName: selectedSection,
       examSession: selectedExam,
+      groupSubjectsDocs,
     });
-  }, [selectedExam, safeClasses, selectedClassData, selectedSection]);
+  }, [selectedExam, safeClasses, selectedClassData, selectedSection, optionalConfig, groupSubjectsDocs]);
 
   const isSelectedSubjectOptional = useMemo(() => {
     if (!selectedExam?.optionalSnapshot?.optionalSubjectEnabled) return false;
@@ -376,12 +556,13 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
 
   useEffect(() => {
     const firstInBranch = branchFilteredClassOptions[0];
-    if (firstInBranch && selectedClass !== firstInBranch.className) {
+    if (firstInBranch && (!selectedClass || !branchFilteredClassOptions.some((cls) => cls.className === selectedClass))) {
       setSelectedClass(firstInBranch.className);
     }
   }, [selectedBranch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (safeClasses.length === 0) return;
     if (!branchFilteredClassOptions.length) {
       setSelectedClass('');
       return;
@@ -389,20 +570,56 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     if (!selectedClass || !branchFilteredClassOptions.some((cls) => cls.className === selectedClass)) {
       setSelectedClass(branchFilteredClassOptions[0].className);
     }
-  }, [branchFilteredClassOptions, selectedClass]);
+  }, [safeClasses.length, branchFilteredClassOptions, selectedClass]);
 
   useEffect(() => {
+    if (!selectedExam && !hasLoadedExams) return;
     if (!allowedSubjectOptions.length) {
-      setSelectedSubject('');
+      if (selectedExam) setSelectedSubject('');
       return;
     }
     if (!selectedSubject || !allowedSubjectOptions.includes(selectedSubject)) {
       setSelectedSubject(allowedSubjectOptions[0]);
     }
-  }, [allowedSubjectOptions, selectedSubject]);
+  }, [allowedSubjectOptions, selectedSubject, selectedExam, hasLoadedExams]);
+
+  // Persist & sync Result Entry selections to URL search params + scoped sessionStorage
+  useEffect(() => {
+    writeUiRouteState(`resultEntry_${activeSchoolId || 'default'}`, {
+      branch: selectedBranch || null,
+      cls: selectedClass || null,
+      exam: selectedExamId || null,
+      group: selectedSection || null,
+      subject: selectedSubject || null,
+    });
+    const params = new URLSearchParams(location.search);
+    const desired = {
+      reBranch: selectedBranch || null,
+      reClass: selectedClass || null,
+      reExam: selectedExamId || null,
+      reGroup: selectedSection || null,
+      reSubject: selectedSubject || null,
+    };
+    let changed = false;
+    Object.entries(desired).forEach(([k, v]) => {
+      const cur = params.get(k);
+      if (!v && cur !== null) {
+        params.delete(k);
+        changed = true;
+      } else if (v && cur !== String(v)) {
+        params.set(k, String(v));
+        changed = true;
+      }
+    });
+    if (changed) {
+      const nextSearch = params.toString() ? `?${params.toString()}` : '';
+      navigate(`${location.pathname}${nextSearch}${location.hash || ''}`, { replace: true });
+    }
+  }, [selectedBranch, selectedClass, selectedExamId, selectedSection, selectedSubject, activeSchoolId, location.pathname, location.search, location.hash, navigate]);
 
   // Synchronize Group automatically when an Exam with a specific targetGroup is selected (Scenario A)
   useEffect(() => {
+    if (!selectedClassData) return;
     if (isGroupLockedByExam && resolvedExamGroup) {
       if (normalizeKey(selectedSection) !== normalizeKey(resolvedExamGroup)) {
         setSelectedSection(resolvedExamGroup);
@@ -413,38 +630,134 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     if (!selectedSection || !allowedGroupOptions.includes(selectedSection)) {
       setSelectedSection(firstGroup);
     }
-  }, [isGroupLockedByExam, resolvedExamGroup, allowedGroupOptions, selectedSection]);
+  }, [selectedClassData, isGroupLockedByExam, resolvedExamGroup, allowedGroupOptions, selectedSection]);
+
+  const buildEligibleRoster = useMemo(() => {
+    return () => {
+      if (!selectedClassData) return [];
+
+      let baseStudents = [];
+      if (selectedExam && examGroupScope.isGroupScoped) {
+        baseStudents = getEligibleStudentsForExam(selectedExam, safeClasses);
+      } else if (groupOptions.length > 0 && selectedSection) {
+        baseStudents = (selectedClassData.students || []).filter((student) =>
+          isStudentInGroup(student, selectedSection, selectedClassData)
+        );
+      } else {
+        baseStudents = Array.isArray(selectedClassData.students) ? selectedClassData.students : [];
+      }
+
+      const applicableStudents = baseStudents.filter((student) =>
+        isStudentApplicableForSubject(selectedExam, student, selectedSubject)
+      );
+
+      return sortStudentsByRoll(applicableStudents).map((student) => ({
+        ...student,
+        _rowKey: getCanonicalStudentId(student),
+      }));
+    };
+  }, [selectedClassData, selectedExam, examGroupScope, safeClasses, groupOptions.length, selectedSection, selectedSubject]);
 
   useEffect(() => {
-    const rosterForSelection = (selectedClassData?.students || [])
-      .filter((student) => {
-        if (!selectedSection) return true;
-        const stGroup = typeof student?.group === 'object' && student.group !== null
-          ? student.group.name || student.group.id || ''
-          : String(student?.group || '');
-        return normalizeKey(stGroup) === normalizeKey(selectedSection);
-      })
-      .filter((student) => isStudentApplicableForSubject(selectedExam, student, selectedSubject))
-      .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '', isAbsent: false }));
-    const sortedRoster = sortStudentsByRoll(rosterForSelection);
-    setStudents(sortedRoster);
-    setFeedback('');
-  }, [selectedClassData, selectedSection, selectedExam, selectedSubject]);
+    const contextKey = `${selectedExamId}::${selectedClass}::${selectedSection}::${selectedSubject}`;
+    const isContextChanged = lastRosterContextRef.current !== contextKey;
+    if (isContextChanged) {
+      dirtyStudentKeysRef.current = new Set();
+      lastRosterContextRef.current = contextKey;
+      setFeedback('');
+    }
+
+    const sortedRoster = buildEligibleRoster();
+    const subjectKey = normalizeKey(selectedSubject);
+    const examResultsForSubject = (selectedExam && subjectKey)
+      ? (firestoreResults || []).filter(
+          (r) =>
+            r &&
+            normalizeKey(r.subject) === subjectKey &&
+            isResultEligibleForExam(r, selectedExam, safeClasses, sortedRoster)
+        )
+      : [];
+
+    setStudents((prevStudents) => {
+      const prevByKey = new Map((prevStudents || []).map((s) => [s._rowKey || getCanonicalStudentId(s), s]));
+
+      return sortedRoster.map((student) => {
+        const rowKey = student._rowKey;
+        if (!isContextChanged && dirtyStudentKeysRef.current.has(rowKey) && prevByKey.has(rowKey)) {
+          const existingDraft = prevByKey.get(rowKey);
+          return {
+            ...student,
+            marks: existingDraft.marks ?? '',
+            cqMarks: existingDraft.cqMarks ?? '',
+            mcqMarks: existingDraft.mcqMarks ?? '',
+            isAbsent: Boolean(existingDraft.isAbsent),
+          };
+        }
+
+        const matchedResult = examResultsForSubject.length > 0
+          ? examResultsForSubject.find((r) => Boolean(findMatchingStudent(r, [student])))
+          : null;
+
+        if (!matchedResult) {
+          return { ...student, marks: '', cqMarks: '', mcqMarks: '', isAbsent: false };
+        }
+
+        const isAbs = Boolean(matchedResult.isAbsent) ||
+          normalizeKey(matchedResult.resultStatus || matchedResult.status) === 'absent';
+
+        if (isAbs) {
+          return {
+            ...student,
+            cqMarks: '0',
+            mcqMarks: hasMcqComponent ? '0' : '',
+            marks: '0',
+            isAbsent: true,
+          };
+        }
+
+        if (hasCqMcqRule) {
+          const cqStr = matchedResult.cqMarks != null && matchedResult.cqMarks !== ''
+            ? String(matchedResult.cqMarks)
+            : (matchedResult.marks != null && matchedResult.marks !== '' ? String(matchedResult.marks) : '');
+          const mcqStr = hasMcqComponent && matchedResult.mcqMarks != null && matchedResult.mcqMarks !== ''
+            ? String(matchedResult.mcqMarks)
+            : '';
+          return {
+            ...student,
+            cqMarks: cqStr,
+            mcqMarks: mcqStr,
+            marks: '',
+            isAbsent: false,
+          };
+        }
+
+        const singleStr = matchedResult.marks != null && matchedResult.marks !== ''
+          ? String(matchedResult.marks)
+          : (matchedResult.cqMarks != null && matchedResult.cqMarks !== '' ? String(matchedResult.cqMarks) : '');
+        return {
+          ...student,
+          cqMarks: singleStr,
+          mcqMarks: '',
+          marks: singleStr,
+          isAbsent: false,
+        };
+      });
+    });
+  }, [buildEligibleRoster, firestoreResults, selectedExamId, selectedClass, selectedSection, selectedSubject, selectedExam, safeClasses, hasCqMcqRule, hasMcqComponent]);
 
   const handleExamSessionChange = (newExamId) => {
     setSelectedExamId(newExamId);
+    setSearchQuery('');
     setFeedback('');
     if (!newExamId) return;
     const nextExam = classExamSessions.find((ex) => (ex.examId || ex.key || ex.id) === newExamId);
     if (nextExam) {
-      const rawGrp = typeof nextExam.targetGroup === 'object' && nextExam.targetGroup !== null
-        ? (nextExam.targetGroup.name || nextExam.targetGroup.id || '')
-        : String(nextExam.targetGroup || '').trim();
-      if (rawGrp && normalizeKey(rawGrp) !== 'all') {
-        const matched = groupOptions.find((g) => normalizeKey(g) === normalizeKey(rawGrp)) || rawGrp;
+      const nextScope = getExamGroupScope(nextExam, selectedClassData);
+      if (nextScope.isGroupScoped) {
+        const matched = groupOptions.find((g) => normalizeKey(g) === normalizeKey(nextScope.groupName)) || nextScope.groupName;
         setSelectedSection(matched);
       }
-      const nextSubjects = getExamActiveSubjects(nextExam, [], safeClasses);
+      const nextSubjects = getExamActiveSubjects(nextExam, [], safeClasses, optionalConfig, groupSubjectsDocs);
       setSelectedSubject(nextSubjects[0] || '');
     }
   };
@@ -459,29 +772,34 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     setFeedback('');
   };
 
-  // Handlers for individual scores
-  const handleCqChange = (roll, value) => {
+  // Handlers for individual scores (keyed by canonical student row key)
+  const matchesRow = (s, targetKey) => (s._rowKey || getCanonicalStudentId(s)) === targetKey;
+
+  const handleCqChange = (rowKey, value) => {
     const maxCq = hasCqMcqRule ? Number(currentSubjectRule.cqTotal) : resolvedRule.totalMarks;
     if (!isValidDecimalMarkInput(value, maxCq)) return;
+    dirtyStudentKeysRef.current.add(rowKey);
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, marks: '', isAbsent: false } : s)
+      prev.map((s) => matchesRow(s, rowKey) ? { ...s, cqMarks: value, marks: '', isAbsent: false } : s)
     );
     setFeedback('');
   };
 
-  const handleMcqChange = (roll, value) => {
+  const handleMcqChange = (rowKey, value) => {
     const maxMcq = hasCqMcqRule && hasMcqComponent ? Number(currentSubjectRule.mcqTotal) : 0;
     if (!isValidDecimalMarkInput(value, maxMcq)) return;
+    dirtyStudentKeysRef.current.add(rowKey);
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, mcqMarks: value, marks: '', isAbsent: false } : s)
+      prev.map((s) => matchesRow(s, rowKey) ? { ...s, mcqMarks: value, marks: '', isAbsent: false } : s)
     );
     setFeedback('');
   };
 
-  const handleMarksChange = (roll, value) => {
+  const handleMarksChange = (rowKey, value) => {
     if (!isValidDecimalMarkInput(value, resolvedRule.totalMarks)) return;
+    dirtyStudentKeysRef.current.add(rowKey);
     setStudents((prev) =>
-      prev.map((s) => s.roll === roll ? { ...s, cqMarks: value, mcqMarks: '', marks: value, isAbsent: false } : s)
+      prev.map((s) => matchesRow(s, rowKey) ? { ...s, cqMarks: value, mcqMarks: '', marks: value, isAbsent: false } : s)
     );
     setFeedback('');
   };
@@ -490,7 +808,13 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const handleQuickFillMaxCQ = () => {
     const maxCq = hasCqMcqRule ? String(currentSubjectRule.cqTotal) : String(resolvedRule.totalMarks);
     setStudents((prev) =>
-      prev.map((s) => (s.cqMarks === '' ? { ...s, cqMarks: maxCq } : s))
+      prev.map((s) => {
+        if (s.cqMarks === '') {
+          dirtyStudentKeysRef.current.add(s._rowKey || getCanonicalStudentId(s));
+          return { ...s, cqMarks: maxCq };
+        }
+        return s;
+      })
     );
     setFeedback(`Filled empty CQ marks with maximum score (${maxCq}).`);
     setFeedbackType('info');
@@ -500,23 +824,31 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     if (!hasCqMcqRule || !hasMcqComponent) return;
     const maxMcq = String(currentSubjectRule.mcqTotal);
     setStudents((prev) =>
-      prev.map((s) => (s.mcqMarks === '' ? { ...s, mcqMarks: maxMcq } : s))
+      prev.map((s) => {
+        if (s.mcqMarks === '') {
+          dirtyStudentKeysRef.current.add(s._rowKey || getCanonicalStudentId(s));
+          return { ...s, mcqMarks: maxMcq };
+        }
+        return s;
+      })
     );
     setFeedback(`Filled empty MCQ marks with maximum score (${maxMcq}).`);
     setFeedbackType('info');
   };
 
-  const handleSetStudentAbsent = (roll) => {
+  const handleSetStudentAbsent = (rowKey) => {
+    dirtyStudentKeysRef.current.add(rowKey);
     setStudents((prev) =>
-      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: '0', mcqMarks: hasMcqComponent ? '0' : '', isAbsent: true } : s))
+      prev.map((s) => (matchesRow(s, rowKey) ? { ...s, cqMarks: '0', mcqMarks: hasMcqComponent ? '0' : '', isAbsent: true } : s))
     );
   };
 
-  const handleSetStudentMax = (roll) => {
+  const handleSetStudentMax = (rowKey) => {
     const maxCq = hasCqMcqRule ? String(currentSubjectRule.cqTotal) : String(resolvedRule.totalMarks);
     const maxMcq = hasCqMcqRule && hasMcqComponent ? String(currentSubjectRule.mcqTotal) : '';
+    dirtyStudentKeysRef.current.add(rowKey);
     setStudents((prev) =>
-      prev.map((s) => (s.roll === roll ? { ...s, cqMarks: maxCq, mcqMarks: maxMcq, isAbsent: false } : s))
+      prev.map((s) => (matchesRow(s, rowKey) ? { ...s, cqMarks: maxCq, mcqMarks: maxMcq, isAbsent: false } : s))
     );
   };
 
@@ -547,7 +879,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
       setFeedbackType('error');
       return;
     }
-    if (!allowedGroupOptions.includes(selectedSection)) {
+    if (allowedGroupOptions.length > 0 && !allowedGroupOptions.includes(selectedSection)) {
       setFeedback('You are not assigned to this group. Please choose your assigned group.');
       setFeedbackType('error');
       return;
@@ -559,6 +891,8 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     }
 
     const filledStudents = students.filter((student) => {
+      if (!isStudentEligibleForExam(student, selectedExam, selectedClassData)) return false;
+      if (!isStudentApplicableForSubject(selectedExam, student, selectedSubject)) return false;
       if (hasCqMcqRule) return String(student.cqMarks ?? '') !== '';
       return String(student.cqMarks ?? student.marks ?? '') !== '';
     });
@@ -587,7 +921,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
     setFeedbackType('info');
 
     try {
-      await Promise.all(filledStudents.map((student) => {
+      const savedPayloads = filledStudents.map((student) => {
         let cqMarks, mcqMarks, marks;
         if (hasCqMcqRule) {
           cqMarks  = String(student.cqMarks ?? '') !== '' ? toCleanDecimalNumber(student.cqMarks, 0) : 0;
@@ -602,10 +936,21 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
         const gradeInfo = student.isAbsent
           ? { grade: 'F', gradePoint: 0.0, status: 'Absent', remarks: 'Absent' }
           : getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, currentSubjectRule);
-        const studentId = student.id || `${selectedClass}-${selectedSection}-${student.roll}`.replace(/\s+/g, '-');
+
+        const stuGroupInfo = resolveClassGroupEntry(selectedClassData, student);
+        const effectiveGroup = examGroupScope.isGroupScoped
+          ? examGroupScope.groupName
+          : (selectedSection || stuGroupInfo.name || extractGroupIdentity(student).rawName || 'General');
+        const effectiveGroupId = examGroupScope.isGroupScoped
+          ? examGroupScope.groupId
+          : (stuGroupInfo.id || resolveClassGroupEntry(selectedClassData, effectiveGroup).id || '');
+
+        const studentId = student.id || student.studentId || `${selectedClass}-${effectiveGroup}-${student.roll}`.replace(/\s+/g, '-');
         const resultId  = buildResultDocId({ studentId, subject: selectedSubject, examId: selectedExamId });
 
-        return saveResultEntry({
+        return {
+          id: resultId,
+          resultId,
           studentId,
           studentName: student.name,
           name: student.name,
@@ -614,8 +959,9 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           profilePic: student.profilePic || '',
           roll: student.roll,
           class: selectedClass,
-          section: selectedSection,
-          group: selectedSection,
+          section: effectiveGroup,
+          group: effectiveGroup,
+          ...(effectiveGroupId ? { groupId: effectiveGroupId } : {}),
           subject: selectedSubject,
           marks,
           cqMarks,
@@ -630,8 +976,17 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           examId: selectedExamId,
           schoolId: activeSchoolId,
           key: resultId,
-        }, activeSchoolId);
-      }));
+        };
+      });
+
+      await Promise.all(savedPayloads.map((payload) => saveResultEntry(payload, activeSchoolId)));
+
+      dirtyStudentKeysRef.current = new Set();
+      setFirestoreResults((prev) => {
+        const map = new Map((prev || []).map((r) => [r?.key || r?.id || r?.resultId, r]));
+        savedPayloads.forEach((p) => map.set(p.key, p));
+        return Array.from(map.values());
+      });
 
       setFeedback(`✅ Successfully saved and published marks for ${filledStudents.length} student${filledStudents.length > 1 ? 's' : ''}!`);
       setFeedbackType('success');
@@ -666,10 +1021,14 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   };
 
   const handleReset = () => {
-    const rosterForSelection = (selectedClassData?.students || [])
-      .filter((student) => !selectedSection || student.group === selectedSection)
-      .map((student) => ({ ...student, marks: '', cqMarks: '', mcqMarks: '' }));
-    const sortedRoster = sortStudentsByRoll(rosterForSelection);
+    dirtyStudentKeysRef.current = new Set();
+    const sortedRoster = buildEligibleRoster().map((student) => ({
+      ...student,
+      marks: '',
+      cqMarks: '',
+      mcqMarks: '',
+      isAbsent: false,
+    }));
     setStudents(sortedRoster);
     setFeedback('Marks cleared.');
     setFeedbackType('info');
@@ -841,9 +1200,15 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
               title={isGroupLockedByExam ? `Group locked to "${resolvedExamGroup}" by selected exam` : undefined}
               className="re-select"
             >
-              {(isGroupLockedByExam ? [resolvedExamGroup] : allowedGroupOptions).map((group) => (
-                <option key={group} value={group}>{group}</option>
-              ))}
+              {isGroupLockedByExam ? (
+                <option value={resolvedExamGroup}>{resolvedExamGroup}</option>
+              ) : allowedGroupOptions.length > 0 ? (
+                allowedGroupOptions.map((group) => (
+                  <option key={group} value={group}>{group}</option>
+                ))
+              ) : (
+                <option value="">All Students (No Groups)</option>
+              )}
             </select>
           </div>
 
@@ -1033,9 +1398,10 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                 const isPassed = gradeDisplay !== '-' && gradeDisplay !== 'F';
                 const isComplete = hasCqMcqRule ? (hasMcqComponent ? cqVal !== '' && mcqVal !== '' : cqVal !== '') : cqVal !== '';
 
+                const rowKey = student._rowKey || getCanonicalStudentId(student);
                 return (
                   <div
-                    key={student.id || student.roll}
+                    key={rowKey}
                     className={`re-student-card ${isComplete ? (isPassed ? 're-card-passed' : 're-card-failed') : ''}`}
                   >
                     <div className="re-card-header">
@@ -1070,7 +1436,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                             inputMode="decimal"
                             step="any"
                             value={cqVal}
-                            onChange={(e) => hasCqMcqRule ? handleCqChange(student.roll, e.target.value) : handleMarksChange(student.roll, e.target.value)}
+                            onChange={(e) => hasCqMcqRule ? handleCqChange(rowKey, e.target.value) : handleMarksChange(rowKey, e.target.value)}
                             onKeyDown={(e) => handleMarksKeyDown(e, index, 'cq')}
                             disabled={effectiveReadOnly || !selectedExamId}
                             data-cq-input={index}
@@ -1082,7 +1448,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                           {!effectiveReadOnly && selectedExamId && (
                             <button
                               type="button"
-                              onClick={() => hasCqMcqRule ? handleCqChange(student.roll, String(currentSubjectRule.cqTotal)) : handleMarksChange(student.roll, String(resolvedRule.totalMarks))}
+                              onClick={() => hasCqMcqRule ? handleCqChange(rowKey, String(currentSubjectRule.cqTotal)) : handleMarksChange(rowKey, String(resolvedRule.totalMarks))}
                               className="re-input-btn-quick"
                               title="Full Marks"
                             >
@@ -1106,7 +1472,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                               inputMode="decimal"
                               step="any"
                               value={mcqVal}
-                              onChange={(e) => handleMcqChange(student.roll, e.target.value)}
+                              onChange={(e) => handleMcqChange(rowKey, e.target.value)}
                               onKeyDown={(e) => handleMarksKeyDown(e, index, 'mcq')}
                               disabled={effectiveReadOnly || !selectedExamId}
                               data-mcq-input={index}
@@ -1118,7 +1484,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                             {!effectiveReadOnly && selectedExamId && (
                               <button
                                 type="button"
-                                onClick={() => handleMcqChange(student.roll, String(currentSubjectRule.mcqTotal))}
+                                onClick={() => handleMcqChange(rowKey, String(currentSubjectRule.mcqTotal))}
                                 className="re-input-btn-quick"
                                 title="Full Marks"
                               >
@@ -1142,14 +1508,14 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                         <div className="re-card-shortcuts">
                           <button
                             type="button"
-                            onClick={() => handleSetStudentAbsent(student.roll)}
+                            onClick={() => handleSetStudentAbsent(rowKey)}
                             className="re-card-shortcut-btn"
                           >
                             Mark Absent (0)
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleSetStudentMax(student.roll)}
+                            onClick={() => handleSetStudentMax(rowKey)}
                             className="re-card-shortcut-btn highlight"
                           >
                             Full Marks
@@ -1215,8 +1581,10 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                     const cqFail = hasCqMcqRule && cqVal !== '' && Number(cqVal) < Number(currentSubjectRule.cqPass);
                     const mcqFail = hasCqMcqRule && hasMcqComponent && mcqVal !== '' && Number(mcqVal) < Number(currentSubjectRule.mcqPass);
 
+                    const rowKey = student._rowKey || getCanonicalStudentId(student);
+
                     return (
-                      <tr key={student.id || student.roll} className={index % 2 === 0 ? 're-tr-even' : 're-tr-odd'}>
+                      <tr key={rowKey} className={index % 2 === 0 ? 're-tr-even' : 're-tr-odd'}>
                         <td style={{ textAlign: 'center', fontWeight: 700, color: '#64748b' }}>
                           #{normalizeRoll(student.roll) || 'N/A'}
                         </td>
@@ -1234,7 +1602,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                                 inputMode="decimal"
                                 step="any"
                                 value={cqVal}
-                                onChange={(e) => handleCqChange(student.roll, e.target.value)}
+                                onChange={(e) => handleCqChange(rowKey, e.target.value)}
                                 onKeyDown={(e) => handleMarksKeyDown(e, index, 'cq')}
                                 disabled={effectiveReadOnly || !selectedExamId}
                                 data-cq-input={index}
@@ -1251,7 +1619,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                                   inputMode="decimal"
                                   step="any"
                                   value={mcqVal}
-                                  onChange={(e) => handleMcqChange(student.roll, e.target.value)}
+                                  onChange={(e) => handleMcqChange(rowKey, e.target.value)}
                                   onKeyDown={(e) => handleMarksKeyDown(e, index, 'mcq')}
                                   disabled={effectiveReadOnly || !selectedExamId}
                                   data-mcq-input={index}
@@ -1284,7 +1652,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                               inputMode="decimal"
                               step="any"
                               value={cqVal}
-                              onChange={(e) => handleMarksChange(student.roll, e.target.value)}
+                              onChange={(e) => handleMarksChange(rowKey, e.target.value)}
                               onKeyDown={(e) => handleMarksKeyDown(e, index, 'cq')}
                               disabled={effectiveReadOnly || !selectedExamId}
                               data-cq-input={index}
@@ -1304,7 +1672,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                           <td style={{ textAlign: 'center' }}>
                             <button
                               type="button"
-                              onClick={() => handleSetStudentMax(student.roll)}
+                              onClick={() => handleSetStudentMax(rowKey)}
                               className="re-table-quick-btn"
                               title="Set Max Marks"
                             >
@@ -1312,7 +1680,7 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleSetStudentAbsent(student.roll)}
+                              onClick={() => handleSetStudentAbsent(rowKey)}
                               className="re-table-quick-btn absent"
                               title="Set Absent (0)"
                             >

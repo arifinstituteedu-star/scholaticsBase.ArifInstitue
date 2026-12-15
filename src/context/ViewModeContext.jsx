@@ -48,8 +48,18 @@ export function ViewModeProvider({ children }) {
   const superAdmin = isSuperAdminUser(realUser);
   const canSwitch = !!(realUser && (realUser.isSuperAdmin || realUser.role === 'admin' || isAdminUser(realUser)));
 
-  // The currently active view mode — defaults to the user's own role
-  const [viewMode, setViewModeRaw] = useState(() => user?.role || 'admin');
+  // The currently active view mode — preserves URL panel on refresh when authorized, otherwise defaults to the user's own role
+  const [viewMode, setViewModeRaw] = useState(() => {
+    if (canSwitch && typeof window !== 'undefined') {
+      const path = (window.location.hash && window.location.protocol === 'file:'
+        ? window.location.hash.replace(/^#/, '')
+        : window.location.pathname
+      ).toLowerCase();
+      const matched = VIEW_MODES.find((v) => path.startsWith(`/${v.key}`));
+      if (matched) return matched.key;
+    }
+    return user?.role || 'admin';
+  });
 
   // The profile being impersonated (null = no impersonation, viewing generically)
   const [impersonatedUser, setImpersonatedUser] = useState(null);

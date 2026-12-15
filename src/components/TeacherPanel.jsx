@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+import { parseTeacherRoute, buildTeacherPath } from '../utils/routePersistence.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import schoolSilhouette from '../school_silhouette.webp';
@@ -10,6 +12,7 @@ import { getTeacherPanelData, saveTeacherPanelData, subscribeToTeacherPanelData,
 import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore, subscribeToGroupSubjects, normalizeGroupSubjectList, classifyFirebaseError } from '../api/groupSubjects.js';
 import { ensureSubjectOrderMetadata, normalizeSubjectKey } from '../utils/subjectOrder.js';
 import { normalizeRoll, findDuplicateRollStudent, sortStudentsByRoll } from '../utils/studentRoll.js';
+import { isStudentInGroup, resolveClassGroupEntry } from '../utils/examStudentFilter.js';
 import { getBranchKeyByClass, extractClassNumber, getResolvedBranches, getActiveBranchKeys, filterClassesByBranch, SCHOOL_BRANCHES, sortClasses } from '../utils/schoolResolver.js';
 import { useViewMode } from '../context/ViewModeContext.jsx';
 import { notifySchoolDataChanged } from '../utils/schoolData.js';
@@ -26,7 +29,7 @@ import AddNoticeModal from './AddNoticeModal.jsx';
 import { getNotices, canUserAccessNotice, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles, canUserPostNotice } from '../utils/noticeStorage.js';
 import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
 import GroupOptionalSubjectPanel from './GroupOptionalSubjectPanel.jsx';
-import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
+import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig, saveOptionalConfig, buildGroupContextKey } from '../api/optionalSubjects.js';
 import { StudentRosterSkeleton } from './SkeletonLoader.jsx';
 import { useDelayedLoading } from '../utils/optimisticSync.js';
 
@@ -1084,12 +1087,9 @@ function GroupRoster({ classData, classIdx, onBack, onSelectGroup, onAddGroup, o
             {groupsForView.map((groupItem, index) => {
               const groupNameStr = getGroupNameStr(groupItem);
               const selected = selectedGroups.has(groupNameStr);
-              const studentCount = (classData.students || []).filter((student) => {
-                const sGrp = typeof student.group === 'object' && student.group !== null
-                  ? (student.group.name || student.group.id)
-                  : student.group;
-                return String(sGrp || '').trim().toLowerCase() === groupNameStr.trim().toLowerCase();
-              }).length;
+              const studentCount = (classData.students || []).filter((student) =>
+                isStudentInGroup(student, groupItem, classData)
+              ).length;
 
               return (
                 <div
@@ -1240,6 +1240,7 @@ function StudentRoster({
   onAssignTeacher,
   onUpdateGroupSubjects,
   groupSubjects = [],
+  classes = [],
   onViewStudentProfile,
   isReadOnly = false,
   canModifyClass = true,
@@ -1877,6 +1878,7 @@ function StudentRoster({
         groupName={safeGroupName}
         students={students}
         compulsorySubjects={savedSubjects}
+        classes={classes}
         isReadOnly={isReadOnly || !canManage}
         actorName={actorName}
       />
@@ -3150,13 +3152,12 @@ function DetailContent({
 
         const filteredClassData = {
           ...currentClass,
-          students: (currentClass?.students || []).filter(s => {
-            const sGroup = typeof s.group === 'object' && s.group !== null ? (s.group.name || s.group.id) : s.group;
-            return String(sGroup || '') === currentGroupName;
-          })
+          students: (currentClass?.students || []).filter((s) =>
+            isStudentInGroup(s, currentGroupRaw, currentClass)
+          )
         };
         return (
-          <StudentRoster
+            <StudentRoster
             classData={filteredClassData}
             classIdx={selectedClass}
             groupName={currentGroupName}
@@ -3172,6 +3173,7 @@ function DetailContent({
               classes[selectedClass]?.groupSubjects?.[currentGroupRaw?.id] ||
               []
             }
+            classes={classes}
             onViewStudentProfile={onViewStudentProfile}
             isReadOnly={isReadOnly}
             canModifyClass={canModifyClass(selectedClass)}
@@ -3481,13 +3483,20 @@ export default function TeacherPanel() {
   const { lang, setLanguage, t } = useLanguage();
   const { showAlert } = useAlert();
   const { effectiveUser } = useViewMode();
+  const location = useLocation();
+  const navigate = useNavigate();
   const activeUser = effectiveUser || user;
   const { schoolProfile } = useSchoolProfile();
   const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || getActiveSchoolId();
-  const [activeNav, setActiveNav] = useState('home');
-  const [activeSection, setActiveSection] = useState(null);
+
+  const routeStateFromUrl = useMemo(() => parseTeacherRoute(location.pathname), [location.pathname]);
+  const [activeNav, setActiveNav] = useState(() => routeStateFromUrl.nav);
+  const [activeSection, setActiveSection] = useState(() => routeStateFromUrl.section);
   const [selectedProfileView, setSelectedProfileView] = useState(null);
-  const [selectedBranchKey, setSelectedBranchKey] = useState(null);
+  const [selectedBranchKey, setSelectedBranchKey] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('branch') || null;
+  });
   const [selectedClass, setSelectedClass] = useState(null);
   const [selectedGroup, setSelectedGroup] = useState(null);
   const [selectedRoutineClass, setSelectedRoutineClass] = useState(null);
@@ -3495,6 +3504,12 @@ export default function TeacherPanel() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [hasLoadedRemoteData, setHasLoadedRemoteData] = useState(false);
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+
+  // Keep activeNav & activeSection synchronized with browser URL (back/forward, direct route, reload)
+  useEffect(() => {
+    setActiveNav(routeStateFromUrl.nav);
+    setActiveSection(routeStateFromUrl.section);
+  }, [routeStateFromUrl.nav, routeStateFromUrl.section]);
 
   useEffect(() => {
     let active = true;
@@ -3867,10 +3882,12 @@ export default function TeacherPanel() {
       return;
     }
 
+    const resolvedGroup = resolveClassGroupEntry(targetCls, groupName);
     const addedStudentObj = {
       ...student,
       roll: finalRoll,
-      group: groupName,
+      group: resolvedGroup.name || groupName,
+      ...(resolvedGroup.id || student?.groupId ? { groupId: resolvedGroup.id || student.groupId } : {}),
       class: targetCls.className,
       className: targetCls.className,
       classId: targetCls.classId || targetCls.className,
@@ -4465,14 +4482,36 @@ export default function TeacherPanel() {
     const remainingRoutines = { ...(targetClass.routines || {}) };
     const remainingGroupTeachers = { ...(targetClass.groupTeachers || {}) };
     const remainingGroupSubjects = { ...(targetClass.groupSubjects || {}) };
+    const remainingRemovedGroupSubjects = { ...(targetClass.removedGroupSubjects || {}) };
+    const deletedGroupExclusiveSubjectsMap = new Map(); // cleanGroupKey -> Set(subjects)
 
+    // Collect all subjects still present in surviving groups so shared subjects stay active
+    const survivingSubjectsSet = new Set();
     groupNames.forEach((name) => {
       const cleanKey = String(name || '').trim();
+      const origSubs = Array.isArray(remainingGroupSubjects[cleanKey]) ? remainingGroupSubjects[cleanKey] : [];
+      deletedGroupExclusiveSubjectsMap.set(cleanKey, origSubs);
       delete remainingGroupHeadTeachers[cleanKey];
       delete remainingRoutines[cleanKey];
       delete remainingGroupTeachers[cleanKey];
       delete remainingGroupSubjects[cleanKey];
     });
+    Object.values(remainingGroupSubjects).forEach((subList) => {
+      if (Array.isArray(subList)) {
+        subList.forEach((s) => {
+          const k = normalizeSubjectKey(s);
+          if (k) survivingSubjectsSet.add(k);
+        });
+      }
+    });
+
+    // Record deleted group's subjects in removedGroupSubjects tombstones for that group
+    for (const [deletedGrpName, deletedSubs] of deletedGroupExclusiveSubjectsMap.entries()) {
+      const prevRemoved = Array.isArray(remainingRemovedGroupSubjects[deletedGrpName])
+        ? remainingRemovedGroupSubjects[deletedGrpName]
+        : [];
+      remainingRemovedGroupSubjects[deletedGrpName] = normalizeGroupSubjectList([...prevRemoved, ...deletedSubs]);
+    }
 
     const updatedClass = {
       ...targetClass,
@@ -4481,10 +4520,12 @@ export default function TeacherPanel() {
       groupHeadTeachers: remainingGroupHeadTeachers,
       groupTeachers: remainingGroupTeachers,
       groupSubjects: remainingGroupSubjects,
+      removedGroupSubjects: remainingRemovedGroupSubjects,
       routines: remainingRoutines,
     };
 
     currentClasses[classIdx] = updatedClass;
+    skipSyncRef.current = true;
     setClasses(currentClasses);
     writeStoredData(CLASSES_STORAGE_KEY, currentClasses, activeSchoolId);
 
@@ -4496,6 +4537,91 @@ export default function TeacherPanel() {
         timeSlots,
       }, activeSchoolId);
       await saveClassRecord(updatedClass, activeSchoolId);
+
+      // Clean up groupSubjects docs, exams, and optional subject config/allocations for deleted group(s)
+      const actorName = activeUser?.name || activeUser?.userId || 'Administrator';
+      const clsBranch = targetClass?.branchKey || targetClass?.branchId || targetClass?.branch || getBranchKeyByClass(targetClass?.className) || 'primary';
+      const clsKeyCandidates = Array.from(new Set([
+        targetClass?.classId,
+        targetClass?.classNum != null ? String(targetClass.classNum) : '',
+        targetClass?.className,
+        String(classIdx),
+      ].filter(Boolean)));
+
+      for (const grpName of groupNames) {
+        const cleanGrp = String(grpName || '').trim();
+        if (!cleanGrp) continue;
+        await saveGroupSubjectsToFirestore({
+          classId: targetClass?.classId || targetClass?.classNum || classIdx,
+          className: targetClass?.className || '',
+          classIdx,
+          groupName: cleanGrp,
+          subjects: [],
+        }, activeSchoolId).catch(() => {});
+
+        const grpSubs = deletedGroupExclusiveSubjectsMap.get(cleanGrp) || [];
+        const exclusiveSubs = grpSubs.filter((s) => !survivingSubjectsSet.has(normalizeSubjectKey(s)));
+        if (exclusiveSubs.length > 0 || grpSubs.length > 0) {
+          await cascadeDeleteClassGroupSubjects({
+            schoolId: activeSchoolId,
+            classData: updatedClass,
+            classIdx,
+            groupName: cleanGrp,
+            deletedSubjects: grpSubs,
+            actorName,
+          }).catch(() => {});
+        }
+      }
+
+      // Remove deleted group keys from optionalConfig (groupOptionalSubjects & studentAllocations)
+      const latestOptConfig = await loadOptionalConfig(activeSchoolId);
+      if (latestOptConfig) {
+        const nextGroupOpt = { ...(latestOptConfig.groupOptionalSubjects || {}) };
+        const nextStudentAllocs = { ...(latestOptConfig.studentAllocations || {}) };
+        const nextDeletedOpt = { ...(latestOptConfig.deletedGroupOptionalSubjects || {}) };
+        let optChanged = false;
+
+        for (const grpName of groupNames) {
+          const cleanGrp = String(grpName || '').trim();
+          if (!cleanGrp) continue;
+          for (const ck of clsKeyCandidates) {
+            const grpCtxKey = buildGroupContextKey({
+              branchKey: clsBranch,
+              classKey: ck,
+              groupName: cleanGrp,
+              sessionId: latestOptConfig.activeSession,
+            });
+            if (Array.isArray(nextGroupOpt[grpCtxKey]) && nextGroupOpt[grpCtxKey].length > 0) {
+              const prevT = Array.isArray(nextDeletedOpt[grpCtxKey]) ? nextDeletedOpt[grpCtxKey] : [];
+              nextDeletedOpt[grpCtxKey] = [
+                ...nextGroupOpt[grpCtxKey].map((o) => ({
+                  subjectId: o.subjectId,
+                  subjectName: o.subjectName,
+                  deletedAt: new Date().toISOString(),
+                  deletedBy: actorName,
+                })),
+                ...prevT,
+              ].slice(0, 100);
+              nextGroupOpt[grpCtxKey] = [];
+              optChanged = true;
+            }
+            if (nextStudentAllocs[grpCtxKey] && Object.keys(nextStudentAllocs[grpCtxKey]).length > 0) {
+              delete nextStudentAllocs[grpCtxKey];
+              optChanged = true;
+            }
+          }
+        }
+        if (optChanged) {
+          const savedOpt = {
+            ...latestOptConfig,
+            groupOptionalSubjects: nextGroupOpt,
+            studentAllocations: nextStudentAllocs,
+            deletedGroupOptionalSubjects: nextDeletedOpt,
+          };
+          await saveOptionalConfig(savedOpt, activeSchoolId);
+          setOptionalConfig(savedOpt);
+        }
+      }
     } catch (err) {
       console.error('Failed to save deleted groups to Firestore:', err);
     }
@@ -4505,24 +4631,120 @@ export default function TeacherPanel() {
   const inSection = isHome && activeSection !== null;
   const sectionMeta = menuItems.find((m) => m.id === activeSection);
 
-  const handleCardClick = (id) => { setActiveSection(id); setSelectedBranchKey(null); setSelectedClass(null); setSelectedGroup(null); };
-  const handleBack = () => { setActiveSection(null); setSelectedBranchKey(null); setSelectedClass(null); setSelectedGroup(null); };
+  // Restore Class/Group & Routine drilldowns from URL query params once classes are loaded
+  const syncTeacherDrilldownUrl = (patch) => {
+    const params = new URLSearchParams(location.search);
+    Object.entries(patch).forEach(([k, v]) => {
+      if (v === null || v === undefined || v === '') params.delete(k);
+      else params.set(k, String(v));
+    });
+    const nextSearch = params.toString() ? `?${params.toString()}` : '';
+    if (nextSearch !== location.search) {
+      navigate(`${location.pathname}${nextSearch}${location.hash || ''}`, { replace: true });
+    }
+  };
+
+  useEffect(() => {
+    if (!Array.isArray(classes) || classes.length === 0) return;
+    const params = new URLSearchParams(location.search);
+
+    if (activeSection === 'students') {
+      const qBranch = params.get('branch');
+      const qClass = params.get('class');
+      const qGroup = params.get('group');
+      if (qBranch && qBranch !== selectedBranchKey) {
+        setSelectedBranchKey(qBranch);
+      }
+      if (qClass) {
+        const cIdx = classes.findIndex(
+          (c) =>
+            String(c?.className || '').trim().toLowerCase() === qClass.trim().toLowerCase() ||
+            String(c?.classId || '').trim() === qClass.trim()
+        );
+        if (cIdx >= 0) {
+          if (selectedClass !== cIdx) setSelectedClass(cIdx);
+          if (qGroup) {
+            const grpList = Array.isArray(classes[cIdx]?.groups) ? classes[cIdx].groups : [];
+            const gIdx = grpList.findIndex((g) => {
+              const gName = typeof g === 'object' && g !== null ? (g.name || g.id || '') : String(g || '');
+              return gName.trim().toLowerCase() === qGroup.trim().toLowerCase();
+            });
+            if (gIdx >= 0 && selectedGroup !== gIdx) setSelectedGroup(gIdx);
+            else if (gIdx < 0 && hasLoadedRemoteData) syncTeacherDrilldownUrl({ group: null });
+          }
+        } else if (hasLoadedRemoteData) {
+          syncTeacherDrilldownUrl({ class: null, group: null });
+        }
+      }
+    } else if (activeSection === 'routine') {
+      const qRClass = params.get('rClass');
+      const qRGroup = params.get('rGroup');
+      if (qRClass) {
+        const cIdx = classes.findIndex(
+          (c) =>
+            String(c?.className || '').trim().toLowerCase() === qRClass.trim().toLowerCase() ||
+            String(c?.classId || '').trim() === qRClass.trim()
+        );
+        if (cIdx >= 0) {
+          if (selectedRoutineClass !== cIdx) setSelectedRoutineClass(cIdx);
+          if (qRGroup) {
+            const grpList = Array.isArray(classes[cIdx]?.groups) ? classes[cIdx].groups : [];
+            const gIdx = grpList.findIndex((g) => {
+              const gName = typeof g === 'object' && g !== null ? (g.name || g.id || '') : String(g || '');
+              return gName.trim().toLowerCase() === qRGroup.trim().toLowerCase();
+            });
+            if (gIdx >= 0 && selectedRoutineGroup !== gIdx) setSelectedRoutineGroup(gIdx);
+            else if (gIdx < 0 && hasLoadedRemoteData) syncTeacherDrilldownUrl({ rGroup: null });
+          }
+        } else if (hasLoadedRemoteData) {
+          syncTeacherDrilldownUrl({ rClass: null, rGroup: null });
+        }
+      }
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [classes, hasLoadedRemoteData, activeSection, location.search]);
+
+  const navigateToTeacherRoute = (nextNav, nextSection) => {
+    const nextPath = buildTeacherPath(nextNav, nextSection);
+    if (location.pathname !== nextPath || location.search) {
+      navigate(nextPath);
+    }
+  };
+
+  const handleCardClick = (id) => {
+    setSelectedBranchKey(null);
+    setSelectedClass(null);
+    setSelectedGroup(null);
+    navigateToTeacherRoute('home', id);
+  };
+  const handleBack = () => {
+    setSelectedBranchKey(null);
+    setSelectedClass(null);
+    setSelectedGroup(null);
+    navigateToTeacherRoute('home', null);
+  };
   const handleNavClick = (id) => {
     if (menuItems.some((m) => m.id === id)) {
       handleSidebarNav(id);
       return;
     }
-    setActiveNav(id);
-    setActiveSection(null);
     setSelectedBranchKey(null);
     setSelectedClass(null);
     setSelectedGroup(null);
+    navigateToTeacherRoute(id, null);
   };
 
   const handleSidebarNav = (id) => {
     setSelectedBranchKey(null);
-    if (id === 'home') { setActiveSection(null); setActiveNav('home'); setSelectedClass(null); setSelectedGroup(null); setSelectedRoutineClass(null); setSelectedRoutineGroup(null); }
-    else { setActiveSection(id); setActiveNav('home'); setSelectedClass(null); setSelectedGroup(null); setSelectedRoutineClass(null); setSelectedRoutineGroup(null); }
+    setSelectedClass(null);
+    setSelectedGroup(null);
+    setSelectedRoutineClass(null);
+    setSelectedRoutineGroup(null);
+    if (id === 'home') {
+      navigateToTeacherRoute('home', null);
+    } else {
+      navigateToTeacherRoute('home', id);
+    }
   };
 
   const selectedProfile = selectedProfileView || {
@@ -4905,10 +5127,21 @@ export default function TeacherPanel() {
             <DetailContent
               section={activeSection}
               selectedBranchKey={selectedBranchKey}
-              onSelectBranchKey={(key) => setSelectedBranchKey(key)}
+              onSelectBranchKey={(key) => {
+                setSelectedBranchKey(key);
+                syncTeacherDrilldownUrl({ branch: key, class: null, group: null });
+              }}
               selectedClass={selectedClass}
-              onSelectClass={(idx) => setSelectedClass(idx)}
-              onBackFromClass={() => { setSelectedClass(null); setSelectedGroup(null); }}
+              onSelectClass={(idx) => {
+                setSelectedClass(idx);
+                const clsName = classes?.[idx]?.className || '';
+                syncTeacherDrilldownUrl({ class: clsName, group: null });
+              }}
+              onBackFromClass={() => {
+                setSelectedClass(null);
+                setSelectedGroup(null);
+                syncTeacherDrilldownUrl({ class: null, group: null });
+              }}
               classes={classes}
               onAddStudent={handleAddStudent}
               onDeleteStudents={handleDeleteStudents}
@@ -4918,8 +5151,16 @@ export default function TeacherPanel() {
               onAddClass={handleAddClass}
               onDeleteClasses={handleDeleteClasses}
               selectedGroup={selectedGroup}
-              onSelectGroup={(idx) => setSelectedGroup(idx)}
-              onBackFromGroup={() => setSelectedGroup(null)}
+              onSelectGroup={(idx) => {
+                setSelectedGroup(idx);
+                const grpEntry = classes?.[selectedClass]?.groups?.[idx];
+                const grpName = typeof grpEntry === 'object' && grpEntry !== null ? (grpEntry.name || grpEntry.id || '') : String(grpEntry || '');
+                syncTeacherDrilldownUrl({ group: grpName });
+              }}
+              onBackFromGroup={() => {
+                setSelectedGroup(null);
+                syncTeacherDrilldownUrl({ group: null });
+              }}
               onAssignTeacher={handleAssignTeacher}
               onAssignGroupHeadTeacher={handleAssignGroupHeadTeacher}
               onUpdateGroupSubjects={handleUpdateGroupSubjects}
@@ -4928,14 +5169,30 @@ export default function TeacherPanel() {
               onUpdateStudent={handleUpdateStudent}
               onViewStudentProfile={(student) => {
                 setSelectedProfileView({ userId: student.id, name: student.name, role: 'student' });
-                setActiveNav('profile');
+                navigateToTeacherRoute('profile', null);
               }}
               selectedRoutineClass={selectedRoutineClass}
-              onSelectRoutineClass={(idx) => setSelectedRoutineClass(idx)}
-              onBackFromRoutineClass={() => { setSelectedRoutineClass(null); setSelectedRoutineGroup(null); }}
+              onSelectRoutineClass={(idx) => {
+                setSelectedRoutineClass(idx);
+                const clsName = classes?.[idx]?.className || '';
+                syncTeacherDrilldownUrl({ rClass: clsName, rGroup: null });
+              }}
+              onBackFromRoutineClass={() => {
+                setSelectedRoutineClass(null);
+                setSelectedRoutineGroup(null);
+                syncTeacherDrilldownUrl({ rClass: null, rGroup: null });
+              }}
               selectedRoutineGroup={selectedRoutineGroup}
-              onSelectRoutineGroup={(idx) => setSelectedRoutineGroup(idx)}
-              onBackFromRoutineGroup={() => setSelectedRoutineGroup(null)}
+              onSelectRoutineGroup={(idx) => {
+                setSelectedRoutineGroup(idx);
+                const grpEntry = classes?.[selectedRoutineClass]?.groups?.[idx];
+                const grpName = typeof grpEntry === 'object' && grpEntry !== null ? (grpEntry.name || grpEntry.id || '') : String(grpEntry || '');
+                syncTeacherDrilldownUrl({ rGroup: grpName });
+              }}
+              onBackFromRoutineGroup={() => {
+                setSelectedRoutineGroup(null);
+                syncTeacherDrilldownUrl({ rGroup: null });
+              }}
               onAddRoutine={handleAddRoutine}
               onUpdateRoutine={handleUpdateRoutine}
               onDeleteRoutine={handleDeleteRoutine}

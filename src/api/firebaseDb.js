@@ -347,8 +347,9 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
 /**
  * Save or update (merge) a document in Firebase Firestore
  */
-export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAULT') {
+export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAULT', options = {}) {
   if (!collection || !docId || data === undefined || !isFirebaseActive) return false;
+  const { merge = true } = options || {};
 
   const payloadData = {
     ...data,
@@ -366,7 +367,12 @@ export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAUL
   readCache.set(`doc:${collection}:${safeDocId}`, { data: { id: safeDocId, ...firestorePayload }, time: Date.now() });
   notifySubscribers('save', { collection, docId: safeDocId, schoolId, data: firestorePayload });
   try {
-    await fsSetDoc(fsDoc(firestoreDb, collection, safeDocId), firestorePayload, { merge: true });
+    const docRef = fsDoc(firestoreDb, collection, safeDocId);
+    if (merge === false) {
+      await fsSetDoc(docRef, firestorePayload);
+    } else {
+      await fsSetDoc(docRef, firestorePayload, { merge: true });
+    }
     reportDbSyncHealthy();
     clearPendingMutation(collection, safeDocId);
     return true;

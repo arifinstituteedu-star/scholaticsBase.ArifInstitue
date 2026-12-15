@@ -14,6 +14,13 @@ import {
 } from './optionalSubjects.js';
 import { normalizeSubjectKey, extractGroupName, findGroupMapEntry } from '../utils/subjectOrder.js';
 import { getBranchKeyByClass } from '../utils/schoolResolver.js';
+import {
+  stripSubjectsFromExam as sharedStripSubjectsFromExam,
+  sanitizeExamAgainstOptionalConfig,
+  isResultObsoleteOptionalForExam,
+} from '../utils/examSubjectSync.js';
+
+export const stripSubjectsFromExam = sharedStripSubjectsFromExam;
 
 const normalizeText = (v) => String(v || '').trim().toLowerCase();
 
@@ -98,109 +105,6 @@ const isSubjectActiveInOtherGroup = (classData, currentGroupName, subjectKey) =>
 };
 
 /**
- * Removes deleted subject keys from a single exam object (subjectRules, subjectOrder, optionalSnapshot).
- * Returns { exam, changed }.
- */
-export const stripSubjectsFromExam = (exam, deletedSubjectKeysSet, actorName = 'Administrator') => {
-  if (!exam || !deletedSubjectKeysSet || deletedSubjectKeysSet.size === 0) {
-    return { exam, changed: false };
-  }
-
-  let changed = false;
-  const nextExam = { ...exam };
-
-  if (exam.subjectRules && typeof exam.subjectRules === 'object') {
-    const nextRules = {};
-    for (const [subName, rule] of Object.entries(exam.subjectRules)) {
-      if (deletedSubjectKeysSet.has(normalizeSubjectKey(subName))) {
-        changed = true;
-      } else {
-        nextRules[subName] = rule;
-      }
-    }
-    if (changed) {
-      nextExam.subjectRules = nextRules;
-    }
-  }
-
-  if (Array.isArray(exam.subjectOrder)) {
-    const nextOrder = exam.subjectOrder.filter((subName) => !deletedSubjectKeysSet.has(normalizeSubjectKey(subName)));
-    if (nextOrder.length !== exam.subjectOrder.length) {
-      nextExam.subjectOrder = nextOrder;
-      changed = true;
-    }
-  }
-
-  if (exam.optionalSnapshot && typeof exam.optionalSnapshot === 'object') {
-    const snap = exam.optionalSnapshot;
-    const nextSnap = { ...snap };
-    let snapChanged = false;
-
-    if (Array.isArray(snap.compulsorySubjects)) {
-      const nextComp = snap.compulsorySubjects.filter((s) => !deletedSubjectKeysSet.has(normalizeSubjectKey(s)));
-      if (nextComp.length !== snap.compulsorySubjects.length) {
-        nextSnap.compulsorySubjects = nextComp;
-        snapChanged = true;
-      }
-    }
-
-    if (Array.isArray(snap.optionalSubjects)) {
-      const nextOpt = snap.optionalSubjects.filter((o) => !deletedSubjectKeysSet.has(normalizeSubjectKey(o?.subjectName || o?.name)));
-      if (nextOpt.length !== snap.optionalSubjects.length) {
-        nextSnap.optionalSubjects = nextOpt;
-        snapChanged = true;
-      }
-    }
-
-    if (snap.studentAllocations && typeof snap.studentAllocations === 'object') {
-      const nextAllocs = {};
-      for (const [stuKey, alloc] of Object.entries(snap.studentAllocations)) {
-        if (!alloc || typeof alloc !== 'object') {
-          nextAllocs[stuKey] = alloc;
-          continue;
-        }
-        const origSubs = Array.isArray(alloc.subjects) ? alloc.subjects : [];
-        const nextSubs = origSubs.filter((s) => !deletedSubjectKeysSet.has(normalizeSubjectKey(s)));
-        if (nextSubs.length !== origSubs.length) {
-          snapChanged = true;
-          nextAllocs[stuKey] = {
-            ...alloc,
-            subjects: nextSubs,
-          };
-        } else {
-          nextAllocs[stuKey] = alloc;
-        }
-      }
-      if (snapChanged) {
-        nextSnap.studentAllocations = nextAllocs;
-      }
-    }
-
-    if (snapChanged) {
-      nextExam.optionalSnapshot = nextSnap;
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    const now = new Date().toISOString();
-    nextExam.updatedAt = now;
-    nextExam.updatedBy = actorName;
-    nextExam.auditHistory = [
-      {
-        action: 'subject_cascade_removed',
-        removedSubjects: Array.from(deletedSubjectKeysSet),
-        timestamp: now,
-        updatedBy: actorName,
-      },
-      ...(Array.isArray(exam.auditHistory) ? exam.auditHistory : []),
-    ].slice(0, 50);
-  }
-
-  return { exam: nextExam, changed };
-};
-
-/**
  * Sanitizes an exam against the latest class-group subject configuration and deletion tombstones,
  * preventing deleted subjects from being resurrected when opening or saving an exam.
  */
@@ -245,9 +149,22 @@ export const sanitizeExamAgainstClassSubjects = (exam, classes = []) => {
  * Counts configured active subjects (subjectRules / subjectOrder / optionalSnapshot) plus any entered result subjects,
  * excluding removed/inactive subjects and deduplicating case-insensitively.
  */
-export const getExamActiveSubjects = (exam, resultsForExam = [], classes = []) => {
+export const getExamActiveSubjects = (
+  exam,
+  resultsForExam = [],
+  classes = [],
+  optionalConfig = null,
+  groupSubjectsDocs = []
+) => {
   if (!exam) return [];
-  const sanitized = sanitizeExamAgainstClassSubjects(exam, classes);
+  const classSanitized = sanitizeExamAgainstClassSubjects(exam, classes);
+  const sanitized = sanitizeExamAgainstOptionalConfig(
+    classSanitized,
+    optionalConfig,
+    classes,
+    groupSubjectsDocs,
+    resultsForExam
+  ).exam;
   const seen = new Set();
   const activeSubjects = [];
 
@@ -284,9 +201,15 @@ export const getExamActiveSubjects = (exam, resultsForExam = [], classes = []) =
     });
   }
 
-  // 4. Subjects present in entered student results (for legacy exams or extra entered subjects)
+  // 4. Subjects present in entered student results (for legacy exams or extra entered subjects),
+  // excluding any orphaned results for deleted optional subjects on unpublished exams
   if (Array.isArray(resultsForExam)) {
-    resultsForExam.forEach((r) => addUnique(r?.subject));
+    resultsForExam.forEach((r) => {
+      if (isResultObsoleteOptionalForExam(r, sanitized, optionalConfig, classes, groupSubjectsDocs)) {
+        return;
+      }
+      addUnique(r?.subject);
+    });
   }
 
   // 5. Legacy fallback ONLY if exam has no configured rules, no optionalSnapshot, and no results yet
@@ -438,17 +361,21 @@ export const cascadeDeleteClassGroupSubjects = async ({
     }
   }
 
-  // Batch-write updated exams to Firestore
+  // Batch-write updated exams to Firestore (full overwrite so deleted map keys are permanently removed)
   if (examsToPersist.length > 0 && isFirebaseConfigured && firestoreDb) {
     await ensureFirebaseAnonymousAuth();
-    const batch = writeBatch(firestoreDb);
-    for (const updatedExam of examsToPersist) {
-      const docId = String(updatedExam._docId || updatedExam.id || updatedExam.examId || '');
-      if (!docId) continue;
-      const { _docId, ...payload } = updatedExam;
-      batch.set(fsDoc(firestoreDb, COLLECTIONS.exams, docId), payload, { merge: true });
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < examsToPersist.length; i += BATCH_LIMIT) {
+      const slice = examsToPersist.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(firestoreDb);
+      for (const updatedExam of slice) {
+        const docId = String(updatedExam._docId || updatedExam.id || updatedExam.examId || '');
+        if (!docId) continue;
+        const { _docId, ...payload } = updatedExam;
+        batch.set(fsDoc(firestoreDb, COLLECTIONS.exams, docId), payload);
+      }
+      await batch.commit();
     }
-    await batch.commit();
     invalidateApiCache(COLLECTIONS.exams);
   }
 
@@ -564,15 +491,21 @@ export const cascadeDeleteClassGroupSubjects = async ({
     const toDelete = (remoteResults || []).filter(matchesDeletedResult);
     if (toDelete.length > 0 && isFirebaseConfigured && firestoreDb) {
       await ensureFirebaseAnonymousAuth();
-      const batch = writeBatch(firestoreDb);
-      for (const r of toDelete) {
-        const docId = String(r._docId || r.id || '');
-        if (!docId) continue;
-        batch.delete(fsDoc(firestoreDb, COLLECTIONS.results, docId));
-        deletedResults += 1;
+      const BATCH_LIMIT = 400;
+      for (let i = 0; i < toDelete.length; i += BATCH_LIMIT) {
+        const slice = toDelete.slice(i, i + BATCH_LIMIT);
+        const batch = writeBatch(firestoreDb);
+        let chunkCount = 0;
+        for (const r of slice) {
+          const docId = String(r._docId || r.id || '');
+          if (!docId) continue;
+          batch.delete(fsDoc(firestoreDb, COLLECTIONS.results, docId));
+          deletedResults += 1;
+          chunkCount += 1;
+        }
+        if (chunkCount > 0) await batch.commit();
       }
       if (deletedResults > 0) {
-        await batch.commit();
         invalidateApiCache(COLLECTIONS.results);
       }
     }

@@ -1,21 +1,22 @@
 import { useEffect } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+import { getDefaultHomeForUser } from '../utils/routePersistence.js';
 import { PortalSkeleton } from './SkeletonLoader.jsx';
 
-function RedirectNotice({ to, message }) {
+function RedirectNotice({ to, state = undefined, message, subtext = 'Redirecting you...' }) {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const timer = setTimeout(() => navigate(to, { replace: true }), 350);
+    const timer = setTimeout(() => navigate(to, { replace: true, ...(state ? { state } : {}) }), 350);
     return () => clearTimeout(timer);
-  }, [navigate, to]);
+  }, [navigate, to, state]);
 
   return (
     <div className="page-shell">
       <div className="page-shell-card">
         <p>{message}</p>
-        <small>Redirecting you to the login page...</small>
+        <small>{subtext}</small>
       </div>
     </div>
   );
@@ -23,6 +24,7 @@ function RedirectNotice({ to, message }) {
 
 export default function ProtectedRoute({ children, allowedRoles = [] }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return <PortalSkeleton message="Authenticating & verifying permissions..." />;
@@ -32,7 +34,9 @@ export default function ProtectedRoute({ children, allowedRoles = [] }) {
     return (
       <RedirectNotice
         to="/login"
+        state={{ from: location }}
         message="You must be signed in to view this page."
+        subtext="Redirecting you to the login page..."
       />
     );
   }
@@ -52,10 +56,12 @@ export default function ProtectedRoute({ children, allowedRoles = [] }) {
 
   // Standard role check
   if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(userRole)) {
+    const authorizedHome = getDefaultHomeForUser(user);
     return (
       <RedirectNotice
-        to="/login"
-        message="You must be signed in with the correct role to view this page."
+        to={authorizedHome}
+        message="You do not have permission to view this panel."
+        subtext="Redirecting you to your authorized dashboard..."
       />
     );
   }

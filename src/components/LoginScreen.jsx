@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useLocation } from 'react-router-dom';
+import { canUserAccessPath, getDefaultHomeForUser } from '../utils/routePersistence.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import useFormFields from '../hooks/useFormFields.js';
 import schoolHallway from '../school_hallway.webp';
@@ -156,19 +157,29 @@ export const findAccountInLocalSources = (userId) => {
 
 export default function LoginScreen() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { role: routeRole } = useParams();
   const { user, signIn } = useAuth();
   const { schoolProfile } = useSchoolProfile();
   const { lang, setLanguage, t } = useLanguage();
+
+  const resolvePostAuthTarget = (authUser) => {
+    const from = location.state?.from;
+    if (from?.pathname && canUserAccessPath(authUser, from.pathname)) {
+      return `${from.pathname}${from.search || ''}${from.hash || ''}`;
+    }
+    return getDefaultHomeForUser(authUser);
+  };
 
   useEffect(() => {
     if (user) {
       const validRoles = ['admin', 'teacher', 'student', 'principal'];
       const userRole = String(user?.role || '').toLowerCase();
       if (user.isSuperAdmin || validRoles.includes(userRole)) {
-        navigate(user.isSuperAdmin ? '/admin' : `/${userRole}`, { replace: true });
+        navigate(resolvePostAuthTarget(user), { replace: true });
       }
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, navigate]);
 
   const { fields, handleChange } = useFormFields({
@@ -285,7 +296,7 @@ export default function LoginScreen() {
         }
       }
 
-      const user = await signIn({
+      const loggedUser = await signIn({
         userId: fields.userId,
         password: fields.password,
         eiinNumber: fields.eiinNumber,
@@ -293,8 +304,8 @@ export default function LoginScreen() {
         accessMode,
         loginKey: fields.loginKey
       });
-      // Super admins always navigate to /admin as their home base
-      navigate(user.isSuperAdmin ? '/admin' : `/${user.role}`, { replace: true });
+      // Restore requested route if permitted, otherwise route to user's portal base
+      navigate(resolvePostAuthTarget(loggedUser), { replace: true });
     } catch (err) {
       setError(err.message || 'Incorrect username or password.');
     } finally {

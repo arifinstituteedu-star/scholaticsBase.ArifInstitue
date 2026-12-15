@@ -4,6 +4,7 @@ import { getDocs as dbGetDocs, getDoc as dbGetDoc } from '../api/firebaseDb.js';
 import { findRegisteredSchoolByEiin, registerSchoolInRegistry, getAllStudents } from '../utils/schoolData.js';
 import { useNavigate } from 'react-router-dom';
 import { useRealtimeSyncContext } from './RealtimeSyncContext.jsx';
+import { clearAllUiRouteState } from '../utils/routePersistence.js';
 
 const AuthContext = createContext(null);
 const LOCAL_USERS_KEY = 'schoolAppLocalUsers';
@@ -486,6 +487,7 @@ export function AuthProvider({ children }) {
   const signOut = () => {
     setUser(null);
     saveCurrentUser(null);
+    clearAllUiRouteState();
     navigate('/login', { replace: true });
   };
 

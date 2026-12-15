@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+import { parsePrincipalRoute, buildPrincipalPath } from '../utils/routePersistence.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { SCHOOL_BRANCHES, filterClassesByBranch, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
@@ -306,10 +308,20 @@ export default function PrincipalDashboard() {
   const { schoolProfile: rawSchoolProfile } = useSchoolProfile();
   const schoolProfile = rawSchoolProfile || { schoolName: 'ScholasticBase', logo: '', adminEmail: 'admin@scholasticbase.edu' };
 
-  const [activeSection, setActiveSection] = useState('directories');
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [activeSection, setActiveSection] = useState(() => parsePrincipalRoute(location.pathname));
   const [menuOpen, setMenuOpen] = useState(false);
-  const [selectedBranchKey, setSelectedBranchKey] = useState(null);
+  const [selectedBranchKey, setSelectedBranchKey] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('branch') || null;
+  });
   const [selectedClassIdx, setSelectedClassIdx] = useState(null);
+
+  useEffect(() => {
+    const parsed = parsePrincipalRoute(location.pathname);
+    setActiveSection(parsed);
+  }, [location.pathname]);
 
   // Real-time observers
   const [classes, setClasses] = useState([]);
@@ -696,6 +708,10 @@ export default function PrincipalDashboard() {
   }, {});
 
   const handleSectionChange = (section) => {
+    const targetPath = buildPrincipalPath(section);
+    if (location.pathname !== targetPath || location.search) {
+      navigate(targetPath);
+    }
     setActiveSection(section);
     setSelectedBranchKey(null);
     setSelectedClassIdx(null);

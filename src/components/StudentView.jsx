@@ -1,4 +1,6 @@
-import React, { useEffect, useState, Component } from 'react';
+import React, { useEffect, useState, useMemo, Component } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { parseStudentRoute, buildStudentPath } from '../utils/routePersistence.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { getResultsForStudent, subscribeToResults, subscribeToTeacherPanelData } from '../api/dataSchema.js';
 import { getLocalResults, saveLocalResults } from '../api/localPersistence.js';
@@ -1011,10 +1013,18 @@ function StudentViewContent() {
     adminEmail: 'admin@scholasticbase.edu',
   };
 
+  const location = useLocation();
+  const navigate = useNavigate();
+  const routeStudentState = useMemo(() => parseStudentRoute(location.pathname), [location.pathname]);
   const [studentProfile, setStudentProfile] = useState(null);
-  const [activeTab, setActiveTab] = useState('home');
-  const [activeSection, setActiveSection] = useState(null);
+  const [activeTab, setActiveTab] = useState(() => routeStudentState.tab);
+  const [activeSection, setActiveSection] = useState(() => routeStudentState.section);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(routeStudentState.tab);
+    setActiveSection(routeStudentState.section);
+  }, [routeStudentState.tab, routeStudentState.section]);
 
   const activeSchoolId = profile?.schoolId || 'PROGGA_DEFAULT';
   const [notices, setNotices] = useState(() =>
@@ -1157,13 +1167,22 @@ function StudentViewContent() {
 
   const isHome = activeTab === 'home';
 
+  const navigateToStudentRoute = (nextTab, nextSection) => {
+    const nextPath = buildStudentPath(nextTab, nextSection);
+    if (location.pathname !== nextPath) {
+      navigate(nextPath);
+    }
+  };
+
   const handleTabChange = (tab) => {
+    navigateToStudentRoute(tab, null);
     setActiveTab(tab);
     setActiveSection(null);
     setMenuOpen(false);
   };
 
   const handleCardClick = (id) => {
+    navigateToStudentRoute('home', id);
     setActiveTab('home');
     setActiveSection(id);
   };
@@ -1171,9 +1190,11 @@ function StudentViewContent() {
   const handleSidebarClick = (id) => {
     const isMenu = menuItems.some((m) => m.id === id);
     if (id === 'home') {
+      navigateToStudentRoute('home', null);
       setActiveTab('home');
       setActiveSection(null);
     } else if (isMenu) {
+      navigateToStudentRoute('home', id);
       setActiveTab('home');
       setActiveSection(id);
     } else {

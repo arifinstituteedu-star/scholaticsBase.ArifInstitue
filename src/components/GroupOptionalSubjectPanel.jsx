@@ -9,7 +9,12 @@ import {
   assignOptionalSubjectsToStudents,
 } from '../api/optionalSubjects.js';
 import { cleanId } from '../api/dataSchema.js';
+import {
+  inspectOptionalSubjectDeletionImpact,
+  deleteOptionalSubjectCascade,
+} from '../api/optionalSubjectCascade.js';
 import { useAlert } from '../hooks/useAlert.js';
+import useConfirm from '../hooks/useConfirm.js';
 import './GroupOptionalSubjectPanel.css';
 
 export default function GroupOptionalSubjectPanel({
@@ -22,10 +27,13 @@ export default function GroupOptionalSubjectPanel({
   groupName,
   students = [],
   compulsorySubjects = [],
+  classes = [],
   isReadOnly = false,
   actorName = 'Administrator',
 }) {
   const { showAlert } = useAlert();
+  const confirm = useConfirm();
+  const [deletingSubjectId, setDeletingSubjectId] = useState(null);
   const sessionId = config?.activeSession || DEFAULT_ACADEMIC_SESSION;
 
   const classSettings = useMemo(
@@ -222,23 +230,89 @@ export default function GroupOptionalSubjectPanel({
   };
 
   const handleRemoveOptionalSubject = async (subjectId, subjectName) => {
-    const assignedCount = stats.subjectCounts[subjectName] || 0;
-    if (assignedCount > 0) {
-      showAlert(
-        `Cannot remove "${subjectName}" while ${assignedCount} student(s) are assigned to it. Mark it Inactive or reassign students first.`,
-        'Subject In Use',
-        'warning'
-      );
-      return;
+    if (saving || deletingSubjectId || isReadOnly) return;
+    setDeletingSubjectId(subjectId);
+    try {
+      const impact = await inspectOptionalSubjectDeletionImpact({
+        schoolId,
+        config,
+        branchKey,
+        classKey,
+        className,
+        groupName,
+        subjectId,
+        subjectName,
+        classes,
+      });
+
+      const details = [
+        `Subject: ${subjectName}`,
+        `Group: ${className ? `${className} — ` : ''}${groupName} Group`,
+        `Affected Student Assignments: ${impact.affectedStudentAssignments}`,
+        `Affected Examinations: ${impact.totalExamCount} (${impact.unpublishedExamCount} active, ${impact.publishedExamCount} published)`,
+        `Historical Marks Found: ${impact.totalResultCount > 0 ? `Yes (${impact.unpublishedResultCount} active, ${impact.publishedResultCount} published)` : 'No'}`,
+      ];
+
+      const consequences = [
+        'This will permanently remove the optional subject from this group configuration and clear student optional assignments for this subject.',
+        impact.unpublishedExamCount > 0
+          ? `It will also remove "${subjectName}" from ${impact.unpublishedExamCount} active examination(s), Result Entry, Tabulation, and Marksheets.`
+          : 'Any active examinations for this group will be synchronized automatically.',
+        impact.unpublishedResultCount > 0
+          ? `An audit backup will be archived before removing ${impact.unpublishedResultCount} active/unpublished mark row(s) so no orphaned columns remain.`
+          : null,
+        impact.publishedExamCount > 0 || impact.publishedResultCount > 0
+          ? 'Published examination snapshots and published historical marks will remain preserved.'
+          : null,
+        'Other groups and classes will not be affected.',
+      ].filter(Boolean);
+
+      const confirmed = await confirm({
+        title: `Delete Optional Subject "${subjectName}"?`,
+        message: `${details.join('\n')}\n\n${consequences.join(' ')}`,
+        confirmText: 'Yes, Delete Permanently',
+        cancelText: 'Cancel',
+      });
+
+      if (!confirmed) return;
+
+      setSaving(true);
+      const result = await deleteOptionalSubjectCascade({
+        schoolId,
+        config,
+        branchKey,
+        classKey,
+        className,
+        groupName,
+        subjectId,
+        subjectName,
+        actorName,
+        deleteUnpublishedMarks: true,
+        classes,
+      });
+
+      onConfigUpdated?.(result.nextConfig);
+      if (filterSubject && filterSubject.toLowerCase() === String(subjectName || '').trim().toLowerCase()) {
+        setFilterSubject('all');
+      }
+      if (bulkSubject && bulkSubject.toLowerCase() === String(subjectName || '').trim().toLowerCase()) {
+        setBulkSubject('');
+      }
+
+      const summaryParts = [
+        `Removed "${subjectName}" from ${groupName}.`,
+        result.cleanedAssignmentCount > 0 ? `Cleared ${result.cleanedAssignmentCount} student assignment(s).` : null,
+        result.updatedExamCount > 0 ? `Updated ${result.updatedExamCount} active exam(s).` : null,
+        result.deletedResultCount > 0 ? `Archived & cleaned ${result.deletedResultCount} active mark row(s).` : null,
+      ].filter(Boolean);
+
+      showAlert(summaryParts.join(' '), 'Optional Subject Deleted', 'success');
+    } catch (err) {
+      showAlert(err?.message || `Could not delete optional subject "${subjectName}".`, 'Deletion Failed', 'error');
+    } finally {
+      setDeletingSubjectId(null);
+      setSaving(false);
     }
-    const nextList = optionalSubjects.filter((s) => s.subjectId !== subjectId);
-    const nextConfig = await saveGroupOptionalSubjects(
-      config,
-      { branchKey, classKey, groupName, sessionId },
-      nextList,
-      schoolId
-    );
-    onConfigUpdated?.(nextConfig);
   };
 
   const handleSingleStudentAssign = async (student, nextSubjectNames) => {
@@ -584,18 +658,19 @@ export default function GroupOptionalSubjectPanel({
                         <button
                           type="button"
                           onClick={() => handleRemoveOptionalSubject(opt.subjectId, opt.subjectName)}
+                          disabled={saving || deletingSubjectId === opt.subjectId}
                           aria-label={`Remove ${opt.subjectName}`}
                           style={{
                             border: 'none',
                             background: 'transparent',
-                            color: '#94a3b8',
-                            cursor: 'pointer',
+                            color: deletingSubjectId === opt.subjectId ? '#ef4444' : '#94a3b8',
+                            cursor: saving || deletingSubjectId === opt.subjectId ? 'wait' : 'pointer',
                             fontWeight: 800,
                             fontSize: 14,
                             padding: '2px 4px',
                           }}
                         >
-                          ✕
+                          {deletingSubjectId === opt.subjectId ? '…' : '✕'}
                         </button>
                       </>
                     ) : (

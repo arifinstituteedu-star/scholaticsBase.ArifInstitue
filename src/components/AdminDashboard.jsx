@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { parseAdminRoute, buildAdminPath } from '../utils/routePersistence.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
@@ -20,6 +21,7 @@ import SectionErrorBoundary from './SectionErrorBoundary.jsx';
 import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
 import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
 import { normalizeRoll, findDuplicateRollStudent, sortStudentsByRoll } from '../utils/studentRoll.js';
+import { resolveClassGroupEntry } from '../utils/examStudentFilter.js';
 
 /* ──────────────────────────────────────────
    SVG Icons
@@ -508,14 +510,50 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
     subject: '',
     date: '',
     targetClass: classNames[0] || 'Class One',
+    targetGroup: 'All',
     time: '',
   });
 
+  const selectedClassObj = useMemo(
+    () => (Array.isArray(classes) ? classes : []).find((c) => c?.className === form.targetClass) || null,
+    [classes, form.targetClass]
+  );
+
+  const availableGroups = useMemo(() => {
+    if (!selectedClassObj) return [];
+    const seen = new Set();
+    const list = [];
+    const addGrp = (g) => {
+      const resolved = resolveClassGroupEntry(selectedClassObj, g);
+      const name = resolved.name || '';
+      if (!name || seen.has(name.toLowerCase())) return;
+      seen.add(name.toLowerCase());
+      list.push({ id: resolved.id || '', name });
+    };
+    (selectedClassObj.groups || []).forEach(addGrp);
+    if (selectedClassObj.groupSubjects) {
+      Object.keys(selectedClassObj.groupSubjects).forEach(addGrp);
+    }
+    return list;
+  }, [selectedClassObj]);
+
   useEffect(() => {
     if (classNames.length > 0 && !classNames.includes(form.targetClass)) {
-      setForm((prev) => ({ ...prev, targetClass: classNames[0] }));
+      setForm((prev) => ({ ...prev, targetClass: classNames[0], targetGroup: 'All' }));
     }
   }, [classNames, form.targetClass]);
+
+  useEffect(() => {
+    if (availableGroups.length === 0 && form.targetGroup !== 'General') {
+      setForm((prev) => ({ ...prev, targetGroup: 'General' }));
+    } else if (
+      availableGroups.length > 0 &&
+      form.targetGroup !== 'All' &&
+      !availableGroups.some((g) => g.name.toLowerCase() === String(form.targetGroup || '').toLowerCase())
+    ) {
+      setForm((prev) => ({ ...prev, targetGroup: 'All' }));
+    }
+  }, [availableGroups, form.targetGroup]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -529,7 +567,12 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
         .replace(/-+/g, '-')
         .replace(/^-+|-+$/g, '');
     const branchKey = getBranchKeyByClass(form.targetClass) || 'secondary';
-    const examId = `${slug(examName)}-${branchKey}-${slug(form.targetClass)}`;
+    const resolvedGroup = availableGroups.length > 0
+      ? (form.targetGroup === 'All' ? { id: '', name: 'All' } : resolveClassGroupEntry(selectedClassObj, form.targetGroup))
+      : { id: '', name: 'General' };
+    const effectiveGroupName = resolvedGroup.name || 'All';
+    const groupSlug = effectiveGroupName && effectiveGroupName !== 'All' ? `-${slug(effectiveGroupName)}` : '';
+    const examId = `${slug(examName)}-${branchKey}-${slug(form.targetClass)}${groupSlug}`;
     const subjectName = form.subject.trim();
     const subjectRules = subjectName
       ? { [subjectName]: { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true } }
@@ -542,7 +585,9 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
       name: examName,
       branchKey,
       targetClass: form.targetClass,
-      targetGroup: 'All',
+      ...(selectedClassObj?.classId ? { targetClassId: selectedClassObj.classId } : {}),
+      targetGroup: effectiveGroupName,
+      ...(resolvedGroup.id ? { targetGroupId: resolvedGroup.id } : {}),
       subjectRules,
       ...(form.date ? { date: form.date } : {}),
       ...(form.time ? { time: form.time.trim() } : {}),
@@ -582,6 +627,17 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
                 ))}
               </select>
             </div>
+            {availableGroups.length > 0 && (
+              <div className="tp-form-group tp-form-full">
+                <label className="tp-form-label">Target Group</label>
+                <select className="tp-form-input" value={form.targetGroup} onChange={e => setForm({ ...form, targetGroup: e.target.value })}>
+                  <option value="All">All Groups (Combined)</option>
+                  {availableGroups.map(grp => (
+                    <option key={grp.id || grp.name} value={grp.name}>{grp.name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
           <div className="tp-modal-footer">
             <button type="button" className="tp-modal-cancel-btn" onClick={onClose}>Cancel</button>
@@ -599,6 +655,7 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
    Main Component
    ────────────────────────────────────────── */
 export default function AdminDashboard() {
+  const location = useLocation();
   const navigate = useNavigate();
   const confirm = useConfirm();
   const { user, signOut, createUser, deleteUser } = useAuth();
@@ -608,8 +665,12 @@ export default function AdminDashboard() {
   const { schoolProfile: rawSchoolProfile, setSchoolProfile, resetSchoolProfile } = useSchoolProfile();
   const { lang, setLanguage, t } = useLanguage();
   const schoolProfile = rawSchoolProfile || { schoolName: 'ScholasticBase', logo: '', adminEmail: 'admin@scholasticbase.edu' };
-  const [activeTab, setActiveTab] = useState('overview'); // overview, accounts, teachers, students, exams, notices, fees, profile
+  const [activeTab, setActiveTab] = useState(() => parseAdminRoute(location.pathname)); // overview, accounts, teachers, students, exams, notices, fees, profile
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(parseAdminRoute(location.pathname));
+  }, [location.pathname]);
 
   // User Accounts forms
   const [accountForm, setAccountForm] = useState({ userId: '', name: '', password: '', role: 'student', classTeacherKey: '', classTeacherClassIdxList: [] });
@@ -1210,6 +1271,10 @@ export default function AdminDashboard() {
   }, [classes, activeSchoolId]);
 
   const handleTabClick = (tab) => {
+    const targetPath = buildAdminPath(tab);
+    if (location.pathname !== targetPath || location.search) {
+      navigate(targetPath);
+    }
     setActiveTab(tab);
     setMenuOpen(false);
     setDeleteMode(false);

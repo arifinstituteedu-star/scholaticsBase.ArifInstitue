@@ -101,10 +101,10 @@ export const ensureFirebaseAuth = async () => {
   return ensureFirebaseAnonymousAuth();
 };
 
-export const saveDocument = async (docRef, data) => {
+export const saveDocument = async (docRef, data, options = {}) => {
   if (!docRef) return false;
   const { collection, docId, schoolId } = docRef;
-  return dbSaveDoc(collection, docId, data, schoolId || 'PROGGA_DEFAULT');
+  return dbSaveDoc(collection, docId, data, schoolId || 'PROGGA_DEFAULT', options);
 };
 
 export const deleteDocument = async (docRef) => {
@@ -191,7 +191,9 @@ export const getTeacherPanelData = async (schoolId) => {
     timeSlots: data.timeSlots || [
       "৯:০০-৯:৫০", "৯:৫০-১০:৩৫", "১০:৩৫-১১:২০",
       "১১:২০-১২:০৫", "১২:০৫-১২:৫০", "১:৩০-২:১০", "২:১০-২:৫০"
-    ]
+    ],
+    examSessions: data.examSessions || [],
+    storedResults: data.storedResults || [],
   } : null;
 };
 
@@ -380,9 +382,16 @@ export const saveResultEntry = async (result, schoolId) => {
         throw new Error(`Invalid class "${result.class}" for exam "${examDoc.name || result.examId}".`);
       }
       const examGroup = norm(examDoc.targetGroup);
+      const examGroupId = norm(examDoc.targetGroupId);
       const resGroup = norm(result.group || result.section);
-      if (examGroup && examGroup !== 'all' && resGroup && examGroup !== resGroup) {
-        throw new Error(`Invalid group "${result.group || result.section}" for exam "${examDoc.name || result.examId}" (expected "${examDoc.targetGroup}").`);
+      const resGroupId = norm(result.groupId);
+      const isExamGroupScoped = Boolean(examGroupId || (examGroup && examGroup !== 'all' && examGroup !== 'general'));
+      if (isExamGroupScoped && (resGroup || resGroupId)) {
+        const idMatch = Boolean(examGroupId && resGroupId && examGroupId === resGroupId);
+        const nameMatch = Boolean(examGroup && resGroup && examGroup === resGroup);
+        if (!idMatch && !nameMatch) {
+          throw new Error(`Invalid group "${result.group || result.section || result.groupId}" for exam "${examDoc.name || result.examId}" (expected "${examDoc.targetGroup}").`);
+        }
       }
       const allowedSet = new Set();
       if (examDoc.subjectRules && typeof examDoc.subjectRules === 'object') {
@@ -439,7 +448,8 @@ export const saveExamSession = async (examSession, schoolId) => {
   const resolvedSchoolId = schoolId || examSession.schoolId;
   return saveDocument(
     withSchoolRef(refs.exam(examId), resolvedSchoolId),
-    withWriteMetadata({ ...examSession, id: examId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) })
+    withWriteMetadata({ ...examSession, id: examId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) }),
+    { merge: false }
   );
 };
 
