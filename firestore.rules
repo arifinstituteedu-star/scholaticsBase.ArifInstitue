@@ -75,9 +75,25 @@ service cloud.firestore {
       allow delete: if isSignedIn();
     }
 
+    match /examParticipants/{participantId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && isValidMap()
+        && request.resource.data.examId is string
+        && request.resource.data.examId.size() > 0
+        && request.resource.data.studentId is string
+        && request.resource.data.studentId.size() > 0;
+      allow delete: if isSignedIn();
+    }
+
     match /results/{resultId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn() && isValidMap();
+      allow create, update: if isSignedIn()
+        && isValidMap()
+        && request.resource.data.examId is string
+        && request.resource.data.examId.size() > 0
+        && request.resource.data.studentId is string
+        && request.resource.data.studentId.size() > 0;
       allow delete: if isSignedIn();
     }
 

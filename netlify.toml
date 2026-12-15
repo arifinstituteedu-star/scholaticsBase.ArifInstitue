@@ -28,12 +28,7 @@
     # Control referrer information
     Referrer-Policy = "strict-origin-when-cross-origin"
 
-# ─── Cache Control for Entry HTML & Static Assets ─────────────────────────────
-[[headers]]
-  for = "/index.html"
-  [headers.values]
-    Cache-Control = "no-cache, no-store, must-revalidate"
-
+# ─── Cache Static Assets ──────────────────────────────────────────────────────
 [[headers]]
   for = "/assets/*"
   [headers.values]
