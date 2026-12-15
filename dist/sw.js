@@ -13,12 +13,10 @@
  * Now: navigation requests bypass SW entirely → Vercel serves index.html → React Router loads ✓
  */
 
-const CACHE_NAME = 'scholasticbase-assets-v2';
+const CACHE_NAME = 'scholasticbase-assets-v3';
 
-// Static assets to pre-cache on install
+// Static assets to pre-cache on install (never cache index.html so reloads always load the newest shell)
 const PRECACHE_ASSETS = [
-  '/',
-  '/index.html',
   '/manifest.json',
   '/manifest.webmanifest',
   '/appicon.png',
@@ -52,11 +50,10 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
 
-  // ✅ CRITICAL SPA FIX:
   // Never intercept HTML navigation requests (page load, refresh, direct URL).
-  // Let them fall through to the network → Vercel rewrites them to index.html.
-  // This is the #1 cause of SPA 404-on-refresh bugs with service workers.
-  if (request.mode === 'navigate') {
+  // Let them fall through to the network -> server rewrites them to index.html.
+  const acceptHeader = request.headers.get('accept') || '';
+  if (request.mode === 'navigate' || acceptHeader.includes('text/html')) {
     return; // Do NOT call event.respondWith() — network handles it
   }
 
