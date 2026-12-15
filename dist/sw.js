@@ -14,8 +14,12 @@
  */
 
 const CACHE_NAME = 'scholasticbase-assets-v3';
+const IS_LOCALHOST =
+  self.location.hostname === 'localhost' ||
+  self.location.hostname === '127.0.0.1' ||
+  self.location.hostname === '[::1]';
 
-// Static assets to pre-cache on install (never cache index.html so reloads always load the newest shell)
+// Static non-HTML assets to pre-cache on install in production
 const PRECACHE_ASSETS = [
   '/manifest.json',
   '/manifest.webmanifest',
@@ -24,6 +28,10 @@ const PRECACHE_ASSETS = [
 
 // ─── Install ──────────────────────────────────────────────────────────────────
 self.addEventListener('install', (event) => {
+  if (IS_LOCALHOST) {
+    self.skipWaiting();
+    return;
+  }
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS))
   );
@@ -33,6 +41,15 @@ self.addEventListener('install', (event) => {
 
 // ─── Activate ─────────────────────────────────────────────────────────────────
 self.addEventListener('activate', (event) => {
+  if (IS_LOCALHOST) {
+    event.waitUntil(
+      caches.keys()
+        .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+        .then(() => self.registration.unregister())
+        .then(() => self.clients.claim())
+    );
+    return;
+  }
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
@@ -48,12 +65,14 @@ self.addEventListener('activate', (event) => {
 
 // ─── Fetch ────────────────────────────────────────────────────────────────────
 self.addEventListener('fetch', (event) => {
+  if (IS_LOCALHOST) return;
   const { request } = event;
 
+  // ✅ CRITICAL SPA FIX:
   // Never intercept HTML navigation requests (page load, refresh, direct URL).
-  // Let them fall through to the network -> server rewrites them to index.html.
-  const acceptHeader = request.headers.get('accept') || '';
-  if (request.mode === 'navigate' || acceptHeader.includes('text/html')) {
+  // Let them fall through to the network → Vercel rewrites them to index.html.
+  // This is the #1 cause of SPA 404-on-refresh bugs with service workers.
+  if (request.mode === 'navigate') {
     return; // Do NOT call event.respondWith() — network handles it
   }
 
