@@ -665,12 +665,8 @@ export default function AdminDashboard() {
   const { schoolProfile: rawSchoolProfile, setSchoolProfile, resetSchoolProfile } = useSchoolProfile();
   const { lang, setLanguage, t } = useLanguage();
   const schoolProfile = rawSchoolProfile || { schoolName: 'ScholasticBase', logo: '', adminEmail: 'admin@scholasticbase.edu' };
-  const [activeTab, setActiveTab] = useState(() => parseAdminRoute(location.pathname)); // overview, accounts, teachers, students, exams, notices, fees, profile
+  const activeTab = useMemo(() => parseAdminRoute(location.pathname), [location.pathname]); // overview, accounts, teachers, students, exams, notices, fees, profile
   const [menuOpen, setMenuOpen] = useState(false);
-
-  useEffect(() => {
-    setActiveTab(parseAdminRoute(location.pathname));
-  }, [location.pathname]);
 
   // User Accounts forms
   const [accountForm, setAccountForm] = useState({ userId: '', name: '', password: '', role: 'student', classTeacherKey: '', classTeacherClassIdxList: [] });
@@ -1275,7 +1271,6 @@ export default function AdminDashboard() {
     if (location.pathname !== targetPath || location.search) {
       navigate(targetPath);
     }
-    setActiveTab(tab);
     setMenuOpen(false);
     setDeleteMode(false);
     setSelectedIds(new Set());

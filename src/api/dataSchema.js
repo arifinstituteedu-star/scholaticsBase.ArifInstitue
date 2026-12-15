@@ -2,16 +2,20 @@ import {
   getDoc as dbGetDoc,
   getDocFresh as dbGetDocFresh,
   getDocs as dbGetDocs,
+  queryDocs as dbQueryDocs,
   saveDoc as dbSaveDoc,
   deleteDoc as dbDeleteDoc,
   subscribeToDoc as dbSubscribeToDoc,
-  subscribeToCollection as dbSubscribeToCollection
+  subscribeToCollection as dbSubscribeToCollection,
+  subscribeToQuery as dbSubscribeToQuery,
 } from './firebaseDb.js';
 import { ensureFirebaseAnonymousAuth } from './firebaseClient.js';
 import { getBranchKeyByClass } from '../utils/schoolResolver.js';
 
 export const subscribeToDoc = dbSubscribeToDoc;
 export const subscribeToCollection = dbSubscribeToCollection;
+export const subscribeToQuery = dbSubscribeToQuery;
+export const queryDocs = dbQueryDocs;
 
 export const COLLECTIONS = {
   users: 'users',
@@ -508,6 +512,30 @@ export const subscribeToResults = (onNext, onError, schoolId) => {
     },
     onError,
     1500,
+    schoolId
+  );
+};
+
+export const subscribeToExamResults = (examId, onNext, onError, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return () => {};
+  return dbSubscribeToQuery(
+    COLLECTIONS.results,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    (results) => {
+      if (typeof onNext === 'function') onNext(createQuerySnapAdapter(results));
+    },
+    onError,
+    schoolId
+  );
+};
+
+export const queryResultsByExam = async (examId, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return [];
+  return dbQueryDocs(
+    COLLECTIONS.results,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
     schoolId
   );
 };

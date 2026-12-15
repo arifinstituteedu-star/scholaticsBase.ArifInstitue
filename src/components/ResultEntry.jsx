@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { readUiRouteState, writeUiRouteState } from '../utils/routePersistence.js';
-import { buildResultDocId, getStoredResultsFromLocal, saveResultEntry, subscribeToExams, subscribeToResults } from '../api/dataSchema.js';
+import { buildResultDocId, getStoredResultsFromLocal, saveResultEntry, subscribeToExams, subscribeToExamResults } from '../api/dataSchema.js';
+import { startPerfTimer } from '../utils/perfDiagnostics.js';
+import { TableSkeleton } from './SkeletonLoader.jsx';
 import { getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { getSchoolNameByClass, getBranchKeyByClass, SCHOOL_BRANCHES, filterClassesByBranch, sortClasses, getClassSortIndex, getActiveBranchKeys } from '../utils/schoolResolver.js';
 import useTranslation from '../hooks/useTranslation.js';
@@ -68,11 +70,22 @@ const saveStoredExamSessions = (sessions, schoolId) => {
   }
 };
 
-const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeacherAssignments = [], readOnly = false }) => {
+const ResultEntry = ({
+  classes = [],
+  currentTeacherProfile = null,
+  currentTeacherAssignments = [],
+  readOnly = false,
+  isLoadingClasses = false,
+  classLoadError = null,
+  onRetryLoad = null,
+  sharedOptionalConfig = null,
+  sharedGroupSubjectsDocs = null,
+}) => {
   const safeClasses = Array.isArray(classes) ? classes : [];
   const classOptions = useMemo(() => sortClasses(safeClasses.filter((cls) => cls?.className)), [safeClasses]);
   const confirm = useConfirm();
   const { t } = useTranslation();
+  const perfReadyLoggedRef = useRef(false);
 
   const schoolProfileCtx = useSchoolProfile() || {};
   const schoolProfile = schoolProfileCtx.schoolProfile || schoolProfileCtx.defaultSchoolProfile || {};
@@ -120,9 +133,16 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSchoolId]);
 
-  const [selectedBranch, setSelectedBranch] = useState(() =>
-    BRANCH_ORDER.includes(initialPersistedRe.branch) ? initialPersistedRe.branch : defaultBranch
-  );
+  const initialBranchFromRe = useMemo(() => {
+    if (BRANCH_ORDER.includes(initialPersistedRe.branch)) return initialPersistedRe.branch;
+    if (initialPersistedRe.cls) {
+      const inferred = getBranchKeyByClass(initialPersistedRe.cls);
+      if (BRANCH_ORDER.includes(inferred)) return inferred;
+    }
+    return defaultBranch;
+  }, [initialPersistedRe.branch, initialPersistedRe.cls, defaultBranch]);
+
+  const [selectedBranch, setSelectedBranch] = useState(initialBranchFromRe);
   const [selectedClass, setSelectedClass] = useState(() => initialPersistedRe.cls || '');
   const [selectedSection, setSelectedSection] = useState(() => initialPersistedRe.group || '');
   const [selectedSubject, setSelectedSubject] = useState(() => initialPersistedRe.subject || '');
@@ -135,8 +155,11 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   const [hasLoadedExams, setHasLoadedExams] = useState(() => getStoredExamSessions(activeSchoolId).length > 0);
   const [selectedExamId, setSelectedExamId] = useState(() => initialPersistedRe.exam || '');
   const [firestoreResults, setFirestoreResults] = useState(() => getStoredResultsFromLocal(activeSchoolId));
-  const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
-  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
+  const [resultsLoading, setResultsLoading] = useState(false);
+  const [localOptionalConfig, setLocalOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
+  const [localGroupSubjectsDocs, setLocalGroupSubjectsDocs] = useState([]);
+  const optionalConfig = sharedOptionalConfig !== null ? sharedOptionalConfig : localOptionalConfig;
+  const groupSubjectsDocs = sharedGroupSubjectsDocs !== null ? sharedGroupSubjectsDocs : localGroupSubjectsDocs;
   const [viewLayout, setViewLayout] = useState('auto'); // 'auto' | 'cards' | 'table'
   const dirtyStudentKeysRef = useRef(new Set());
   const lastRosterContextRef = useRef('');
@@ -152,13 +175,22 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   }, [groupSubjectsDocs]);
 
   useEffect(() => {
+    if (classOptions.length > 0 && !perfReadyLoggedRef.current) {
+      perfReadyLoggedRef.current = true;
+      const timer = startPerfTimer('ResultEntry.classesReady');
+      timer({ docCount: classOptions.length });
+    }
+  }, [classOptions.length]);
+
+  useEffect(() => {
+    if (sharedGroupSubjectsDocs !== null) return undefined;
     let active = true;
     loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
-      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+      if (active && Array.isArray(docs)) setLocalGroupSubjectsDocs(docs);
     });
     const unsub = subscribeToGroupSubjects(
       (docs) => {
-        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+        if (active && Array.isArray(docs)) setLocalGroupSubjectsDocs(docs);
       },
       () => {},
       activeSchoolId
@@ -167,20 +199,21 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
       active = false;
       unsub?.();
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, sharedGroupSubjectsDocs]);
 
-  // Subscribe to Optional Subject config updates for real-time synchronization
+  // Subscribe to Optional Subject config updates ONLY when not already provided by parent
   useEffect(() => {
+    if (sharedOptionalConfig !== null) return undefined;
     let active = true;
     loadOptionalConfig(activeSchoolId).then((cfg) => {
-      if (active && cfg) setOptionalConfig(cfg);
+      if (active && cfg) setLocalOptionalConfig(cfg);
     });
     const unsubOpt = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
-      if (active && cfg) setOptionalConfig(cfg);
+      if (active && cfg) setLocalOptionalConfig(cfg);
     });
     const onCfgUpdate = (e) => {
       if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
-        setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
+        setLocalOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
       }
     };
     window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
@@ -189,17 +222,36 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
       unsubOpt?.();
       window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, sharedOptionalConfig]);
 
-  // Subscribe to saved results so existing marks are loaded for eligible students
+  // Targeted single-exam Results listener (queries ONLY where examId == selectedExamId instead of entire collection!)
   useEffect(() => {
     const initialLocal = getStoredResultsFromLocal(activeSchoolId);
     if (initialLocal.length > 0) {
       setFirestoreResults(initialLocal);
     }
 
-    const unsubscribe = subscribeToResults(
+    const handleCustomResultsUpdate = (e) => {
+      if (e?.detail?.schoolId && e.detail.schoolId !== activeSchoolId) return;
+      const updatedLocal = Array.isArray(e?.detail?.results)
+        ? e.detail.results
+        : getStoredResultsFromLocal(activeSchoolId);
+      setFirestoreResults(updatedLocal);
+    };
+    window.addEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
+
+    if (!selectedExamId) {
+      setResultsLoading(false);
+      return () => {
+        window.removeEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
+      };
+    }
+
+    setResultsLoading(true);
+    const unsubscribe = subscribeToExamResults(
+      selectedExamId,
       (snapshot) => {
+        setResultsLoading(false);
         if (!snapshot || !snapshot.docs) return;
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
@@ -219,26 +271,18 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
         setFirestoreResults(Array.from(map.values()));
       },
       () => {
+        setResultsLoading(false);
         const localDocs = getStoredResultsFromLocal(activeSchoolId);
         if (localDocs.length > 0) setFirestoreResults(localDocs);
       },
       activeSchoolId
     );
 
-    const handleCustomResultsUpdate = (e) => {
-      if (e?.detail?.schoolId && e.detail.schoolId !== activeSchoolId) return;
-      const updatedLocal = Array.isArray(e?.detail?.results)
-        ? e.detail.results
-        : getStoredResultsFromLocal(activeSchoolId);
-      setFirestoreResults(updatedLocal);
-    };
-    window.addEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
-
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
       window.removeEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, selectedExamId]);
 
   // Subscribe to Exam Sessions
   useEffect(() => {
@@ -585,6 +629,10 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
 
   // Persist & sync Result Entry selections to URL search params + scoped sessionStorage
   useEffect(() => {
+    const cleanPath = String(location.pathname || '').replace(/\/+$/, '') || '/';
+    const isResultEntryRoute = cleanPath === '/' || /\/result[-_]?entry$/i.test(cleanPath);
+    if (!isResultEntryRoute) return;
+
     writeUiRouteState(`resultEntry_${activeSchoolId || 'default'}`, {
       branch: selectedBranch || null,
       cls: selectedClass || null,
@@ -678,6 +726,17 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
         )
       : [];
 
+    // Pre-index results by canonical studentId and roll::name for O(1) lookup per student
+    const resultsByStudentId = new Map();
+    const resultsByRoll = new Map();
+    for (let i = 0; i < examResultsForSubject.length; i += 1) {
+      const r = examResultsForSubject[i];
+      const rid = String(r.studentId || '').trim();
+      if (rid && !resultsByStudentId.has(rid)) resultsByStudentId.set(rid, r);
+      const rRoll = normalizeRoll(r.roll);
+      if (rRoll && !resultsByRoll.has(rRoll)) resultsByRoll.set(rRoll, r);
+    }
+
     setStudents((prevStudents) => {
       const prevByKey = new Map((prevStudents || []).map((s) => [s._rowKey || getCanonicalStudentId(s), s]));
 
@@ -694,9 +753,17 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
           };
         }
 
-        const matchedResult = examResultsForSubject.length > 0
-          ? examResultsForSubject.find((r) => Boolean(findMatchingStudent(r, [student])))
-          : null;
+        const sid = String(student.id || student.studentId || '').trim();
+        let matchedResult = (sid && resultsByStudentId.get(sid)) || null;
+        if (!matchedResult) {
+          const sRoll = normalizeRoll(student.roll);
+          const candidate = sRoll ? resultsByRoll.get(sRoll) : null;
+          if (candidate && findMatchingStudent(candidate, [student])) {
+            matchedResult = candidate;
+          } else if (examResultsForSubject.length > 0 && examResultsForSubject.length <= 200) {
+            matchedResult = examResultsForSubject.find((r) => Boolean(findMatchingStudent(r, [student]))) || null;
+          }
+        }
 
         if (!matchedResult) {
           return { ...student, marks: '', cqMarks: '', mcqMarks: '', isAbsent: false };
@@ -1062,6 +1129,65 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
   );
 
   if (classOptions.length === 0) {
+    if (classLoadError) {
+      return (
+        <div className="re-page-container">
+          <div className="re-card">
+            <div className="re-header">
+              <div>
+                <p className="re-meta">Result Entry</p>
+                <h2 className="re-title">
+                  {classLoadError.isPermissionError ? 'Permission Denied' : 'Unable to Load Class Data'}
+                </h2>
+              </div>
+              {typeof onRetryLoad === 'function' && (
+                <button
+                  type="button"
+                  onClick={onRetryLoad}
+                  style={{
+                    background: '#2563eb',
+                    color: '#ffffff',
+                    border: 'none',
+                    borderRadius: '10px',
+                    padding: '9px 18px',
+                    fontWeight: 700,
+                    fontSize: 13,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Retry Connection
+                </button>
+              )}
+            </div>
+            <p className="re-feedback re-feedback-error">
+              {classLoadError.isPermissionError
+                ? 'You do not have permission to access class configuration in Firebase Firestore.'
+                : (classLoadError.message || 'Could not reach Firebase Firestore. Please check your connection and try again.')}
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (isLoadingClasses) {
+      return (
+        <div className="re-page-container">
+          <div className="re-card">
+            <div className="re-header">
+              <div>
+                <p className="re-meta">Result Entry</p>
+                <h2 className="re-title">Loading Class, Group &amp; Exam Data...</h2>
+              </div>
+            </div>
+            <p className="re-feedback re-feedback-info" style={{ marginBottom: 16 }}>
+              Fetching school classes, groups, subjects, and examinations from Firebase...
+            </p>
+            <TableSkeleton rows={6} cols={5} />
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="re-page-container">
         <div className="re-card">
@@ -1070,6 +1196,24 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
               <p className="re-meta">Result Entry</p>
               <h2 className="re-title">No Class Data Available</h2>
             </div>
+            {typeof onRetryLoad === 'function' && (
+              <button
+                type="button"
+                onClick={onRetryLoad}
+                style={{
+                  background: '#2563eb',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '10px',
+                  padding: '8px 16px',
+                  fontWeight: 700,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Refresh Data
+              </button>
+            )}
           </div>
           <p className="re-feedback re-feedback-info">Please add class data first or refresh the page.</p>
         </div>
@@ -1107,6 +1251,11 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
                 <span className="re-institution-chip">
                   <span>{SCHOOL_BRANCHES[getBranchKeyByClass(selectedClassData.className)]?.emoji || '🏛️'}</span>
                   <span>{getSchoolNameByClass(selectedClassData.className)}</span>
+                </span>
+              )}
+              {resultsLoading && (
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#2563eb', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '2px 8px', borderRadius: 999 }}>
+                  Syncing exam marks...
                 </span>
               )}
             </div>

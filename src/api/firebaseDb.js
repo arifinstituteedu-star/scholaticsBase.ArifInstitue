@@ -17,7 +17,11 @@ import {
   setDoc as fsSetDoc,
   deleteDoc as fsDeleteDoc,
   onSnapshot as fsOnSnapshot,
+  query as fsQuery,
+  where as fsWhere,
+  limit as fsLimit,
 } from 'firebase/firestore';
+import { startPerfTimer } from '../utils/perfDiagnostics.js';
 import {
   ref as storageRef,
   uploadBytes as storageUploadBytes,
@@ -90,8 +94,18 @@ if (typeof window !== 'undefined') {
 
 const inFlightRequests = new Map();
 const readCache = new Map();
-const CACHE_TTL_MS = 5000;
+const CACHE_TTL_MS = 30000;
 const pendingLocalMutations = new Map(); // `${collection}:${docId}` -> { type, timestamp, data }
+
+const computeCollectionFingerprint = (docsArray) => {
+  if (!Array.isArray(docsArray) || docsArray.length === 0) return '0';
+  let fp = `${docsArray.length}:`;
+  for (let i = 0; i < docsArray.length; i += 1) {
+    const d = docsArray[i];
+    fp += `${d?.id || d?._docId || i}|${d?.updatedAt || ''};`;
+  }
+  return fp;
+};
 
 export function markPendingMutation(collection, docId, type = 'save', data = null) {
   if (!collection || !docId) return;
@@ -218,9 +232,11 @@ function reportDbSyncHealthy() {
 export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !docId || !isFirebaseActive) return null;
   const cacheKey = `doc:${collection}:${docId}`;
+  const endTimer = startPerfTimer(`getDoc(${collection}/${docId})`);
 
   const cached = readCache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    endTimer({ docCount: cached.data ? 1 : 0, cacheHit: true });
     return cached.data;
   }
 
@@ -247,10 +263,13 @@ export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
       if (snap.exists()) {
         const docData = { id: snap.id, ...snap.data() };
         readCache.set(cacheKey, { data: docData, time: Date.now() });
+        endTimer({ docCount: 1 });
         return docData;
       }
+      endTimer({ docCount: 0 });
       return null;
     } catch (err) {
+      endTimer({ failed: true });
       reportDbSyncError(err, `getDoc(${collection}/${docId})`);
       console.warn(`[Firebase Firestore getDoc warning (${collection}/${docId})]:`, err);
       return null;
@@ -300,9 +319,11 @@ export async function getDocFresh(collection, docId) {
 export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !isFirebaseActive) return [];
   const cacheKey = `docs:${collection}:${schoolId}`;
+  const endTimer = startPerfTimer(`getDocs(${collection})`);
 
   const cached = readCache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    endTimer({ docCount: cached.data.length, cacheHit: true });
     return cached.data;
   }
 
@@ -330,11 +351,74 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
         .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
         .filter((item) => matchesSchoolScope(collection, item, schoolId));
       readCache.set(cacheKey, { data: list, time: Date.now() });
+      endTimer({ docCount: list.length });
       return list;
     } catch (err) {
+      endTimer({ failed: true });
       reportDbSyncError(err, `getDocs(${collection})`);
       console.warn(`[Firebase Firestore getDocs warning (${collection})]:`, err);
       return [];
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightRequests.set(cacheKey, fetchPromise);
+  return fetchPromise;
+}
+
+const buildFirestoreQueryRef = (collection, filters = [], limitCount = null) => {
+  const baseRef = fsCollection(firestoreDb, collection);
+  const constraints = [];
+  if (Array.isArray(filters)) {
+    for (const f of filters) {
+      if (f && f.field && f.op && f.value !== undefined) {
+        constraints.push(fsWhere(f.field, f.op, f.value));
+      }
+    }
+  }
+  if (Number.isFinite(Number(limitCount)) && Number(limitCount) > 0) {
+    constraints.push(fsLimit(Number(limitCount)));
+  }
+  return constraints.length > 0 ? fsQuery(baseRef, ...constraints) : baseRef;
+};
+
+/**
+ * Execute a targeted Firestore query with where()/limit() constraints and shared cache.
+ */
+export async function queryDocs(collection, filters = [], schoolId = 'PROGGA_DEFAULT', options = {}) {
+  if (!collection || !isFirebaseActive) return [];
+  const { limitCount = null } = options || {};
+  const filterKey = JSON.stringify(filters || []);
+  const cacheKey = `docs:${collection}:${schoolId}:${filterKey}:${limitCount || 'all'}`;
+  const endTimer = startPerfTimer(`queryDocs(${collection}, ${filterKey})`);
+
+  const cached = readCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    endTimer({ docCount: cached.data.length, cacheHit: true });
+    return cached.data;
+  }
+
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey);
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      await ensureFirebaseAnonymousAuth();
+      const qRef = buildFirestoreQueryRef(collection, filters, limitCount);
+      const snap = await fsGetDocs(qRef);
+      reportDbSyncHealthy();
+      const list = snap.docs
+        .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
+        .filter((item) => matchesSchoolScope(collection, item, schoolId));
+      readCache.set(cacheKey, { data: list, time: Date.now() });
+      endTimer({ docCount: list.length });
+      return list;
+    } catch (err) {
+      endTimer({ failed: true });
+      reportDbSyncError(err, `queryDocs(${collection})`);
+      throw err;
     } finally {
       inFlightRequests.delete(cacheKey);
     }
@@ -488,6 +572,9 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
               return;
             }
             const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
+            if (data) {
+              readCache.set(`doc:${collection}:${safeDocId}`, { data, time: Date.now() });
+            }
             const serialized = JSON.stringify(data);
             if (serialized !== lastDataSerialized) {
               lastDataSerialized = serialized;
@@ -516,15 +603,26 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
 /**
  * Subscribe to a Firestore collection in Realtime via onSnapshot
  */
-export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
+export function subscribeToQuery(collection, filters = [], onNext, onError, schoolId = 'PROGGA_DEFAULT', options = {}) {
+  const { limitCount = null } = options || {};
   let isSubscribed = true;
-  let lastDocsSerialized = null;
+  let lastDocsFingerprint = null;
   const currentDocsMap = new Map();
+  const endFirstSnapTimer = startPerfTimer(`subscribeToQuery(${collection})`);
+  let firstSnapDone = false;
+
+  const matchesFilterValues = (item) => {
+    if (!item || !Array.isArray(filters) || filters.length === 0) return true;
+    return filters.every((f) => {
+      if (!f || !f.field || f.op !== '==') return true;
+      return item[f.field] === f.value;
+    });
+  };
 
   const emitIfChanged = (docsArray) => {
-    const serialized = JSON.stringify(docsArray);
-    if (serialized !== lastDocsSerialized) {
-      lastDocsSerialized = serialized;
+    const fp = computeCollectionFingerprint(docsArray);
+    if (fp !== lastDocsFingerprint) {
+      lastDocsFingerprint = fp;
       if (onNext) onNext(docsArray);
     }
   };
@@ -536,7 +634,7 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
 
     if (type === 'save' && payload.data) {
       const item = { id: docId, _docId: docId, ...payload.data };
-      if (matchesSchoolScope(collection, item, schoolId)) {
+      if (matchesSchoolScope(collection, item, schoolId) && matchesFilterValues(item)) {
         currentDocsMap.set(docId, item);
         emitIfChanged(Array.from(currentDocsMap.values()));
       }
@@ -562,8 +660,9 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
     .finally(() => {
       if (!isSubscribed) return;
       try {
+        const qRef = buildFirestoreQueryRef(collection, filters, limitCount);
         unsubFirestore = fsOnSnapshot(
-          fsCollection(firestoreDb, collection),
+          qRef,
           (snap) => {
             if (!isSubscribed) return;
             if (!snap.metadata?.fromCache) {
@@ -573,7 +672,6 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
             snap.docs.forEach((d) => {
               const item = { id: d.id, _docId: d.id, ...d.data() };
               if (matchesSchoolScope(collection, item, schoolId)) {
-                // Reconcile against active in-flight local mutations to prevent stale snapshot flicker
                 const pending = pendingLocalMutations.get(`${collection}:${d.id}`);
                 if (pending && Date.now() - pending.timestamp < 5000) {
                   if (pending.type === 'delete') return;
@@ -586,12 +684,11 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
               }
             });
 
-            // Also include any optimistically added items not yet echoed by server
             pendingLocalMutations.forEach((pending, key) => {
               if (key.startsWith(`${collection}:`) && Date.now() - pending.timestamp < 5000) {
                 const docId = key.slice(collection.length + 1);
                 if (pending.type === 'save' && pending.data && !nextMap.has(docId)) {
-                  if (matchesSchoolScope(collection, pending.data, schoolId)) {
+                  if (matchesSchoolScope(collection, pending.data, schoolId) && matchesFilterValues(pending.data)) {
                     nextMap.set(docId, pending.data);
                   }
                 }
@@ -600,10 +697,22 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
 
             currentDocsMap.clear();
             nextMap.forEach((v, k) => currentDocsMap.set(k, v));
-            emitIfChanged(Array.from(currentDocsMap.values()));
+            const list = Array.from(currentDocsMap.values());
+            if (!firstSnapDone) {
+              firstSnapDone = true;
+              endFirstSnapTimer({ docCount: list.length });
+            }
+            if (!filters || filters.length === 0) {
+              readCache.set(`docs:${collection}:${schoolId}`, { data: list, time: Date.now() });
+            }
+            emitIfChanged(list);
           },
           (err) => {
-            reportDbSyncError(err, `subscribeToCollection(${collection})`);
+            if (!firstSnapDone) {
+              firstSnapDone = true;
+              endFirstSnapTimer({ failed: true });
+            }
+            reportDbSyncError(err, `subscribeToQuery(${collection})`);
             if (isSubscribed && onError) onError(err);
           }
         );
@@ -619,4 +728,8 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
       unsubFirestore();
     } catch {}
   };
+}
+
+export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
+  return subscribeToQuery(collection, [], onNext, onError, schoolId);
 }

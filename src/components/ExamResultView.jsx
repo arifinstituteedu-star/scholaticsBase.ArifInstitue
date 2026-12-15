@@ -294,29 +294,34 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Read initial non-sensitive filter & exam state from URL search params (falling back to scoped sessionStorage)
-  const initialPersistedExamUi = useMemo(() => {
+  const initialPaperSize = useMemo(() => {
     const params = new URLSearchParams(location.search);
     const saved = readUiRouteState(`examView_${activeSchoolId || 'default'}`);
-    return {
-      examId: params.get('exam') || saved.examId || '',
-      cls: params.get('cls') || saved.cls || '',
-      grp: params.get('grp') || saved.grp || '',
-      sub: params.get('sub') || saved.sub || '',
-      roll: params.get('roll') || saved.roll || '',
-      stu: params.get('stu') || saved.stu || '',
-      paper: params.get('paper') || saved.paper || 'a4',
-    };
-  // Only compute initial restored state once per school mount
+    return (params.get('paper') || saved.paper) === 'a3' ? 'a3' : 'a4';
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSchoolId]);
 
-  // Search & Filter States
-  const [searchClass, setSearchClass] = useState(() => initialPersistedExamUi.cls || '');
-  const [searchRoll, setSearchRoll] = useState(() => initialPersistedExamUi.roll || '');
-  const [searchGroup, setSearchGroup] = useState(() => initialPersistedExamUi.grp || '');
-  const [searchSubject, setSearchSubject] = useState(() => initialPersistedExamUi.sub || '');
-  const [selectedStudentKey, setSelectedStudentKey] = useState(() => initialPersistedExamUi.stu || null);
+  // Search & Filter States (initialized from current URL query params ONLY when ?exam= is in the URL)
+  const [searchClass, setSearchClass] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('exam') ? (p.get('cls') || '') : '';
+  });
+  const [searchRoll, setSearchRoll] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('exam') ? (p.get('roll') || '') : '';
+  });
+  const [searchGroup, setSearchGroup] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('exam') ? (p.get('grp') || '') : '';
+  });
+  const [searchSubject, setSearchSubject] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('exam') ? (p.get('sub') || '') : '';
+  });
+  const [selectedStudentKey, setSelectedStudentKey] = useState(() => {
+    const p = new URLSearchParams(location.search);
+    return p.get('exam') ? (p.get('stu') || null) : null;
+  });
   const [showEntryForm, setShowEntryForm] = useState(!readOnly && defaultToEntry);
   const [editingResultKey, setEditingResultKey] = useState(null);
   const [editingResultSource, setEditingResultSource] = useState(null);
@@ -394,10 +399,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const [selectedExamSession, setSelectedExamSession] = useState(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
-  const [tabulationPaperSize, setTabulationPaperSize] = useState(() =>
-    initialPersistedExamUi.paper === 'a3' ? 'a3' : 'a4'
-  ); // 'a4' | 'a3'
-  const restoredExamAppliedRef = useRef(false);
+  const [tabulationPaperSize, setTabulationPaperSize] = useState(initialPaperSize); // 'a4' | 'a3'
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
   const [hasLoadedOptionalConfig, setHasLoadedOptionalConfig] = useState(() => {
     const local = readOptionalConfigLocal(activeSchoolId);
@@ -629,7 +631,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         ((selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key) === targetExamId &&
           (!examClass || selectedExamSession?.targetClass === examClass))
       ) {
-        setSelectedExamSession(null);
+        handleBackToDirectory({ replace: true });
       }
     }
   };
@@ -879,64 +881,162 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   }, [activeSchoolId, deletedExamKeys]);
 
 
-  // Restore & validate selectedExamSession after examSessions load (never keep deleted/invalid exam IDs)
+  const prevSyncedUrlExamIdRef = useRef(new URLSearchParams(location.search).get('exam') || '');
+
+  const buildExamDetailSearch = useCallback((exam, overrides = {}) => {
+    const examId = String(exam?.examId || exam?.id || exam?.key || '');
+    const clsObj = findClassForExam(exam, safeClasses);
+    const scope = getExamGroupScope(exam, clsObj);
+    const params = new URLSearchParams(location.search);
+    if (examId) params.set('exam', examId);
+    else params.delete('exam');
+
+    const clsVal = overrides.cls !== undefined ? overrides.cls : (exam?.targetClass || '');
+    if (clsVal) params.set('cls', clsVal);
+    else params.delete('cls');
+
+    const grpVal = overrides.grp !== undefined ? overrides.grp : (scope.isGroupScoped ? scope.groupName : '');
+    if (grpVal) params.set('grp', grpVal);
+    else params.delete('grp');
+
+    ['sub', 'roll', 'stu'].forEach((k) => {
+      if (overrides[k]) params.set(k, overrides[k]);
+      else params.delete(k);
+    });
+
+    if (tabulationPaperSize === 'a3') params.set('paper', 'a3');
+    else params.delete('paper');
+
+    return params.toString() ? `?${params.toString()}` : '';
+  }, [safeClasses, location.search, tabulationPaperSize]);
+
+  const openExamInView = useCallback((exam, { replace = false } = {}) => {
+    if (!exam) return;
+    const examId = String(exam.examId || exam.id || exam.key || '');
+    const clsObj = findClassForExam(exam, safeClasses);
+    const scope = getExamGroupScope(exam, clsObj);
+    const nextCls = exam.targetClass || '';
+    const nextGrp = scope.isGroupScoped ? scope.groupName : '';
+
+    prevSyncedUrlExamIdRef.current = examId;
+    setSelectedExamSession(exam);
+    setSelectedStudentKey(null);
+    setSearchClass(nextCls);
+    setSearchGroup(nextGrp);
+    setSearchSubject('');
+    setSearchRoll('');
+
+    const nextSearch = buildExamDetailSearch(exam, { cls: nextCls, grp: nextGrp });
+    const targetUrl = `${location.pathname}${nextSearch}${location.hash || ''}`;
+    if (`${location.pathname}${location.search}${location.hash || ''}` !== targetUrl) {
+      navigate(targetUrl, { replace });
+    }
+  }, [safeClasses, buildExamDetailSearch, location.pathname, location.search, location.hash, navigate]);
+
+  const handleBackToDirectory = useCallback(({ replace = false } = {}) => {
+    prevSyncedUrlExamIdRef.current = '';
+    setSelectedExamSession(null);
+    setSelectedStudentKey(null);
+    setSearchClass('');
+    setSearchGroup('');
+    setSearchSubject('');
+    setSearchRoll('');
+    setShowEntryForm(false);
+    setEditingResultKey(null);
+
+    writeUiRouteState(`examView_${activeSchoolId || 'default'}`, {
+      examId: null,
+      cls: null,
+      grp: null,
+      sub: null,
+      roll: null,
+      stu: null,
+      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
+    });
+
+    const params = new URLSearchParams(location.search);
+    ['exam', 'cls', 'grp', 'sub', 'roll', 'stu'].forEach((k) => params.delete(k));
+    const nextSearch = params.toString() ? `?${params.toString()}` : '';
+    const targetUrl = `${location.pathname}${nextSearch}${location.hash || ''}`;
+    if (`${location.pathname}${location.search}${location.hash || ''}` !== targetUrl) {
+      navigate(targetUrl, { replace });
+    }
+  }, [activeSchoolId, tabulationPaperSize, location.pathname, location.search, location.hash, navigate]);
+
+  // URL -> State synchronization (URL ?exam= is the single source of truth for open vs directory view)
   useEffect(() => {
-    const targetId = initialPersistedExamUi.examId;
-    if (!targetId) {
-      restoredExamAppliedRef.current = true;
+    const params = new URLSearchParams(location.search);
+    const urlExamId = params.get('exam') || '';
+    const currentSelectedId = selectedExamSession
+      ? String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '')
+      : '';
+
+    if (!urlExamId) {
+      prevSyncedUrlExamIdRef.current = '';
+      if (selectedExamSession !== null) {
+        setSelectedExamSession(null);
+        setSelectedStudentKey(null);
+        setSearchClass('');
+        setSearchGroup('');
+        setSearchSubject('');
+        setSearchRoll('');
+        setShowEntryForm(false);
+      }
       return;
     }
-    if (selectedExamSession) {
-      restoredExamAppliedRef.current = true;
-      return;
-    }
+
     if (!Array.isArray(examSessions) || examSessions.length === 0) {
       return;
     }
-    const matched = examSessions.find(
-      (ex) => String(ex?.examId || ex?.id || ex?.key || '') === String(targetId)
-    );
-    if (matched) {
-      setSelectedExamSession(matched);
-      restoredExamAppliedRef.current = true;
-    } else if (hasLoadedExamsRemote) {
-      restoredExamAppliedRef.current = true;
-      writeUiRouteState(`examView_${activeSchoolId || 'default'}`, { examId: null, stu: null });
-      const params = new URLSearchParams(location.search);
-      if (params.has('exam') || params.has('stu')) {
-        params.delete('exam');
-        params.delete('stu');
-        const nextSearch = params.toString() ? `?${params.toString()}` : '';
-        navigate(`${location.pathname}${nextSearch}${location.hash || ''}`, { replace: true });
-      }
-    }
-  }, [initialPersistedExamUi.examId, examSessions, hasLoadedExamsRemote, selectedExamSession, activeSchoolId, location.pathname, location.search, location.hash, navigate]);
 
-  // Synchronize active exam, filters, student view & paper size to URL query params + sessionStorage
-  useEffect(() => {
-    if (!restoredExamAppliedRef.current && initialPersistedExamUi.examId && !selectedExamSession) {
-      return;
+    const matched = examSessions.find(
+      (ex) => String(ex?.examId || ex?.id || ex?.key || '') === String(urlExamId)
+    );
+
+    if (matched) {
+      const switchedFromUrl = prevSyncedUrlExamIdRef.current !== urlExamId;
+      if (currentSelectedId !== urlExamId || switchedFromUrl) {
+        prevSyncedUrlExamIdRef.current = urlExamId;
+        const clsObj = findClassForExam(matched, safeClasses);
+        const scope = getExamGroupScope(matched, clsObj);
+        setSelectedExamSession(matched);
+        setSearchClass(params.get('cls') || matched.targetClass || '');
+        setSearchGroup(params.get('grp') || (scope.isGroupScoped ? scope.groupName : ''));
+        setSearchSubject(params.get('sub') || '');
+        setSearchRoll(params.get('roll') || '');
+        setSelectedStudentKey(params.get('stu') || null);
+      }
+    } else if (hasLoadedExamsRemote) {
+      handleBackToDirectory({ replace: true });
     }
-    const activeExamId = selectedExamSession
+  }, [location.search, examSessions, hasLoadedExamsRemote, selectedExamSession, safeClasses, handleBackToDirectory]);
+
+  // State -> URL filter sync ONLY when on an exam results route and URL ?exam= matches selectedExamSession
+  useEffect(() => {
+    const cleanPath = String(location.pathname || '').replace(/\/+$/, '') || '/';
+    const isExamResultsRoute = cleanPath === '/' || /\/(results|exam|exam-results|transcripts)$/i.test(cleanPath);
+    if (!isExamResultsRoute) return;
+
+    writeUiRouteState(`examView_${activeSchoolId || 'default'}`, {
+      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
+    });
+
+    const params = new URLSearchParams(location.search);
+    const urlExamId = params.get('exam') || '';
+    const currentSelectedId = selectedExamSession
       ? String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '')
       : '';
-    writeUiRouteState(`examView_${activeSchoolId || 'default'}`, {
-      examId: activeExamId || null,
+
+    if (!currentSelectedId || urlExamId !== currentSelectedId) {
+      return;
+    }
+
+    const desired = {
       cls: searchClass || null,
       grp: searchGroup || null,
       sub: searchSubject || null,
       roll: searchRoll || null,
       stu: selectedStudentKey || null,
-      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
-    });
-    const params = new URLSearchParams(location.search);
-    const desired = {
-      exam: activeExamId || null,
-      cls: activeExamId ? (searchClass || null) : null,
-      grp: activeExamId ? (searchGroup || null) : null,
-      sub: activeExamId ? (searchSubject || null) : null,
-      roll: activeExamId ? (searchRoll || null) : null,
-      stu: activeExamId ? (selectedStudentKey || null) : null,
       paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
     };
     let changed = false;
@@ -954,7 +1054,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       const nextSearch = params.toString() ? `?${params.toString()}` : '';
       navigate(`${location.pathname}${nextSearch}${location.hash || ''}`, { replace: true });
     }
-  }, [selectedExamSession, searchClass, searchGroup, searchSubject, searchRoll, selectedStudentKey, tabulationPaperSize, activeSchoolId, initialPersistedExamUi.examId, location.pathname, location.search, location.hash, navigate]);
+  }, [selectedExamSession, searchClass, searchGroup, searchSubject, searchRoll, selectedStudentKey, tabulationPaperSize, activeSchoolId, location.pathname, location.search, location.hash, navigate]);
 
   const selectedExamClassObj = useMemo(
     () => findClassForExam(selectedExamSession, safeClasses),
@@ -966,35 +1066,16 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     [selectedExamSession, selectedExamClassObj]
   );
 
-  // Preset search class/group and entry form class/group when selecting exam session (without clobbering initial URL restore)
-  const prevExamIdForPresetRef = useRef(initialPersistedExamUi.examId || '');
+  // Sync Quick Entry default form metadata when toggling entry form inside an open exam
   useEffect(() => {
-    if (!restoredExamAppliedRef.current && initialPersistedExamUi.examId && !selectedExamSession) {
-      return;
+    if (selectedExamSession && showEntryForm && !editingResultKey) {
+      setEntryMeta(prev => ({
+        ...prev,
+        class: selectedExamSession.targetClass || prev.class,
+        group: selectedExamGroupScope.isGroupScoped ? selectedExamGroupScope.groupName : prev.group,
+      }));
     }
-    if (selectedExamSession) {
-      const curId = String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '');
-      const switchedExam = prevExamIdForPresetRef.current !== curId;
-      prevExamIdForPresetRef.current = curId;
-      setSearchClass(selectedExamSession.targetClass || '');
-      if (selectedExamGroupScope.isGroupScoped) {
-        setSearchGroup(selectedExamGroupScope.groupName);
-      } else if (switchedExam) {
-        setSearchGroup('');
-      }
-      if (showEntryForm && !editingResultKey) {
-        setEntryMeta(prev => ({
-          ...prev,
-          class: selectedExamSession.targetClass || prev.class,
-          group: selectedExamGroupScope.isGroupScoped ? selectedExamGroupScope.groupName : prev.group,
-        }));
-      }
-    } else {
-      prevExamIdForPresetRef.current = '';
-      setSearchClass('');
-      setSearchGroup('');
-    }
-  }, [selectedExamSession, selectedExamGroupScope, showEntryForm, editingResultKey, initialPersistedExamUi.examId]);
+  }, [selectedExamSession, selectedExamGroupScope, showEntryForm, editingResultKey]);
 
   useEffect(() => {
     if (readOnly) {
@@ -5052,7 +5133,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               }
               return next;
             });
-            setSelectedExamSession(finalExam);
+            openExamInView(finalExam, { replace: true });
             showAlert('Exam Session configured successfully!', 'Success', 'success');
           } else {
             if (selectedExamSession && (selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key) === resolvedId) {
@@ -5114,7 +5195,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       return next;
     });
 
-    setSelectedExamSession(newExam);
+    openExamInView(newExam);
     showAlert(`Standard exam configuration "${examName}" created for ${targetClass}!`, 'Exam Configured', 'success');
   };
 
@@ -5392,7 +5473,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                         return (
                           <div
                             key={`${exam.examId}-${exam.targetClass}-${groupScope.displayLabel || 'all'}`}
-                            onClick={() => setSelectedExamSession(exam)}
+                            onClick={() => openExamInView(exam)}
                             className="erv-exam-card"
                           >
                             <div>
@@ -5888,7 +5969,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 className="erv-btn-primary mark-sheet-no-print"
                 onClick={() => {
                   if (!selectedExamSession && examsWithResults.length > 0) {
-                    setSelectedExamSession(examsWithResults[0]);
+                    openExamInView(examsWithResults[0]);
                   }
                   setShowEntryForm(true);
                 }}
@@ -5929,10 +6010,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedExamSession(null);
-                  setSelectedStudentKey(null);
-                }}
+                onClick={() => handleBackToDirectory()}
                 style={{
                   background: '#1d4ed8',
                   color: '#ffffff',

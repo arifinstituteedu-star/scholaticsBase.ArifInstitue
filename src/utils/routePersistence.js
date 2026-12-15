@@ -31,8 +31,8 @@ const TEACHER_SLUG_TO_STATE = {
   routine: { nav: 'home', section: 'routine' },
   notice: { nav: 'notice', section: null },
   notices: { nav: 'notice', section: null },
-  fees: { nav: 'fee', section: null },
-  fee: { nav: 'fee', section: null },
+  fees: { nav: 'home', section: 'fees' },
+  fee: { nav: 'home', section: 'fees' },
   profile: { nav: 'profile', section: null },
 };
 
@@ -42,6 +42,8 @@ const TEACHER_SECTION_TO_SLUG = {
   exam: 'results',
   'result-entry': 'result-entry',
   routine: 'class-routine',
+  fees: 'fees',
+  notice: 'notice',
 };
 
 export function parseTeacherRoute(pathname) {
@@ -50,8 +52,8 @@ export function parseTeacherRoute(pathname) {
 }
 
 export function buildTeacherPath(nav = 'home', section = null) {
-  if (nav === 'notice') return '/teacher/notice';
-  if (nav === 'fee') return '/teacher/fees';
+  if (nav === 'notice' || section === 'notice') return '/teacher/notice';
+  if (nav === 'fee' || nav === 'fees' || section === 'fees') return '/teacher/fees';
   if (nav === 'profile') return '/teacher/profile';
   if (section && TEACHER_SECTION_TO_SLUG[section]) {
     return `/teacher/${TEACHER_SECTION_TO_SLUG[section]}`;

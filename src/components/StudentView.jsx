@@ -1017,14 +1017,9 @@ function StudentViewContent() {
   const navigate = useNavigate();
   const routeStudentState = useMemo(() => parseStudentRoute(location.pathname), [location.pathname]);
   const [studentProfile, setStudentProfile] = useState(null);
-  const [activeTab, setActiveTab] = useState(() => routeStudentState.tab);
-  const [activeSection, setActiveSection] = useState(() => routeStudentState.section);
+  const activeTab = routeStudentState.tab;
+  const activeSection = routeStudentState.section;
   const [menuOpen, setMenuOpen] = useState(false);
-
-  useEffect(() => {
-    setActiveTab(routeStudentState.tab);
-    setActiveSection(routeStudentState.section);
-  }, [routeStudentState.tab, routeStudentState.section]);
 
   const activeSchoolId = profile?.schoolId || 'PROGGA_DEFAULT';
   const [notices, setNotices] = useState(() =>
@@ -1169,34 +1164,26 @@ function StudentViewContent() {
 
   const navigateToStudentRoute = (nextTab, nextSection) => {
     const nextPath = buildStudentPath(nextTab, nextSection);
-    if (location.pathname !== nextPath) {
+    if (location.pathname !== nextPath || location.search) {
       navigate(nextPath);
     }
   };
 
   const handleTabChange = (tab) => {
     navigateToStudentRoute(tab, null);
-    setActiveTab(tab);
-    setActiveSection(null);
     setMenuOpen(false);
   };
 
   const handleCardClick = (id) => {
     navigateToStudentRoute('home', id);
-    setActiveTab('home');
-    setActiveSection(id);
   };
 
   const handleSidebarClick = (id) => {
     const isMenu = menuItems.some((m) => m.id === id);
     if (id === 'home') {
       navigateToStudentRoute('home', null);
-      setActiveTab('home');
-      setActiveSection(null);
     } else if (isMenu) {
       navigateToStudentRoute('home', id);
-      setActiveTab('home');
-      setActiveSection(id);
     } else {
       handleTabChange(id);
     }
@@ -1366,7 +1353,7 @@ function StudentViewContent() {
               userId={activeUser?.userId || 'student'}
               activeSchoolId={activeSchoolId}
               onSelectNotice={(noticeId) => {
-                setActiveTab('notice');
+                handleTabChange('notice');
                 setHighlightedNoticeId(noticeId);
                 setTimeout(() => {
                   const el = document.getElementById(`notice-${noticeId}`);
@@ -1384,7 +1371,7 @@ function StudentViewContent() {
               <div className="tp-section-header">
                 <button
                   className="tp-back-btn"
-                  onClick={() => setActiveSection(null)}
+                  onClick={() => navigateToStudentRoute('home', null)}
                   title="Back to Overview"
                   aria-label="Back to Overview"
                 >
@@ -1392,7 +1379,7 @@ function StudentViewContent() {
                 </button>
                 <div className="tp-section-header-info">
                   <div className="tp-breadcrumbs" aria-label="Breadcrumb">
-                    <button type="button" className="tp-crumb-link" onClick={() => setActiveSection(null)}>Home</button>
+                    <button type="button" className="tp-crumb-link" onClick={() => navigateToStudentRoute('home', null)}>Home</button>
                     <span className="tp-crumb-separator">/</span>
                     <span className="tp-crumb-current">{sectionMeta?.title || 'Student Info'}</span>
                   </div>
@@ -1410,8 +1397,7 @@ function StudentViewContent() {
                   liveStudents={liveStudents}
                   studentProfile={studentProfile}
                   onNavigateSection={(secId) => {
-                    setActiveTab('home');
-                    setActiveSection(secId);
+                    handleCardClick(secId);
                   }}
                 />
               </SectionErrorBoundary>

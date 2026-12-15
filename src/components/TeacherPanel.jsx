@@ -3039,6 +3039,9 @@ function DetailContent({
   optionalConfig = null,
   onOptionalConfigUpdated = null,
   hasLoadedRemoteData = true,
+  remoteLoadError = null,
+  onRetryRemoteSync = null,
+  groupSubjectsDocs = [],
 }) {
   const { user } = useAuth();
   const { schoolProfile } = useSchoolProfile();
@@ -3440,7 +3443,17 @@ function DetailContent({
 
   if (section === 'result-entry') return (
     <SectionErrorBoundary sectionName="Result Entry">
-      <ResultEntry classes={visibleClassEntries} currentTeacherProfile={currentTeacherProfile} currentTeacherAssignments={teacherAssignments} readOnly={isReadOnly} />
+      <ResultEntry
+        classes={visibleClassEntries}
+        currentTeacherProfile={currentTeacherProfile}
+        currentTeacherAssignments={teacherAssignments}
+        readOnly={isReadOnly}
+        isLoadingClasses={!hasLoadedRemoteData}
+        classLoadError={remoteLoadError}
+        onRetryLoad={onRetryRemoteSync}
+        sharedOptionalConfig={optionalConfig}
+        sharedGroupSubjectsDocs={groupSubjectsDocs}
+      />
     </SectionErrorBoundary>
   );
 
@@ -3490,8 +3503,8 @@ export default function TeacherPanel() {
   const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || getActiveSchoolId();
 
   const routeStateFromUrl = useMemo(() => parseTeacherRoute(location.pathname), [location.pathname]);
-  const [activeNav, setActiveNav] = useState(() => routeStateFromUrl.nav);
-  const [activeSection, setActiveSection] = useState(() => routeStateFromUrl.section);
+  const activeNav = routeStateFromUrl.nav;
+  const activeSection = routeStateFromUrl.section;
   const [selectedProfileView, setSelectedProfileView] = useState(null);
   const [selectedBranchKey, setSelectedBranchKey] = useState(() => {
     const p = new URLSearchParams(location.search);
@@ -3503,13 +3516,10 @@ export default function TeacherPanel() {
   const [selectedRoutineGroup, setSelectedRoutineGroup] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [hasLoadedRemoteData, setHasLoadedRemoteData] = useState(false);
+  const [remoteLoadError, setRemoteLoadError] = useState(null);
+  const [remoteSyncNonce, setRemoteSyncNonce] = useState(0);
+  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
-
-  // Keep activeNav & activeSection synchronized with browser URL (back/forward, direct route, reload)
-  useEffect(() => {
-    setActiveNav(routeStateFromUrl.nav);
-    setActiveSection(routeStateFromUrl.section);
-  }, [routeStateFromUrl.nav, routeStateFromUrl.section]);
 
   useEffect(() => {
     let active = true;
@@ -3622,6 +3632,7 @@ export default function TeacherPanel() {
   useEffect(() => {
     let active = true;
     setHasLoadedRemoteData(false);
+    setRemoteLoadError(null);
     isRemoteUpdate.current = false;
     skipSyncRef.current = false;
 
@@ -3632,6 +3643,7 @@ export default function TeacherPanel() {
 
     const unsubscribe = subscribeToTeacherPanelData((docSnap) => {
       if (!active) return;
+      setRemoteLoadError(null);
       if (docSnap && docSnap.exists()) {
         const remoteData = docSnap.data();
         isRemoteUpdate.current = true;
@@ -3665,6 +3677,12 @@ export default function TeacherPanel() {
       setHasLoadedRemoteData(true);
     }, (err) => {
       console.warn('Could not load teacher panel data from Firestore. Using local cache.', err);
+      const code = String(err?.code || '').toLowerCase();
+      const msg = String(err?.message || '').toLowerCase();
+      setRemoteLoadError({
+        isPermissionError: code.includes('permission-denied') || code.includes('unauthenticated') || msg.includes('permission'),
+        message: err?.message || 'Unable to connect to Firebase Firestore.',
+      });
       setHasLoadedRemoteData(true);
     }, activeSchoolId);
 
@@ -3672,7 +3690,7 @@ export default function TeacherPanel() {
       active = false;
       unsubscribe();
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, remoteSyncNonce]);
 
   useEffect(() => {
     writeStoredData(CLASSES_STORAGE_KEY, classes, activeSchoolId);
@@ -3728,13 +3746,49 @@ export default function TeacherPanel() {
 
   const migratedOrderKeysRef = useRef(new Set());
 
+  // Subscribe to groupSubjects in parallel immediately on mount (no waterfall waiting on hasLoadedRemoteData)
+  useEffect(() => {
+    let active = true;
+
+    const applyRemoteGroupDocs = (docs) => {
+      if (!active || !Array.isArray(docs)) return;
+      groupSubjectsDocsRef.current = docs;
+      setGroupSubjectsDocs(docs);
+      if (docs.length === 0) return;
+      setClasses((prev) => {
+        const next = applyGroupSubjectDocsToClasses(prev, docs);
+        if (next === prev) return prev;
+        skipSyncRef.current = true;
+        return next;
+      });
+    };
+
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      applyRemoteGroupDocs(docs);
+    });
+
+    const unsubGroupSubjects = subscribeToGroupSubjects(
+      (docs) => {
+        applyRemoteGroupDocs(docs);
+      },
+      (err) => {
+        console.warn('[TeacherPanel] groupSubjects realtime listener error:', err?.message || err);
+      },
+      activeSchoolId
+    );
+
+    return () => {
+      active = false;
+      unsubGroupSubjects?.();
+    };
+  }, [activeSchoolId, remoteSyncNonce]);
+
   useEffect(() => {
     if (!hasLoadedRemoteData) return undefined;
     let active = true;
 
     const migrateMissingOrdersOnce = async (docs) => {
       const docsList = Array.isArray(docs) ? docs : [];
-      // 1. Migrate existing groupSubjects docs that lack subjectOrders / orderMigratedAt
       for (const entry of docsList) {
         if (!active || !entry?.groupName) continue;
         if (entry.orderMigratedAt || (entry.subjectOrders && Object.keys(entry.subjectOrders).length > 0)) continue;
@@ -3756,7 +3810,6 @@ export default function TeacherPanel() {
         }
       }
 
-      // 2. Migrate classes[].groupSubjects groups that exist only on teacherPanel and lack groupSubjectOrders
       const currentClasses = Array.isArray(classesRef.current) ? classesRef.current : [];
       currentClasses.forEach((cls, idx) => {
         if (!active || !cls?.groupSubjects) return;
@@ -3779,35 +3832,10 @@ export default function TeacherPanel() {
       });
     };
 
-    const applyRemoteGroupDocs = (docs) => {
-      if (!active || !Array.isArray(docs) || docs.length === 0) return;
-      groupSubjectsDocsRef.current = docs;
-      setClasses((prev) => {
-        const next = applyGroupSubjectDocsToClasses(prev, docs);
-        if (next === prev) return prev;
-        skipSyncRef.current = true;
-        return next;
-      });
-    };
-
-    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
-      applyRemoteGroupDocs(docs);
-      migrateMissingOrdersOnce(docs);
-    });
-
-    const unsubGroupSubjects = subscribeToGroupSubjects(
-      (docs) => {
-        applyRemoteGroupDocs(docs);
-      },
-      (err) => {
-        console.warn('[TeacherPanel] groupSubjects realtime listener error:', err?.message || err);
-      },
-      activeSchoolId
-    );
+    migrateMissingOrdersOnce(groupSubjectsDocsRef.current);
 
     return () => {
       active = false;
-      unsubGroupSubjects?.();
     };
   }, [activeSchoolId, hasLoadedRemoteData]);
 
@@ -4715,7 +4743,11 @@ export default function TeacherPanel() {
     setSelectedBranchKey(null);
     setSelectedClass(null);
     setSelectedGroup(null);
-    navigateToTeacherRoute('home', id);
+    if (id === 'notice') {
+      navigateToTeacherRoute('notice', null);
+    } else {
+      navigateToTeacherRoute('home', id);
+    }
   };
   const handleBack = () => {
     setSelectedBranchKey(null);
@@ -4742,6 +4774,8 @@ export default function TeacherPanel() {
     setSelectedRoutineGroup(null);
     if (id === 'home') {
       navigateToTeacherRoute('home', null);
+    } else if (id === 'notice') {
+      navigateToTeacherRoute('notice', null);
     } else {
       navigateToTeacherRoute('home', id);
     }
@@ -5087,8 +5121,7 @@ export default function TeacherPanel() {
                 userId={user?.userId || profileName || 'teacher'}
                 activeSchoolId={schoolProfile?.schoolId || activeSchoolId || 'PROGGA_DEFAULT'}
                 onSelectNotice={(noticeId) => {
-                  setActiveNav('notice');
-                  setActiveSection(null);
+                  navigateToTeacherRoute('notice', null);
                   setHighlightedNoticeId(noticeId);
                   setTimeout(() => {
                     const el = document.getElementById(`notice-${noticeId}`);
@@ -5209,6 +5242,9 @@ export default function TeacherPanel() {
               optionalConfig={optionalConfig}
               onOptionalConfigUpdated={setOptionalConfig}
               hasLoadedRemoteData={hasLoadedRemoteData}
+              remoteLoadError={remoteLoadError}
+              onRetryRemoteSync={() => setRemoteSyncNonce((n) => n + 1)}
+              groupSubjectsDocs={groupSubjectsDocs}
             />
           </>
         )}
@@ -5422,8 +5458,7 @@ export default function TeacherPanel() {
                   <button
                     onClick={() => {
                       setSelectedProfileView(null);
-                      setActiveNav('home');
-                      setActiveSection('routine');
+                      navigateToTeacherRoute('home', 'routine');
                     }}
                     style={{
                       background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe',

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { parsePrincipalRoute, buildPrincipalPath } from '../utils/routePersistence.js';
@@ -310,7 +310,7 @@ export default function PrincipalDashboard() {
 
   const location = useLocation();
   const navigate = useNavigate();
-  const [activeSection, setActiveSection] = useState(() => parsePrincipalRoute(location.pathname));
+  const activeSection = useMemo(() => parsePrincipalRoute(location.pathname), [location.pathname]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [selectedBranchKey, setSelectedBranchKey] = useState(() => {
     const p = new URLSearchParams(location.search);
@@ -318,14 +318,22 @@ export default function PrincipalDashboard() {
   });
   const [selectedClassIdx, setSelectedClassIdx] = useState(null);
 
-  useEffect(() => {
-    const parsed = parsePrincipalRoute(location.pathname);
-    setActiveSection(parsed);
-  }, [location.pathname]);
-
-  // Real-time observers
-  const [classes, setClasses] = useState([]);
-  const [teachers, setTeachers] = useState([]);
+  // Real-time observers (initialized from local cache immediately to prevent empty flash)
+  const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || 'PROGGA_DEFAULT';
+  const [classes, setClasses] = useState(() => {
+    const cached = readStorage('teacherPanelClasses', null, activeSchoolId);
+    return Array.isArray(cached) ? cached : [];
+  });
+  const [teachers, setTeachers] = useState(() => {
+    const cached = readStorage('teacherPanelTeachers', null, activeSchoolId);
+    return Array.isArray(cached) ? cached : [];
+  });
+  const [hasLoadedClasses, setHasLoadedClasses] = useState(() => {
+    const cached = readStorage('teacherPanelClasses', null, activeSchoolId);
+    return Array.isArray(cached) && cached.length > 0;
+  });
+  const [classesLoadError, setClassesLoadError] = useState(null);
+  const [syncNonce, setSyncNonce] = useState(0);
 
   // User Management
   const [accountForm, setAccountForm] = useState({ userId: '', name: '', password: '', role: 'student', classTeacherKey: '', classTeacherClassIdxList: [] });
@@ -423,7 +431,6 @@ export default function PrincipalDashboard() {
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(new Set());
 
-  const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || 'PROGGA_DEFAULT';
   const [notices, setNotices] = useState(() => getNotices(activeSchoolId));
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
   const [showAddNotice, setShowAddNotice] = useState(false);
@@ -439,6 +446,7 @@ export default function PrincipalDashboard() {
   // Dynamic Class Synchronization
   useEffect(() => {
     let active = true;
+    setClassesLoadError(null);
 
     const cachedClasses = readStorage('teacherPanelClasses', null, activeSchoolId);
     const cachedTeachers = readStorage('teacherPanelTeachers', null, activeSchoolId);
@@ -447,6 +455,7 @@ export default function PrincipalDashboard() {
 
     const unsubscribe = subscribeToTeacherPanelData((docSnap) => {
       if (!active) return;
+      setClassesLoadError(null);
       if (docSnap && docSnap.exists()) {
         const remoteData = docSnap.data();
         if (Array.isArray(remoteData.classes)) {
@@ -458,8 +467,16 @@ export default function PrincipalDashboard() {
           writeStorage('teacherPanelTeachers', remoteData.teachers, activeSchoolId);
         }
       }
+      setHasLoadedClasses(true);
     }, (err) => {
       console.warn('PrincipalDashboard Firestore listener failed:', err);
+      const code = String(err?.code || '').toLowerCase();
+      const msg = String(err?.message || '').toLowerCase();
+      setClassesLoadError({
+        isPermissionError: code.includes('permission-denied') || code.includes('unauthenticated') || msg.includes('permission'),
+        message: err?.message || 'Unable to connect to Firebase Firestore.',
+      });
+      setHasLoadedClasses(true);
       try {
         const raw = readStorage('teacherPanelClasses', null, activeSchoolId);
         const rawTeachers = readStorage('teacherPanelTeachers', null, activeSchoolId);
@@ -472,7 +489,7 @@ export default function PrincipalDashboard() {
       active = false;
       unsubscribe();
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, syncNonce]);
 
   const loadAccounts = () => {
     try {
@@ -712,7 +729,6 @@ export default function PrincipalDashboard() {
     if (location.pathname !== targetPath || location.search) {
       navigate(targetPath);
     }
-    setActiveSection(section);
     setSelectedBranchKey(null);
     setSelectedClassIdx(null);
     setMenuOpen(false);
@@ -1021,6 +1037,9 @@ export default function PrincipalDashboard() {
               currentTeacherProfile={null}
               currentTeacherAssignments={[]}
               readOnly={false}
+              isLoadingClasses={!hasLoadedClasses}
+              classLoadError={classesLoadError}
+              onRetryLoad={() => setSyncNonce((n) => n + 1)}
             />
           </div>
         )}
