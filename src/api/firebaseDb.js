@@ -19,9 +19,8 @@ import {
   onSnapshot as fsOnSnapshot,
   query as fsQuery,
   where as fsWhere,
-  limit as fsLimit,
+  writeBatch as fsWriteBatch,
 } from 'firebase/firestore';
-import { startPerfTimer } from '../utils/perfDiagnostics.js';
 import {
   ref as storageRef,
   uploadBytes as storageUploadBytes,
@@ -94,18 +93,8 @@ if (typeof window !== 'undefined') {
 
 const inFlightRequests = new Map();
 const readCache = new Map();
-const CACHE_TTL_MS = 30000;
+const CACHE_TTL_MS = 5000;
 const pendingLocalMutations = new Map(); // `${collection}:${docId}` -> { type, timestamp, data }
-
-const computeCollectionFingerprint = (docsArray) => {
-  if (!Array.isArray(docsArray) || docsArray.length === 0) return '0';
-  let fp = `${docsArray.length}:`;
-  for (let i = 0; i < docsArray.length; i += 1) {
-    const d = docsArray[i];
-    fp += `${d?.id || d?._docId || i}|${d?.updatedAt || ''};`;
-  }
-  return fp;
-};
 
 export function markPendingMutation(collection, docId, type = 'save', data = null) {
   if (!collection || !docId) return;
@@ -138,13 +127,6 @@ export function invalidateApiCache(collection, docId) {
   } else {
     readCache.clear();
   }
-}
-
-export function syncCacheAfterTransaction(collection, docId, data, schoolId = 'PROGGA_DEFAULT') {
-  if (!collection || !docId) return;
-  const safeDocId = String(docId);
-  readCache.set(`doc:${collection}:${safeDocId}`, { data: { id: safeDocId, ...data }, time: Date.now() });
-  notifySubscribers('save', { collection, docId: safeDocId, schoolId, data });
 }
 
 function notifySubscribers(type, payload, shouldBroadcast = true) {
@@ -198,25 +180,102 @@ function notifySubscribers(type, payload, shouldBroadcast = true) {
   }
 }
 
-function reportDbSyncError(err, operation = 'sync') {
-  if (typeof window === 'undefined' || !err) return;
+function canonicalSerialize(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalSerialize(item))).join(',')}]`;
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalSerialize(value[k])}`).join(',')}}`;
+}
+
+/**
+ * Extracts full structured diagnostic details from any Firebase / storage error
+ * without collapsing distinct error types into a generic message.
+ */
+export function extractFirebaseErrorDetails(err, context = {}) {
+  const rawCode = String(err?.code || '').trim();
+  const code = rawCode.toLowerCase();
+  const message = String(err?.message || err || 'Unknown error');
+  const name = String(err?.name || 'Error');
+  const httpStatus =
+    err?.status ??
+    err?.httpStatus ??
+    err?.customData?.httpStatus ??
+    err?.customData?.serverResponse?.status ??
+    null;
+
+  const operation = context.operation || 'sync';
+  const collection = context.collection || null;
+  const docId = context.docId != null ? String(context.docId) : null;
+  const docPath = collection && docId ? `${collection}/${docId}` : collection || null;
+  const projectId = firestoreDb?.app?.options?.projectId || null;
+
+  let service = context.service || 'Cloud Firestore';
+  if (!context.service) {
+    if (code.startsWith('auth/')) service = 'Firebase Authentication';
+    else if (code.startsWith('storage/')) service = 'Firebase Storage';
+    else if (code.startsWith('functions/')) service = 'Cloud Functions';
+    else if (name === 'QuotaExceededError') service = 'Browser localStorage';
+  }
+
+  let category = 'unknown';
+  if (name === 'QuotaExceededError' || message.toLowerCase().includes('localstorage')) {
+    category = 'local-storage-quota';
+  } else if (code.includes('permission-denied') || message.toLowerCase().includes('insufficient permissions')) {
+    category = 'permission-denied';
+  } else if (code.includes('unauthenticated')) {
+    category = 'unauthenticated';
+  } else if (code.includes('resource-exhausted')) {
+    category = 'resource-exhausted';
+  } else if (code.includes('quota-exceeded') || code.includes('auth/quota-exceeded')) {
+    category = 'quota-exceeded';
+  } else if (httpStatus === 429 || message.includes('429')) {
+    category = 'http-429';
+  } else if (code.includes('unavailable')) {
+    category = 'unavailable';
+  } else if (code.includes('failed-precondition')) {
+    category = 'failed-precondition';
+  } else if (code.includes('invalid-argument')) {
+    category = 'invalid-argument';
+  } else if (rawCode) {
+    category = rawCode;
+  }
+
+  return {
+    code: rawCode || category,
+    message,
+    name,
+    httpStatus,
+    operation,
+    collection,
+    docId,
+    docPath,
+    service,
+    projectId,
+    category,
+    isPermissionError: category === 'permission-denied' || category === 'unauthenticated',
+    isQuotaError:
+      category === 'resource-exhausted' ||
+      category === 'quota-exceeded' ||
+      category === 'http-429' ||
+      category === 'local-storage-quota',
+  };
+}
+
+function reportDbSyncError(err, operation = 'sync', meta = {}) {
+  if (!err) return null;
+  const details = extractFirebaseErrorDetails(err, { operation, ...meta });
+  console.error('[Firebase Sync Error]', details, err);
+  if (typeof window === 'undefined') return details;
   try {
-    const code = String(err?.code || '').toLowerCase();
-    const msg = String(err?.message || '');
-    window.dispatchEvent(
-      new CustomEvent('scholastic_db_error', {
-        detail: {
-          code,
-          message: msg,
-          operation,
-          isPermissionError:
-            code.includes('permission-denied') ||
-            code.includes('unauthenticated') ||
-            msg.toLowerCase().includes('insufficient permissions'),
-        },
-      })
-    );
+    window.dispatchEvent(new CustomEvent('scholastic_db_error', { detail: details }));
   } catch {}
+  return details;
 }
 
 function reportDbSyncHealthy() {
@@ -232,11 +291,9 @@ function reportDbSyncHealthy() {
 export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !docId || !isFirebaseActive) return null;
   const cacheKey = `doc:${collection}:${docId}`;
-  const endTimer = startPerfTimer(`getDoc(${collection}/${docId})`);
 
   const cached = readCache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
-    endTimer({ docCount: cached.data ? 1 : 0, cacheHit: true });
     return cached.data;
   }
 
@@ -263,14 +320,11 @@ export async function getDoc(collection, docId, schoolId = 'PROGGA_DEFAULT') {
       if (snap.exists()) {
         const docData = { id: snap.id, ...snap.data() };
         readCache.set(cacheKey, { data: docData, time: Date.now() });
-        endTimer({ docCount: 1 });
         return docData;
       }
-      endTimer({ docCount: 0 });
       return null;
     } catch (err) {
-      endTimer({ failed: true });
-      reportDbSyncError(err, `getDoc(${collection}/${docId})`);
+      reportDbSyncError(err, `getDoc(${collection}/${docId})`, { collection, docId: String(docId) });
       console.warn(`[Firebase Firestore getDoc warning (${collection}/${docId})]:`, err);
       return null;
     } finally {
@@ -313,17 +367,170 @@ export async function getDocFresh(collection, docId) {
   }
 }
 
+function matchesQueryConstraints(item, constraints = []) {
+  if (!item || typeof item !== 'object') return false;
+  return (constraints || []).every((c) => {
+    if (!c || !c.field) return true;
+    const val = item[c.field];
+    if (c.op === '==' || !c.op) return val === c.value;
+    if (c.op === 'in' && Array.isArray(c.value)) return c.value.includes(val);
+    return true;
+  });
+}
+
+function buildFirestoreQuery(collectionName, constraints = []) {
+  const colRef = fsCollection(firestoreDb, collectionName);
+  const whereClauses = (constraints || [])
+    .filter((c) => c && c.field && c.value !== undefined)
+    .map((c) => fsWhere(c.field, c.op || '==', c.value));
+  return whereClauses.length > 0 ? fsQuery(colRef, ...whereClauses) : colRef;
+}
+
+/**
+ * Fetch documents matching targeted Firestore query constraints (avoids full collection reads)
+ */
+export async function queryDocs(collection, constraints = [], schoolId = 'PROGGA_DEFAULT') {
+  if (!collection || !isFirebaseActive) return [];
+  const constraintKey = JSON.stringify(constraints || []);
+  const cacheKey = `docs:${collection}:${schoolId}:q:${constraintKey}`;
+
+  const cached = readCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey);
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      await ensureFirebaseAnonymousAuth();
+      const targetQuery = buildFirestoreQuery(collection, constraints);
+      let snap;
+      try {
+        snap = await fsGetDocsFromServer(targetQuery);
+      } catch (serverErr) {
+        const code = String(serverErr?.code || '').toLowerCase();
+        if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          snap = await fsGetDocs(targetQuery);
+        } else {
+          throw serverErr;
+        }
+      }
+      reportDbSyncHealthy();
+      const list = snap.docs
+        .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
+        .filter((item) => matchesSchoolScope(collection, item, schoolId));
+      readCache.set(cacheKey, { data: list, time: Date.now() });
+      return list;
+    } catch (err) {
+      reportDbSyncError(err, `queryDocs(${collection})`, { collection });
+      console.warn(`[Firebase Firestore queryDocs warning (${collection})]:`, err);
+      return [];
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightRequests.set(cacheKey, fetchPromise);
+  return fetchPromise;
+}
+
+/**
+ * Batch save multiple documents in Firestore (chunks of 450)
+ */
+export async function saveBatchDocs(collection, items = [], schoolId = 'PROGGA_DEFAULT') {
+  if (!collection || !Array.isArray(items) || items.length === 0 || !isFirebaseActive) return true;
+  await ensureFirebaseAnonymousAuth();
+  const now = new Date().toISOString();
+  const CHUNK_SIZE = 450;
+
+  try {
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      const batch = fsWriteBatch(firestoreDb);
+      chunk.forEach((entry) => {
+        const docId = String(entry?.docId || entry?.id || '');
+        const rawData = entry?.data || entry;
+        if (!docId || !rawData) return;
+        const firestorePayload = sanitizeForFirestore({
+          ...rawData,
+          updatedAt: now,
+          schoolId: rawData.schoolId || schoolId || 'PROGGA_DEFAULT',
+        });
+        const optimisticDoc = { id: docId, ...firestorePayload };
+        markPendingMutation(collection, docId, 'save', { _docId: docId, ...optimisticDoc });
+        readCache.set(`doc:${collection}:${docId}`, { data: optimisticDoc, time: Date.now() });
+        batch.set(fsDoc(firestoreDb, collection, docId), firestorePayload, { merge: true });
+      });
+      await batch.commit();
+      chunk.forEach((entry) => {
+        const docId = String(entry?.docId || entry?.id || '');
+        if (docId) {
+          clearPendingMutation(collection, docId);
+          const cached = readCache.get(`doc:${collection}:${docId}`);
+          notifySubscribers('save', { collection, docId, schoolId, data: cached?.data });
+        }
+      });
+    }
+    invalidateApiCache(collection);
+    reportDbSyncHealthy();
+    return true;
+  } catch (err) {
+    items.forEach((entry) => {
+      const docId = String(entry?.docId || entry?.id || '');
+      if (docId) clearPendingMutation(collection, docId);
+    });
+    invalidateApiCache(collection);
+    reportDbSyncError(err, `saveBatchDocs(${collection})`, { collection });
+    throw err;
+  }
+}
+
+/**
+ * Batch delete multiple documents from Firestore
+ */
+export async function deleteBatchDocs(collection, docIds = [], schoolId = null) {
+  if (!collection || !Array.isArray(docIds) || docIds.length === 0 || !isFirebaseActive) return true;
+  await ensureFirebaseAnonymousAuth();
+  const CHUNK_SIZE = 450;
+
+  try {
+    for (let i = 0; i < docIds.length; i += CHUNK_SIZE) {
+      const chunk = docIds.slice(i, i + CHUNK_SIZE).map((id) => String(id)).filter(Boolean);
+      const batch = fsWriteBatch(firestoreDb);
+      chunk.forEach((docId) => {
+        markPendingMutation(collection, docId, 'delete', null);
+        readCache.delete(`doc:${collection}:${docId}`);
+        batch.delete(fsDoc(firestoreDb, collection, docId));
+      });
+      await batch.commit();
+      chunk.forEach((docId) => {
+        clearPendingMutation(collection, docId);
+        notifySubscribers('delete', { collection, docId, schoolId });
+      });
+    }
+    invalidateApiCache(collection);
+    reportDbSyncHealthy();
+    return true;
+  } catch (err) {
+    docIds.forEach((id) => clearPendingMutation(collection, String(id)));
+    invalidateApiCache(collection);
+    reportDbSyncError(err, `deleteBatchDocs(${collection})`, { collection });
+    throw err;
+  }
+}
+
 /**
  * Fetch all documents in a collection directly from Firebase Firestore server (with offline fallback only)
  */
 export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !isFirebaseActive) return [];
   const cacheKey = `docs:${collection}:${schoolId}`;
-  const endTimer = startPerfTimer(`getDocs(${collection})`);
 
   const cached = readCache.get(cacheKey);
   if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
-    endTimer({ docCount: cached.data.length, cacheHit: true });
     return cached.data;
   }
 
@@ -351,74 +558,11 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
         .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
         .filter((item) => matchesSchoolScope(collection, item, schoolId));
       readCache.set(cacheKey, { data: list, time: Date.now() });
-      endTimer({ docCount: list.length });
       return list;
     } catch (err) {
-      endTimer({ failed: true });
-      reportDbSyncError(err, `getDocs(${collection})`);
+      reportDbSyncError(err, `getDocs(${collection})`, { collection });
       console.warn(`[Firebase Firestore getDocs warning (${collection})]:`, err);
       return [];
-    } finally {
-      inFlightRequests.delete(cacheKey);
-    }
-  })();
-
-  inFlightRequests.set(cacheKey, fetchPromise);
-  return fetchPromise;
-}
-
-const buildFirestoreQueryRef = (collection, filters = [], limitCount = null) => {
-  const baseRef = fsCollection(firestoreDb, collection);
-  const constraints = [];
-  if (Array.isArray(filters)) {
-    for (const f of filters) {
-      if (f && f.field && f.op && f.value !== undefined) {
-        constraints.push(fsWhere(f.field, f.op, f.value));
-      }
-    }
-  }
-  if (Number.isFinite(Number(limitCount)) && Number(limitCount) > 0) {
-    constraints.push(fsLimit(Number(limitCount)));
-  }
-  return constraints.length > 0 ? fsQuery(baseRef, ...constraints) : baseRef;
-};
-
-/**
- * Execute a targeted Firestore query with where()/limit() constraints and shared cache.
- */
-export async function queryDocs(collection, filters = [], schoolId = 'PROGGA_DEFAULT', options = {}) {
-  if (!collection || !isFirebaseActive) return [];
-  const { limitCount = null } = options || {};
-  const filterKey = JSON.stringify(filters || []);
-  const cacheKey = `docs:${collection}:${schoolId}:${filterKey}:${limitCount || 'all'}`;
-  const endTimer = startPerfTimer(`queryDocs(${collection}, ${filterKey})`);
-
-  const cached = readCache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL_MS) {
-    endTimer({ docCount: cached.data.length, cacheHit: true });
-    return cached.data;
-  }
-
-  if (inFlightRequests.has(cacheKey)) {
-    return inFlightRequests.get(cacheKey);
-  }
-
-  const fetchPromise = (async () => {
-    try {
-      await ensureFirebaseAnonymousAuth();
-      const qRef = buildFirestoreQueryRef(collection, filters, limitCount);
-      const snap = await fsGetDocs(qRef);
-      reportDbSyncHealthy();
-      const list = snap.docs
-        .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
-        .filter((item) => matchesSchoolScope(collection, item, schoolId));
-      readCache.set(cacheKey, { data: list, time: Date.now() });
-      endTimer({ docCount: list.length });
-      return list;
-    } catch (err) {
-      endTimer({ failed: true });
-      reportDbSyncError(err, `queryDocs(${collection})`);
-      throw err;
     } finally {
       inFlightRequests.delete(cacheKey);
     }
@@ -431,9 +575,8 @@ export async function queryDocs(collection, filters = [], schoolId = 'PROGGA_DEF
 /**
  * Save or update (merge) a document in Firebase Firestore
  */
-export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAULT', options = {}) {
+export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAULT') {
   if (!collection || !docId || data === undefined || !isFirebaseActive) return false;
-  const { merge = true } = options || {};
 
   const payloadData = {
     ...data,
@@ -446,24 +589,20 @@ export async function saveDoc(collection, docId, data, schoolId = 'PROGGA_DEFAUL
     schoolId: payloadData.schoolId || schoolId || 'PROGGA_DEFAULT',
   });
   const safeDocId = String(docId);
-  markPendingMutation(collection, safeDocId, 'save', { id: safeDocId, _docId: safeDocId, ...firestorePayload });
+  const optimisticDoc = { id: safeDocId, ...firestorePayload };
+  markPendingMutation(collection, safeDocId, 'save', { _docId: safeDocId, ...optimisticDoc });
   // Instant optimistic cache & subscriber notification before network round-trip settles
-  readCache.set(`doc:${collection}:${safeDocId}`, { data: { id: safeDocId, ...firestorePayload }, time: Date.now() });
-  notifySubscribers('save', { collection, docId: safeDocId, schoolId, data: firestorePayload });
+  readCache.set(`doc:${collection}:${safeDocId}`, { data: optimisticDoc, time: Date.now() });
+  notifySubscribers('save', { collection, docId: safeDocId, schoolId, data: optimisticDoc });
   try {
-    const docRef = fsDoc(firestoreDb, collection, safeDocId);
-    if (merge === false) {
-      await fsSetDoc(docRef, firestorePayload);
-    } else {
-      await fsSetDoc(docRef, firestorePayload, { merge: true });
-    }
+    await fsSetDoc(fsDoc(firestoreDb, collection, safeDocId), firestorePayload, { merge: true });
     reportDbSyncHealthy();
     clearPendingMutation(collection, safeDocId);
     return true;
   } catch (err) {
     clearPendingMutation(collection, safeDocId);
     invalidateApiCache(collection, safeDocId);
-    reportDbSyncError(err, `saveDoc(${collection}/${docId})`);
+    reportDbSyncError(err, `saveDoc(${collection}/${safeDocId})`, { collection, docId: safeDocId });
     throw err;
   }
 }
@@ -487,7 +626,7 @@ export async function deleteDoc(collection, docId, schoolId = null) {
   } catch (err) {
     clearPendingMutation(collection, safeDocId);
     invalidateApiCache(collection, safeDocId);
-    reportDbSyncError(err, `deleteDoc(${collection}/${docId})`);
+    reportDbSyncError(err, `deleteDoc(${collection}/${safeDocId})`, { collection, docId: safeDocId });
     throw err;
   }
 }
@@ -534,7 +673,7 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
     if (!isSubscribed) return;
     if (payload && payload.collection === collection && String(payload.docId) === safeDocId) {
       if (type === 'save' && payload.data) {
-        const serialized = JSON.stringify(payload.data);
+        const serialized = canonicalSerialize(payload.data);
         if (serialized !== lastDataSerialized) {
           lastDataSerialized = serialized;
           onNext(payload.data);
@@ -572,17 +711,14 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
               return;
             }
             const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
-            if (data) {
-              readCache.set(`doc:${collection}:${safeDocId}`, { data, time: Date.now() });
-            }
-            const serialized = JSON.stringify(data);
+            const serialized = canonicalSerialize(data);
             if (serialized !== lastDataSerialized) {
               lastDataSerialized = serialized;
               if (onNext) onNext(data);
             }
           },
           (err) => {
-            reportDbSyncError(err, `subscribeToDoc(${collection}/${safeDocId})`);
+            reportDbSyncError(err, `subscribeToDoc(${collection}/${safeDocId})`, { collection, docId: safeDocId });
             if (isSubscribed && onError) onError(err);
           }
         );
@@ -603,26 +739,15 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
 /**
  * Subscribe to a Firestore collection in Realtime via onSnapshot
  */
-export function subscribeToQuery(collection, filters = [], onNext, onError, schoolId = 'PROGGA_DEFAULT', options = {}) {
-  const { limitCount = null } = options || {};
+export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
   let isSubscribed = true;
-  let lastDocsFingerprint = null;
+  let lastDocsSerialized = null;
   const currentDocsMap = new Map();
-  const endFirstSnapTimer = startPerfTimer(`subscribeToQuery(${collection})`);
-  let firstSnapDone = false;
-
-  const matchesFilterValues = (item) => {
-    if (!item || !Array.isArray(filters) || filters.length === 0) return true;
-    return filters.every((f) => {
-      if (!f || !f.field || f.op !== '==') return true;
-      return item[f.field] === f.value;
-    });
-  };
 
   const emitIfChanged = (docsArray) => {
-    const fp = computeCollectionFingerprint(docsArray);
-    if (fp !== lastDocsFingerprint) {
-      lastDocsFingerprint = fp;
+    const serialized = canonicalSerialize(docsArray);
+    if (serialized !== lastDocsSerialized) {
+      lastDocsSerialized = serialized;
       if (onNext) onNext(docsArray);
     }
   };
@@ -634,7 +759,7 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
 
     if (type === 'save' && payload.data) {
       const item = { id: docId, _docId: docId, ...payload.data };
-      if (matchesSchoolScope(collection, item, schoolId) && matchesFilterValues(item)) {
+      if (matchesSchoolScope(collection, item, schoolId)) {
         currentDocsMap.set(docId, item);
         emitIfChanged(Array.from(currentDocsMap.values()));
       }
@@ -660,9 +785,8 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
     .finally(() => {
       if (!isSubscribed) return;
       try {
-        const qRef = buildFirestoreQueryRef(collection, filters, limitCount);
         unsubFirestore = fsOnSnapshot(
-          qRef,
+          fsCollection(firestoreDb, collection),
           (snap) => {
             if (!isSubscribed) return;
             if (!snap.metadata?.fromCache) {
@@ -672,6 +796,7 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
             snap.docs.forEach((d) => {
               const item = { id: d.id, _docId: d.id, ...d.data() };
               if (matchesSchoolScope(collection, item, schoolId)) {
+                // Reconcile against active in-flight local mutations to prevent stale snapshot flicker
                 const pending = pendingLocalMutations.get(`${collection}:${d.id}`);
                 if (pending && Date.now() - pending.timestamp < 5000) {
                   if (pending.type === 'delete') return;
@@ -684,11 +809,12 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
               }
             });
 
+            // Also include any optimistically added items not yet echoed by server
             pendingLocalMutations.forEach((pending, key) => {
               if (key.startsWith(`${collection}:`) && Date.now() - pending.timestamp < 5000) {
                 const docId = key.slice(collection.length + 1);
                 if (pending.type === 'save' && pending.data && !nextMap.has(docId)) {
-                  if (matchesSchoolScope(collection, pending.data, schoolId) && matchesFilterValues(pending.data)) {
+                  if (matchesSchoolScope(collection, pending.data, schoolId)) {
                     nextMap.set(docId, pending.data);
                   }
                 }
@@ -697,22 +823,10 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
 
             currentDocsMap.clear();
             nextMap.forEach((v, k) => currentDocsMap.set(k, v));
-            const list = Array.from(currentDocsMap.values());
-            if (!firstSnapDone) {
-              firstSnapDone = true;
-              endFirstSnapTimer({ docCount: list.length });
-            }
-            if (!filters || filters.length === 0) {
-              readCache.set(`docs:${collection}:${schoolId}`, { data: list, time: Date.now() });
-            }
-            emitIfChanged(list);
+            emitIfChanged(Array.from(currentDocsMap.values()));
           },
           (err) => {
-            if (!firstSnapDone) {
-              firstSnapDone = true;
-              endFirstSnapTimer({ failed: true });
-            }
-            reportDbSyncError(err, `subscribeToQuery(${collection})`);
+            reportDbSyncError(err, `subscribeToCollection(${collection})`, { collection });
             if (isSubscribed && onError) onError(err);
           }
         );
@@ -730,6 +844,112 @@ export function subscribeToQuery(collection, filters = [], onNext, onError, scho
   };
 }
 
-export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
-  return subscribeToQuery(collection, [], onNext, onError, schoolId);
+/**
+ * Subscribe to a targeted Firestore query in Realtime via onSnapshot (avoids full collection reads)
+ */
+export function subscribeToQuery(collection, constraints = [], onNext, onError, schoolId = 'PROGGA_DEFAULT') {
+  let isSubscribed = true;
+  let lastDocsSerialized = null;
+  const currentDocsMap = new Map();
+
+  const emitIfChanged = (docsArray) => {
+    const serialized = canonicalSerialize(docsArray);
+    if (serialized !== lastDocsSerialized) {
+      lastDocsSerialized = serialized;
+      if (onNext) onNext(docsArray);
+    }
+  };
+
+  const localListener = (type, payload) => {
+    if (!isSubscribed || !payload || payload.collection !== collection) return;
+    const docId = String(payload.docId || '');
+    if (!docId) return;
+
+    if (type === 'save' && payload.data) {
+      const item = { id: docId, _docId: docId, ...payload.data };
+      if (matchesSchoolScope(collection, item, schoolId) && matchesQueryConstraints(item, constraints)) {
+        currentDocsMap.set(docId, item);
+        emitIfChanged(Array.from(currentDocsMap.values()));
+      } else if (currentDocsMap.has(docId)) {
+        currentDocsMap.delete(docId);
+        emitIfChanged(Array.from(currentDocsMap.values()));
+      }
+    } else if (type === 'delete') {
+      if (currentDocsMap.has(docId)) {
+        currentDocsMap.delete(docId);
+        emitIfChanged(Array.from(currentDocsMap.values()));
+      }
+    }
+  };
+  subscribers.add(localListener);
+
+  if (!isFirebaseActive) {
+    return () => {
+      isSubscribed = false;
+      subscribers.delete(localListener);
+    };
+  }
+
+  let unsubFirestore = () => {};
+  ensureFirebaseAnonymousAuth()
+    .catch(() => {})
+    .finally(() => {
+      if (!isSubscribed) return;
+      try {
+        const targetQuery = buildFirestoreQuery(collection, constraints);
+        unsubFirestore = fsOnSnapshot(
+          targetQuery,
+          (snap) => {
+            if (!isSubscribed) return;
+            if (!snap.metadata?.fromCache) {
+              reportDbSyncHealthy();
+            }
+            const nextMap = new Map();
+            snap.docs.forEach((d) => {
+              const item = { id: d.id, _docId: d.id, ...d.data() };
+              if (matchesSchoolScope(collection, item, schoolId) && matchesQueryConstraints(item, constraints)) {
+                const pending = pendingLocalMutations.get(`${collection}:${d.id}`);
+                if (pending && Date.now() - pending.timestamp < 5000) {
+                  if (pending.type === 'delete') return;
+                  if (pending.type === 'save' && pending.data) {
+                    nextMap.set(d.id, pending.data);
+                    return;
+                  }
+                }
+                nextMap.set(d.id, item);
+              }
+            });
+
+            pendingLocalMutations.forEach((pending, key) => {
+              if (key.startsWith(`${collection}:`) && Date.now() - pending.timestamp < 5000) {
+                const docId = key.slice(collection.length + 1);
+                if (pending.type === 'save' && pending.data && !nextMap.has(docId)) {
+                  if (matchesSchoolScope(collection, pending.data, schoolId) && matchesQueryConstraints(pending.data, constraints)) {
+                    nextMap.set(docId, pending.data);
+                  }
+                }
+              }
+            });
+
+            currentDocsMap.clear();
+            nextMap.forEach((v, k) => currentDocsMap.set(k, v));
+            emitIfChanged(Array.from(currentDocsMap.values()));
+          },
+          (err) => {
+            reportDbSyncError(err, `subscribeToQuery(${collection})`, { collection });
+            if (isSubscribed && onError) onError(err);
+          }
+        );
+      } catch (err) {
+        if (isSubscribed && onError) onError(err);
+      }
+    });
+
+  return () => {
+    isSubscribed = false;
+    subscribers.delete(localListener);
+    try {
+      unsubFirestore();
+    } catch {}
+  };
 }

@@ -4,18 +4,30 @@ import {
   getDocs as dbGetDocs,
   queryDocs as dbQueryDocs,
   saveDoc as dbSaveDoc,
+  saveBatchDocs as dbSaveBatchDocs,
   deleteDoc as dbDeleteDoc,
+  deleteBatchDocs as dbDeleteBatchDocs,
   subscribeToDoc as dbSubscribeToDoc,
   subscribeToCollection as dbSubscribeToCollection,
   subscribeToQuery as dbSubscribeToQuery,
 } from './firebaseDb.js';
 import { ensureFirebaseAnonymousAuth } from './firebaseClient.js';
 import { getBranchKeyByClass } from '../utils/schoolResolver.js';
+import {
+  EXAM_SCOPES,
+  PARTICIPANT_STATUS,
+  buildExamParticipantDocId,
+  selectEligibleParticipantsForExam,
+  diffExamParticipants,
+  validateResultWriteScope,
+  resolveExamScope,
+  matchesSchoolId,
+  normalizeBranchId,
+  cleanSlug,
+} from '../utils/examScope.js';
 
 export const subscribeToDoc = dbSubscribeToDoc;
 export const subscribeToCollection = dbSubscribeToCollection;
-export const subscribeToQuery = dbSubscribeToQuery;
-export const queryDocs = dbQueryDocs;
 
 export const COLLECTIONS = {
   users: 'users',
@@ -25,6 +37,7 @@ export const COLLECTIONS = {
   subjects: 'subjects',
   groupSubjects: 'groupSubjects',
   exams: 'exams',
+  examParticipants: 'examParticipants',
   results: 'results',
   grades: 'grades',
   positions: 'positions',
@@ -67,6 +80,10 @@ export const refs = {
   subject: (subjectId) => ({ collection: COLLECTIONS.subjects, docId: cleanId(subjectId, 'subject') }),
   groupSubject: (classId, groupName) => ({ collection: COLLECTIONS.groupSubjects, docId: buildGroupSubjectDocId(classId, groupName) }),
   exam: (examId) => ({ collection: COLLECTIONS.exams, docId: cleanId(examId, 'exam') }),
+  examParticipant: (examId, studentId) => ({
+    collection: COLLECTIONS.examParticipants,
+    docId: buildExamParticipantDocId(examId, studentId),
+  }),
   result: (resultId) => ({ collection: COLLECTIONS.results, docId: cleanId(resultId, 'result') }),
   grade: (gradeId) => ({ collection: COLLECTIONS.grades, docId: cleanId(gradeId, 'grade') }),
   position: (positionId) => ({ collection: COLLECTIONS.positions, docId: cleanId(positionId, 'position') }),
@@ -105,10 +122,10 @@ export const ensureFirebaseAuth = async () => {
   return ensureFirebaseAnonymousAuth();
 };
 
-export const saveDocument = async (docRef, data, options = {}) => {
+export const saveDocument = async (docRef, data) => {
   if (!docRef) return false;
   const { collection, docId, schoolId } = docRef;
-  return dbSaveDoc(collection, docId, data, schoolId || 'PROGGA_DEFAULT', options);
+  return dbSaveDoc(collection, docId, data, schoolId || 'PROGGA_DEFAULT');
 };
 
 export const deleteDocument = async (docRef) => {
@@ -195,9 +212,7 @@ export const getTeacherPanelData = async (schoolId) => {
     timeSlots: data.timeSlots || [
       "৯:০০-৯:৫০", "৯:৫০-১০:৩৫", "১০:৩৫-১১:২০",
       "১১:২০-১২:০৫", "১২:০৫-১২:৫০", "১:৩০-২:১০", "২:১০-২:৫০"
-    ],
-    examSessions: data.examSessions || [],
-    storedResults: data.storedResults || [],
+    ]
   } : null;
 };
 
@@ -313,31 +328,13 @@ export const saveSubjectRecord = (subjectName, schoolId) => {
   );
 };
 
-export const saveGroupSubjectRecord = ({
-  classId,
-  className,
-  classIdx,
-  groupName,
-  subjects = [],
-  subjectOrders = null,
-  nextSubjectOrder = null,
-  schoolId,
-}) => {
+export const saveGroupSubjectRecord = ({ classId, className, classIdx, groupName, subjects = [], schoolId }) => {
   const effectiveClassKey = classId ?? classIdx;
   const docId = buildGroupSubjectDocId(effectiveClassKey, groupName);
   return saveDocument(
     withSchoolRef(refs.groupSubject(effectiveClassKey, groupName), schoolId),
     withWriteMetadata(
-      {
-        id: docId,
-        classId: effectiveClassKey,
-        className,
-        classIdx,
-        groupName,
-        subjects,
-        ...(subjectOrders ? { subjectOrders } : {}),
-        ...(nextSubjectOrder != null ? { nextSubjectOrder } : {}),
-      },
+      { id: docId, classId: effectiveClassKey, className, classIdx, groupName, subjects },
       schoolId ? { schoolId } : {}
     )
   );
@@ -375,50 +372,8 @@ export const removeStoredResultFromLocal = (resultId, schoolId) => {
 
 export const saveResultEntry = async (result, schoolId) => {
   if (!result) return false;
-  const resolvedSchoolId = schoolId || result.schoolId;
-
-  // Enforce exam -> class -> group -> subject relationship before persisting
-  if (result.examId && result.examId !== 'current') {
-    const examDoc = await getDocumentData(withSchoolRef(refs.exam(result.examId), resolvedSchoolId)).catch(() => null);
-    if (examDoc && examDoc.status !== 'deleted') {
-      const norm = (v) => String(v || '').trim().toLowerCase();
-      if (examDoc.targetClass && result.class && norm(examDoc.targetClass) !== norm(result.class)) {
-        throw new Error(`Invalid class "${result.class}" for exam "${examDoc.name || result.examId}".`);
-      }
-      const examGroup = norm(examDoc.targetGroup);
-      const examGroupId = norm(examDoc.targetGroupId);
-      const resGroup = norm(result.group || result.section);
-      const resGroupId = norm(result.groupId);
-      const isExamGroupScoped = Boolean(examGroupId || (examGroup && examGroup !== 'all' && examGroup !== 'general'));
-      if (isExamGroupScoped && (resGroup || resGroupId)) {
-        const idMatch = Boolean(examGroupId && resGroupId && examGroupId === resGroupId);
-        const nameMatch = Boolean(examGroup && resGroup && examGroup === resGroup);
-        if (!idMatch && !nameMatch) {
-          throw new Error(`Invalid group "${result.group || result.section || result.groupId}" for exam "${examDoc.name || result.examId}" (expected "${examDoc.targetGroup}").`);
-        }
-      }
-      const allowedSet = new Set();
-      if (examDoc.subjectRules && typeof examDoc.subjectRules === 'object') {
-        Object.entries(examDoc.subjectRules).forEach(([sub, rule]) => {
-          if (sub && rule && rule.included !== false) allowedSet.add(norm(sub));
-        });
-      }
-      if (allowedSet.size === 0 && Array.isArray(examDoc.subjectOrder)) {
-        examDoc.subjectOrder.forEach((sub) => sub && allowedSet.add(norm(sub)));
-      }
-      if (examDoc.optionalSnapshot?.optionalSubjectEnabled) {
-        (examDoc.optionalSnapshot.compulsorySubjects || []).forEach((s) => s && allowedSet.add(norm(s)));
-        (examDoc.optionalSnapshot.optionalSubjects || []).forEach((o) => {
-          if (o?.subjectName && o.status !== 'Inactive') allowedSet.add(norm(o.subjectName));
-        });
-      }
-      if (allowedSet.size > 0 && result.subject && !allowedSet.has(norm(result.subject))) {
-        throw new Error(`Subject "${result.subject}" is not configured in exam "${examDoc.name || result.examId}".`);
-      }
-    }
-  }
-
   const resultId = result.id || result.resultId || buildResultDocId(result);
+  const resolvedSchoolId = schoolId || result.schoolId;
   const updatedResult = { ...result, id: resultId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) };
   saveStoredResultToLocal(updatedResult, resolvedSchoolId);
   return saveDocument(withSchoolRef(refs.result(resultId), resolvedSchoolId), withWriteMetadata(updatedResult));
@@ -430,8 +385,259 @@ export const deleteResultEntry = (resultId, schoolId) => {
 };
 
 export const getResultsForStudent = async (studentId, schoolId) => {
-  const allResults = await dbGetDocs(COLLECTIONS.results, schoolId);
-  return allResults.filter(r => String(r.studentId) === String(studentId));
+  const uid = String(studentId || '').trim();
+  if (!uid) return [];
+  const exactResults = await dbQueryDocs(
+    COLLECTIONS.results,
+    [{ field: 'studentId', op: '==', value: uid }],
+    schoolId
+  );
+  if (exactResults.length > 0) return exactResults;
+  const lowerUid = uid.toLowerCase();
+  if (lowerUid !== uid) {
+    return dbQueryDocs(
+      COLLECTIONS.results,
+      [{ field: 'studentId', op: '==', value: lowerUid }],
+      schoolId
+    );
+  }
+  return [];
+};
+
+export const subscribeToStudentResults = (studentId, onNext, onError, schoolId) => {
+  const uid = String(studentId || '').trim();
+  if (!uid) return () => {};
+  return dbSubscribeToQuery(
+    COLLECTIONS.results,
+    [{ field: 'studentId', op: '==', value: uid }],
+    (results) => {
+      if (typeof onNext === 'function') onNext(createQuerySnapAdapter(results));
+    },
+    onError,
+    schoolId
+  );
+};
+
+export const getStoredExamParticipantsFromLocal = (examId, schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage || !examId) return [];
+  try {
+    const raw = window.localStorage.getItem(`scholasticbase_exam_participants_${schoolId || 'PROGGA_DEFAULT'}_${examId}`);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+};
+
+export const saveStoredExamParticipantsToLocal = (examId, participants = [], schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage || !examId) return;
+  try {
+    window.localStorage.setItem(
+      `scholasticbase_exam_participants_${schoolId || 'PROGGA_DEFAULT'}_${examId}`,
+      JSON.stringify(Array.isArray(participants) ? participants : [])
+    );
+  } catch {}
+};
+
+export const removeExamParticipantsFromLocal = (examId, schoolId) => {
+  if (typeof window === 'undefined' || !window.localStorage || !examId) return;
+  try {
+    window.localStorage.removeItem(`scholasticbase_exam_participants_${schoolId || 'PROGGA_DEFAULT'}_${examId}`);
+  } catch {}
+};
+
+export const enrollExamParticipants = async (exam, participants = [], schoolId) => {
+  const examId = String(exam?.examId || exam?.id || exam?.key || '').trim();
+  if (!examId) return [];
+  const resolvedSchoolId = schoolId || exam?.schoolId || 'PROGGA_DEFAULT';
+
+  const dedupMap = new Map();
+  (participants || []).forEach((p) => {
+    if (!p || !p.studentId) return;
+    const docId = p.participantId || p.id || buildExamParticipantDocId(examId, p.studentId);
+    dedupMap.set(docId, {
+      ...p,
+      id: docId,
+      participantId: docId,
+      examId,
+      schoolId: p.schoolId || resolvedSchoolId,
+      enrollmentStatus: p.enrollmentStatus || PARTICIPANT_STATUS.ENROLLED,
+    });
+  });
+
+  const normalized = Array.from(dedupMap.values());
+  saveStoredExamParticipantsToLocal(examId, normalized, resolvedSchoolId);
+
+  if (normalized.length > 0) {
+    const batchItems = normalized.map((item) => ({ docId: item.id, data: item }));
+    await dbSaveBatchDocs(COLLECTIONS.examParticipants, batchItems, resolvedSchoolId);
+  }
+  return normalized;
+};
+
+export const getExamParticipants = async (examId, schoolId, scope = null) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return [];
+  const docs = await dbQueryDocs(
+    COLLECTIONS.examParticipants,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    schoolId
+  );
+  const filtered = docs.filter((p) => {
+    if (!p || p.enrollmentStatus === PARTICIPANT_STATUS.WITHDRAWN) return false;
+    if (!matchesSchoolId(p.schoolId, schoolId)) return false;
+    if (scope) {
+      if (scope.branchId && p.branchId && normalizeBranchId(p.branchId) !== scope.branchId) return false;
+      if (scope.classId && p.classId && cleanSlug(p.classId, '') !== cleanSlug(scope.classId, '')) return false;
+      if (scope.examScope === EXAM_SCOPES.GROUP && scope.groupId) {
+        return String(p.groupId || '').trim().toLowerCase() === String(scope.groupId).trim().toLowerCase();
+      }
+    }
+    return true;
+  });
+  saveStoredExamParticipantsToLocal(cleanExamId, filtered, schoolId);
+  return filtered;
+};
+
+export const subscribeToExamParticipants = (examId, onNext, onError, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return () => {};
+  return dbSubscribeToQuery(
+    COLLECTIONS.examParticipants,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    (docs) => {
+      const activeDocs = (docs || []).filter((p) => p && p.enrollmentStatus !== PARTICIPANT_STATUS.WITHDRAWN);
+      saveStoredExamParticipantsToLocal(cleanExamId, activeDocs, schoolId);
+      if (typeof onNext === 'function') onNext(activeDocs);
+    },
+    onError,
+    schoolId
+  );
+};
+
+export const deleteExamParticipantsForExam = async (examId, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return true;
+  removeExamParticipantsFromLocal(cleanExamId, schoolId);
+  const existing = await dbQueryDocs(
+    COLLECTIONS.examParticipants,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    schoolId
+  );
+  const docIds = existing.map((d) => d.id || d._docId).filter(Boolean);
+  if (docIds.length > 0) {
+    await dbDeleteBatchDocs(COLLECTIONS.examParticipants, docIds, schoolId);
+  }
+  return true;
+};
+
+export const syncExamParticipants = async ({
+  exam,
+  classObj,
+  existingParticipants = [],
+  examResults = [],
+  schoolId,
+  forceConfirm = false,
+}) => {
+  const scope = resolveExamScope(exam, classObj ? [classObj] : []);
+  if (!scope.isValid) {
+    throw new Error(scope.configErrorMessage || 'Cannot sync participants for an exam without a valid Group/Class scope.');
+  }
+
+  const eligible = selectEligibleParticipantsForExam({ exam, classObj, schoolId });
+  const diff = diffExamParticipants({
+    existingParticipants,
+    currentEligibleParticipants: eligible,
+    examResults,
+  });
+
+  if (diff.hasExistingMarks && !forceConfirm && diff.hasChanges) {
+    return {
+      requiresConfirmation: true,
+      diff,
+      participants: existingParticipants,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const resolvedSchoolId = schoolId || exam?.schoolId || 'PROGGA_DEFAULT';
+
+  // Preserve historical marks: withdrawn participants who have marks stay marked withdrawn (never deleting their marks)
+  const withdrawnItems = diff.toRemove.map((p) => ({
+    ...p,
+    enrollmentStatus: PARTICIPANT_STATUS.WITHDRAWN,
+    withdrawnAt: now,
+    updatedAt: now,
+  }));
+
+  const enrolledItems = eligible.map((p) => ({
+    ...p,
+    updatedAt: now,
+  }));
+
+  const batchItems = [...enrolledItems, ...withdrawnItems].map((item) => ({
+    docId: item.id || buildExamParticipantDocId(scope.examId, item.studentId),
+    data: item,
+  }));
+
+  if (batchItems.length > 0) {
+    await dbSaveBatchDocs(COLLECTIONS.examParticipants, batchItems, resolvedSchoolId);
+  }
+  saveStoredExamParticipantsToLocal(scope.examId, enrolledItems, resolvedSchoolId);
+
+  return {
+    requiresConfirmation: false,
+    diff,
+    participants: enrolledItems,
+  };
+};
+
+export const getResultsForExam = async (examId, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return [];
+  return dbQueryDocs(
+    COLLECTIONS.results,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    schoolId
+  );
+};
+
+export const subscribeToExamResults = (examId, onNext, onError, schoolId) => {
+  const cleanExamId = String(examId || '').trim();
+  if (!cleanExamId) return () => {};
+  return dbSubscribeToQuery(
+    COLLECTIONS.results,
+    [{ field: 'examId', op: '==', value: cleanExamId }],
+    (results) => {
+      if (typeof onNext === 'function') onNext(createQuerySnapAdapter(results));
+    },
+    onError,
+    schoolId
+  );
+};
+
+export const validateAndSaveResultEntry = async ({
+  result,
+  exam,
+  classes = [],
+  participants = [],
+  schoolId,
+}) => {
+  const check = validateResultWriteScope({ result, exam, classes, participants, schoolId });
+  if (!check.valid) {
+    throw new Error(check.error);
+  }
+  const { scope } = check;
+  const enrichedResult = {
+    ...result,
+    examId: scope.examId,
+    branchId: scope.branchId,
+    classId: scope.classId,
+    examScope: scope.examScope,
+    ...(scope.examScope === EXAM_SCOPES.GROUP
+      ? { groupId: scope.groupId, group: scope.groupName, section: scope.groupName }
+      : { groupId: result.groupId || '' }),
+  };
+  return saveResultEntry(enrichedResult, schoolId);
 };
 
 export const purgeResultsForStudents = async (deletedStudents = [], schoolId) => {
@@ -452,8 +658,7 @@ export const saveExamSession = async (examSession, schoolId) => {
   const resolvedSchoolId = schoolId || examSession.schoolId;
   return saveDocument(
     withSchoolRef(refs.exam(examId), resolvedSchoolId),
-    withWriteMetadata({ ...examSession, id: examId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) }),
-    { merge: false }
+    withWriteMetadata({ ...examSession, id: examId, ...(resolvedSchoolId ? { schoolId: resolvedSchoolId } : {}) })
   );
 };
 
@@ -512,30 +717,6 @@ export const subscribeToResults = (onNext, onError, schoolId) => {
     },
     onError,
     1500,
-    schoolId
-  );
-};
-
-export const subscribeToExamResults = (examId, onNext, onError, schoolId) => {
-  const cleanExamId = String(examId || '').trim();
-  if (!cleanExamId) return () => {};
-  return dbSubscribeToQuery(
-    COLLECTIONS.results,
-    [{ field: 'examId', op: '==', value: cleanExamId }],
-    (results) => {
-      if (typeof onNext === 'function') onNext(createQuerySnapAdapter(results));
-    },
-    onError,
-    schoolId
-  );
-};
-
-export const queryResultsByExam = async (examId, schoolId) => {
-  const cleanExamId = String(examId || '').trim();
-  if (!cleanExamId) return [];
-  return dbQueryDocs(
-    COLLECTIONS.results,
-    [{ field: 'examId', op: '==', value: cleanExamId }],
     schoolId
   );
 };

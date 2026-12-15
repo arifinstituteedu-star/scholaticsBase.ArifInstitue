@@ -1,14 +1,18 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { parseAdminRoute, buildAdminPath } from '../utils/routePersistence.js';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import { SCHOOL_BRANCHES, getBranchKeyByClass, filterClassesByBranch, extractClassNumber, getResolvedBranches, getActiveBranchKeys, sortClasses } from '../utils/schoolResolver.js';
-import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc, saveUserAccount, saveStudentProfile, saveTeacherProfile, subscribeToExams, saveExamSession, deleteExamSession } from '../api/dataSchema.js';
+import { subscribeToTeacherPanelData, saveTeacherPanelData, saveClassRecord, purgeResultsForStudents, getUserAccountFresh, saveSchoolProfile as saveSchoolProfileDoc, saveUserAccount, saveStudentProfile, saveTeacherProfile, subscribeToExams, saveExamSession, deleteExamSession, enrollExamParticipants, deleteExamParticipantsForExam, getResultsForExam, ensureFirebaseAuth } from '../api/dataSchema.js';
+import { EXAM_SCOPES, buildExamDocument, getClassGroupsWithIds, resolveClassRecord, resolveGroupInfo, selectEligibleParticipantsForExam } from '../utils/examScope.js';
 import { readStorage, writeStorage } from '../utils/schoolData.js';
 import useConfirm from '../hooks/useConfirm.js';
+import useAlert from '../hooks/useAlert.js';
+import ExamConfigModal from './ExamConfigModal.jsx';
+import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
+import { saveDynamicExamChanges } from '../api/subjectCascadeService.js';
 import PrintContainer from './PrintContainer.jsx';
 import FeeManagementSystem from './FeeManagementSystem.jsx';
 import AddNoticeModal from './AddNoticeModal.jsx';
@@ -20,8 +24,6 @@ import { convertToWebP } from '../utils/imageOptimizer.js';
 import SectionErrorBoundary from './SectionErrorBoundary.jsx';
 import OptionalSubjectSettingsModal from './OptionalSubjectSettingsModal.jsx';
 import { loadOptionalConfig, readOptionalConfigLocal, getClassOptionalSettings, subscribeToOptionalConfig } from '../api/optionalSubjects.js';
-import { normalizeRoll, findDuplicateRollStudent, sortStudentsByRoll } from '../utils/studentRoll.js';
-import { resolveClassGroupEntry } from '../utils/examStudentFilter.js';
 
 /* ──────────────────────────────────────────
    SVG Icons
@@ -267,10 +269,9 @@ function AddTeacherModal({ onClose, onAdd }) {
 }
 
 /* Add Student Modal */
-function AddStudentModal({ onClose, onAdd, classNum, existingStudents = [] }) {
-  const [form, setForm] = useState({ name: '', roll: '', age: '', birthday: '', fatherName: '', motherName: '', admissionDate: new Date().toISOString().split('T')[0] });
+function AddStudentModal({ onClose, onAdd, classNum }) {
+  const [form, setForm] = useState({ name: '', age: '', birthday: '', fatherName: '', motherName: '', admissionDate: new Date().toISOString().split('T')[0] });
   const [profilePicPreview, setProfilePicPreview] = useState(null);
-  const [error, setError] = useState('');
 
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
@@ -288,22 +289,9 @@ function AddStudentModal({ onClose, onAdd, classNum, existingStudents = [] }) {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    const cleanName = form.name.trim();
-    const cleanRoll = normalizeRoll(form.roll);
-    if (!cleanName || !cleanRoll || !form.age) {
-      setError('Full name, roll number, and age are required.');
-      return;
-    }
-    const duplicate = findDuplicateRollStudent(existingStudents, cleanRoll);
-    if (duplicate) {
-      setError(`Roll number "${cleanRoll}" already exists in this class.`);
-      return;
-    }
-    setError('');
+    if (!form.name.trim() || !form.age) return;
     onAdd({
       ...form,
-      name: cleanName,
-      roll: cleanRoll,
       profilePic: profilePicPreview,
       id: `STU-${Date.now().toString().slice(-6)}`,
     });
@@ -331,18 +319,9 @@ function AddStudentModal({ onClose, onAdd, classNum, existingStudents = [] }) {
             <input id="adm-student-pic" type="file" accept="image/*" onChange={handleFileChange} style={{ display: 'none' }} />
           </div>
           <div className="tp-form-grid">
-            {error && (
-              <div className="tp-form-group tp-form-full" style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
-                {error}
-              </div>
-            )}
             <div className="tp-form-group tp-form-full">
               <label className="tp-form-label">Full Name *</label>
               <input className="tp-form-input" type="text" placeholder="e.g. John Doe" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
-            </div>
-            <div className="tp-form-group">
-              <label className="tp-form-label">Roll Number *</label>
-              <input className="tp-form-input" type="text" placeholder="e.g. 100" value={form.roll} onChange={e => { setForm({ ...form, roll: e.target.value }); setError(''); }} required />
             </div>
             <div className="tp-form-group">
               <label className="tp-form-label">Age *</label>
@@ -376,7 +355,7 @@ function AddStudentModal({ onClose, onAdd, classNum, existingStudents = [] }) {
 }
 
 /* Edit Student Modal */
-function EditStudentModal({ student, classColor, onClose, onSave, existingStudents = [] }) {
+function EditStudentModal({ student, classColor, onClose, onSave }) {
   const [form, setForm] = useState({
     name: student.name || '',
     roll: student.roll || '',
@@ -388,7 +367,6 @@ function EditStudentModal({ student, classColor, onClose, onSave, existingStuden
     address: student.address || '',
   });
   const [profilePicPreview, setProfilePicPreview] = useState(student.profilePic || null);
-  const [error, setError] = useState('');
 
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
@@ -406,23 +384,12 @@ function EditStudentModal({ student, classColor, onClose, onSave, existingStuden
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    const cleanName = form.name.trim();
-    const cleanRoll = normalizeRoll(form.roll);
-    if (!cleanName || !cleanRoll) {
-      setError('Full name and roll number are required.');
-      return;
-    }
-    const duplicate = findDuplicateRollStudent(existingStudents, cleanRoll, { excludeStudentId: student.id });
-    if (duplicate) {
-      setError(`Roll number "${cleanRoll}" already exists in this class.`);
-      return;
-    }
-    setError('');
+    if (!form.name.trim()) return;
     onSave({
       ...student,
       ...form,
-      name: cleanName,
-      roll: cleanRoll,
+      name: form.name.trim(),
+      roll: form.roll.trim(),
       age: form.age,
       profilePic: profilePicPreview,
     });
@@ -450,11 +417,6 @@ function EditStudentModal({ student, classColor, onClose, onSave, existingStuden
             <input id="adm-edit-student-pic" type="file" accept="image/*" onChange={handleFileChange} style={{ display: 'none' }} />
           </div>
           <div className="tp-form-grid">
-            {error && (
-              <div className="tp-form-group tp-form-full" style={{ padding: '8px 12px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', fontSize: 12.5, fontWeight: 600 }}>
-                {error}
-              </div>
-            )}
             <div className="tp-form-group tp-form-full">
               <label className="tp-form-label">Full Name *</label>
               <input className="tp-form-input" type="text" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} required />
@@ -499,7 +461,7 @@ function EditStudentModal({ student, classColor, onClose, onSave, existingStuden
 }
 
 /* Add Exam Modal (Syncs directly with Teacher Panel exams) */
-function AddExamModal({ onClose, onAdd, classes = [] }) {
+function AddExamModal({ onClose, onAdd, classes = [], schoolId = 'PROGGA_DEFAULT', actorName = 'Administrator' }) {
   const classNames = useMemo(() => {
     const fromSchool = sortClasses((Array.isArray(classes) ? classes : []).map((c) => c?.className).filter(Boolean));
     return fromSchool.length > 0 ? fromSchool : ORDINALS.map((ord) => `Class ${ord}`);
@@ -510,88 +472,97 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
     subject: '',
     date: '',
     targetClass: classNames[0] || 'Class One',
-    targetGroup: 'All',
+    examScope: EXAM_SCOPES.GROUP,
+    groupId: '',
     time: '',
   });
 
   const selectedClassObj = useMemo(
-    () => (Array.isArray(classes) ? classes : []).find((c) => c?.className === form.targetClass) || null,
+    () => resolveClassRecord(classes, form.targetClass),
     [classes, form.targetClass]
   );
-
-  const availableGroups = useMemo(() => {
-    if (!selectedClassObj) return [];
-    const seen = new Set();
-    const list = [];
-    const addGrp = (g) => {
-      const resolved = resolveClassGroupEntry(selectedClassObj, g);
-      const name = resolved.name || '';
-      if (!name || seen.has(name.toLowerCase())) return;
-      seen.add(name.toLowerCase());
-      list.push({ id: resolved.id || '', name });
-    };
-    (selectedClassObj.groups || []).forEach(addGrp);
-    if (selectedClassObj.groupSubjects) {
-      Object.keys(selectedClassObj.groupSubjects).forEach(addGrp);
-    }
-    return list;
-  }, [selectedClassObj]);
+  const classGroups = useMemo(
+    () => getClassGroupsWithIds(selectedClassObj),
+    [selectedClassObj]
+  );
 
   useEffect(() => {
     if (classNames.length > 0 && !classNames.includes(form.targetClass)) {
-      setForm((prev) => ({ ...prev, targetClass: classNames[0], targetGroup: 'All' }));
+      setForm((prev) => ({ ...prev, targetClass: classNames[0] }));
     }
   }, [classNames, form.targetClass]);
 
   useEffect(() => {
-    if (availableGroups.length === 0 && form.targetGroup !== 'General') {
-      setForm((prev) => ({ ...prev, targetGroup: 'General' }));
-    } else if (
-      availableGroups.length > 0 &&
-      form.targetGroup !== 'All' &&
-      !availableGroups.some((g) => g.name.toLowerCase() === String(form.targetGroup || '').toLowerCase())
-    ) {
-      setForm((prev) => ({ ...prev, targetGroup: 'All' }));
+    if (classGroups.length > 0) {
+      if (!classGroups.some((g) => g.groupId === form.groupId)) {
+        setForm((prev) => ({ ...prev, groupId: classGroups[0].groupId }));
+      }
+    } else {
+      setForm((prev) => ({ ...prev, groupId: 'general' }));
     }
-  }, [availableGroups, form.targetGroup]);
+  }, [classGroups, form.groupId]);
+
+  const selectedGroupObj = useMemo(
+    () => classGroups.find((g) => g.groupId === form.groupId) || classGroups[0] || { groupId: 'general', groupName: 'General' },
+    [classGroups, form.groupId]
+  );
+
+  const previewParticipantsCount = useMemo(() => {
+    if (!selectedClassObj) return 0;
+    const effectiveScope = classGroups.length > 0 ? form.examScope : EXAM_SCOPES.CLASS;
+    const draftExam = {
+      examId: 'preview',
+      name: form.name || 'Preview',
+      branchId: getBranchKeyByClass(form.targetClass) || 'secondary',
+      classId: selectedClassObj.classId || selectedClassObj.id || form.targetClass,
+      targetClass: form.targetClass,
+      examScope: effectiveScope,
+      groupId: effectiveScope === EXAM_SCOPES.GROUP ? selectedGroupObj.groupId : null,
+      targetGroup: effectiveScope === EXAM_SCOPES.GROUP ? selectedGroupObj.groupName : 'All Groups',
+    };
+    return selectEligibleParticipantsForExam({ exam: draftExam, classObj: selectedClassObj, schoolId }).length;
+  }, [selectedClassObj, classGroups.length, form.examScope, form.name, form.targetClass, selectedGroupObj, schoolId]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
     const examName = (form.name || form.subject || '').trim();
     if (!examName) return;
-    const slug = (str) =>
-      String(str || '')
-        .toLowerCase()
-        .replace(/[^\w\s\u0980-\u09FF-]/g, '')
-        .replace(/[\s_]+/g, '-')
-        .replace(/-+/g, '-')
-        .replace(/^-+|-+$/g, '');
-    const branchKey = getBranchKeyByClass(form.targetClass) || 'secondary';
-    const resolvedGroup = availableGroups.length > 0
-      ? (form.targetGroup === 'All' ? { id: '', name: 'All' } : resolveClassGroupEntry(selectedClassObj, form.targetGroup))
-      : { id: '', name: 'General' };
-    const effectiveGroupName = resolvedGroup.name || 'All';
-    const groupSlug = effectiveGroupName && effectiveGroupName !== 'All' ? `-${slug(effectiveGroupName)}` : '';
-    const examId = `${slug(examName)}-${branchKey}-${slug(form.targetClass)}${groupSlug}`;
+    const branchId = getBranchKeyByClass(form.targetClass) || 'secondary';
+    const effectiveScope = classGroups.length > 0 ? form.examScope : EXAM_SCOPES.CLASS;
     const subjectName = form.subject.trim();
-    const subjectRules = subjectName
-      ? { [subjectName]: { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true } }
-      : {};
+    const groupSubjectList = effectiveScope === EXAM_SCOPES.GROUP
+      ? (selectedClassObj?.groupSubjects?.[selectedGroupObj.groupName] || [])
+      : [];
+    const subjectRules = {};
+    if (subjectName) {
+      subjectRules[subjectName] = { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true };
+    } else if (Array.isArray(groupSubjectList) && groupSubjectList.length > 0) {
+      groupSubjectList.forEach((sub) => {
+        if (sub) subjectRules[sub] = { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true };
+      });
+    }
 
-    onAdd({
-      examId,
-      id: examId,
-      key: examId,
-      name: examName,
-      branchKey,
+    const examDoc = buildExamDocument({
+      examName,
+      branchId,
+      classObj: selectedClassObj,
       targetClass: form.targetClass,
-      ...(selectedClassObj?.classId ? { targetClassId: selectedClassObj.classId } : {}),
-      targetGroup: effectiveGroupName,
-      ...(resolvedGroup.id ? { targetGroupId: resolvedGroup.id } : {}),
+      examScope: effectiveScope,
+      groupInput: effectiveScope === EXAM_SCOPES.GROUP ? selectedGroupObj.groupName : null,
+      explicitGroupId: effectiveScope === EXAM_SCOPES.GROUP ? selectedGroupObj.groupId : null,
       subjectRules,
-      ...(form.date ? { date: form.date } : {}),
-      ...(form.time ? { time: form.time.trim() } : {}),
+      participantCount: previewParticipantsCount,
+      participantsInitialized: true,
+      schoolId,
+      actorName,
+      extraFields: {
+        ...(form.date ? { date: form.date } : {}),
+        ...(form.time ? { time: form.time.trim() } : {}),
+      },
     });
+    const participants = selectEligibleParticipantsForExam({ exam: examDoc, classObj: selectedClassObj, schoolId });
+    examDoc.participantCount = participants.length;
+    onAdd(examDoc, participants);
   };
 
   return (
@@ -619,7 +590,7 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
               <label className="tp-form-label">Time (Optional)</label>
               <input className="tp-form-input" type="text" placeholder="e.g. 10:00 AM" value={form.time} onChange={e => setForm({ ...form, time: e.target.value })} />
             </div>
-            <div className="tp-form-group tp-form-full">
+            <div className="tp-form-group">
               <label className="tp-form-label">Target Class *</label>
               <select className="tp-form-input" value={form.targetClass} onChange={e => setForm({ ...form, targetClass: e.target.value })} required>
                 {classNames.map(clsName => (
@@ -627,17 +598,42 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
                 ))}
               </select>
             </div>
-            {availableGroups.length > 0 && (
-              <div className="tp-form-group tp-form-full">
-                <label className="tp-form-label">Target Group</label>
-                <select className="tp-form-input" value={form.targetGroup} onChange={e => setForm({ ...form, targetGroup: e.target.value })}>
-                  <option value="All">All Groups (Combined)</option>
-                  {availableGroups.map(grp => (
-                    <option key={grp.id || grp.name} value={grp.name}>{grp.name}</option>
-                  ))}
-                </select>
-              </div>
+            {classGroups.length > 0 && (
+              <>
+                <div className="tp-form-group">
+                  <label className="tp-form-label">Exam Scope *</label>
+                  <select
+                    className="tp-form-input"
+                    value={form.examScope}
+                    onChange={e => setForm({ ...form, examScope: e.target.value })}
+                  >
+                    <option value={EXAM_SCOPES.GROUP}>Group-Specific (Selected Group Only)</option>
+                    <option value={EXAM_SCOPES.CLASS}>Class-Wide (All Groups)</option>
+                  </select>
+                </div>
+                {form.examScope === EXAM_SCOPES.GROUP && (
+                  <div className="tp-form-group tp-form-full">
+                    <label className="tp-form-label">Target Group *</label>
+                    <select
+                      className="tp-form-input"
+                      value={form.groupId}
+                      onChange={e => setForm({ ...form, groupId: e.target.value })}
+                      required
+                    >
+                      {classGroups.map((g) => (
+                        <option key={g.groupId} value={g.groupId}>{g.groupName}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </>
             )}
+            <div className="tp-form-group tp-form-full">
+              <div style={{ padding: '10px 12px', borderRadius: 8, background: '#f5f3ff', border: '1px solid #ddd6fe', fontSize: 12.5, fontWeight: 700, color: '#5b21b6' }}>
+                👥 Eligible Exam Participants: {previewParticipantsCount} student{previewParticipantsCount !== 1 ? 's' : ''}
+                {classGroups.length > 0 && form.examScope === EXAM_SCOPES.GROUP ? ` (${selectedGroupObj.groupName} only)` : ''}
+              </div>
+            </div>
           </div>
           <div className="tp-modal-footer">
             <button type="button" className="tp-modal-cancel-btn" onClick={onClose}>Cancel</button>
@@ -654,9 +650,34 @@ function AddExamModal({ onClose, onAdd, classes = [] }) {
 /* ──────────────────────────────────────────
    Main Component
    ────────────────────────────────────────── */
+const ADMIN_TAB_ROUTES = {
+  overview: '/admin',
+  accounts: '/admin/accounts',
+  teachers: '/admin/teachers',
+  students: '/admin/students',
+  exams: '/admin/exams',
+  notices: '/admin/notices',
+  fees: '/admin/fees',
+  profile: '/admin/profile',
+};
+
+function resolveAdminRouteState(pathname = '/admin') {
+  const normalized = String(pathname || '/admin').replace(/\/+$/, '');
+  const subPath = normalized === '/admin' ? '' : normalized.replace(/^\/admin\//, '');
+  if (subPath === '' || subPath === '/admin' || subPath === 'overview') return { activeTab: 'overview', matched: true };
+  if (subPath === 'accounts') return { activeTab: 'accounts', matched: true };
+  if (subPath === 'teachers') return { activeTab: 'teachers', matched: true };
+  if (subPath === 'students') return { activeTab: 'students', matched: true };
+  if (subPath === 'exams') return { activeTab: 'exams', matched: true };
+  if (subPath === 'notices') return { activeTab: 'notices', matched: true };
+  if (subPath === 'fees') return { activeTab: 'fees', matched: true };
+  if (subPath === 'profile') return { activeTab: 'profile', matched: true };
+  return { activeTab: 'overview', matched: false };
+}
+
 export default function AdminDashboard() {
-  const location = useLocation();
   const navigate = useNavigate();
+  const location = useLocation();
   const confirm = useConfirm();
   const { user, signOut, createUser, deleteUser } = useAuth();
   const viewerUid = String(user?.userId || '').trim().toLowerCase();
@@ -665,7 +686,8 @@ export default function AdminDashboard() {
   const { schoolProfile: rawSchoolProfile, setSchoolProfile, resetSchoolProfile } = useSchoolProfile();
   const { lang, setLanguage, t } = useLanguage();
   const schoolProfile = rawSchoolProfile || { schoolName: 'ScholasticBase', logo: '', adminEmail: 'admin@scholasticbase.edu' };
-  const activeTab = useMemo(() => parseAdminRoute(location.pathname), [location.pathname]); // overview, accounts, teachers, students, exams, notices, fees, profile
+  const routeState = useMemo(() => resolveAdminRouteState(location.pathname), [location.pathname]);
+  const activeTab = routeState.activeTab;
   const [menuOpen, setMenuOpen] = useState(false);
 
   // User Accounts forms
@@ -774,6 +796,11 @@ export default function AdminDashboard() {
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
   const [showOptionalSettingsModal, setShowOptionalSettingsModal] = useState(false);
+  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
+  const [editingExamAdmin, setEditingExamAdmin] = useState(null);
+  const [editingExamResultsAdmin, setEditingExamResultsAdmin] = useState([]);
+  const hasAuthoritativeExamsAdminRef = useRef(false);
+  const { showAlert } = useAlert();
 
   useEffect(() => {
     let active = true;
@@ -789,19 +816,36 @@ export default function AdminDashboard() {
       }
     };
     window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+    });
+    const unsubGroupSubs = subscribeToGroupSubjects(
+      activeSchoolId,
+      (docs) => {
+        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+      },
+      () => {}
+    );
+
     return () => {
       active = false;
       unsubRemote?.();
+      unsubGroupSubs?.();
       window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
     };
   }, [activeSchoolId]);
 
   useEffect(() => {
+    let active = true;
     setNotices(getNotices(activeSchoolId));
     const unsub = subscribeToNoticeUpdates((updatedNotices) => {
-      setNotices(updatedNotices);
+      if (active) setNotices(updatedNotices);
     }, activeSchoolId);
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [activeSchoolId]);
 
   const isEditingProfileRef = useRef(false);
@@ -942,6 +986,7 @@ export default function AdminDashboard() {
   }, [schoolProfile]);
 
   const isRemoteUpdate = useRef(false);
+  const skipAutoSaveRef = useRef(false);
   const [hasLoadedRemote, setHasLoadedRemote] = useState(false);
 
   useEffect(() => {
@@ -971,15 +1016,18 @@ export default function AdminDashboard() {
           const deletedKeys = getDeletedExamKeysAdmin(activeSchoolId);
           setExams((prev) => {
             const map = new Map();
-            (Array.isArray(prev) ? prev : []).forEach((ex) => {
+            const baseList = hasAuthoritativeExamsAdminRef.current ? (Array.isArray(prev) ? prev : []) : [];
+            remoteData.examSessions.forEach((ex) => {
               const k = getExamKey(ex);
               if (k && ex?.status !== 'deleted' && !deletedKeys.includes(k)) {
                 map.set(k, ex);
               }
             });
-            remoteData.examSessions.forEach((ex) => {
+            baseList.forEach((ex) => {
               const k = getExamKey(ex);
-              if (k && ex?.status !== 'deleted' && !deletedKeys.includes(k)) {
+              if (!k || ex?.status === 'deleted' || deletedKeys.includes(k)) return;
+              const existing = map.get(k);
+              if (!existing || String(ex.updatedAt || '') >= String(existing.updatedAt || '')) {
                 map.set(k, ex);
               }
             });
@@ -1016,21 +1064,14 @@ export default function AdminDashboard() {
     const unsubscribe = subscribeToExams(
       (snapshot) => {
         if (!active || !snapshot || !snapshot.docs) return;
-        const deletedKeys = getDeletedExamKeysAdmin(activeSchoolId);
+        hasAuthoritativeExamsAdminRef.current = true;
         const serverDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
           const examId = data.examId || item.id;
           return { key: item.id, id: item.id, examId, ...data };
         });
 
-        const localDocs = getStoredExamSessionsAdmin(activeSchoolId);
         const map = new Map();
-        localDocs.forEach((item) => {
-          const id = getExamKey(item);
-          if (id && item?.status !== 'deleted' && !deletedKeys.includes(id)) {
-            map.set(id, item);
-          }
-        });
         serverDocs.forEach((item) => {
           const id = getExamKey(item);
           if (id && item?.status !== 'deleted') {
@@ -1078,6 +1119,10 @@ export default function AdminDashboard() {
     if (!hasLoadedRemote) return;
     if (isRemoteUpdate.current) {
       isRemoteUpdate.current = false;
+      return;
+    }
+    if (skipAutoSaveRef.current) {
+      skipAutoSaveRef.current = false;
       return;
     }
     if (classes.length === 0 && teachers.length === 0) return;
@@ -1266,19 +1311,26 @@ export default function AdminDashboard() {
     }
   }, [classes, activeSchoolId]);
 
-  const handleTabClick = (tab) => {
-    const targetPath = buildAdminPath(tab);
-    if (location.pathname !== targetPath || location.search) {
-      navigate(targetPath);
+  useEffect(() => {
+    setSelectedClassIdx(null);
+    setSelectedBranchKey(null);
+  }, [activeSchoolId]);
+
+  useEffect(() => {
+    if (activeTab === 'accounts') {
+      loadAccounts();
     }
+  }, [activeTab]);
+
+  const handleTabClick = (tab) => {
     setMenuOpen(false);
     setDeleteMode(false);
     setSelectedIds(new Set());
-    setSelectedClassIdx(null);
-    setSelectedBranchKey(null);
-    if (tab === 'accounts') {
-      loadAccounts();
+    if (tab === 'students' && activeTab === 'students') {
+      setSelectedClassIdx(null);
+      setSelectedBranchKey(null);
     }
+    navigate(ADMIN_TAB_ROUTES[tab] || '/admin');
   };
 
   const handleCreateAccountSubmit = async (e) => {
@@ -1384,6 +1436,7 @@ export default function AdminDashboard() {
       };
 
       const nextClasses = sortClasses([...classes, newClass]);
+      skipAutoSaveRef.current = true;
       setClasses(nextClasses);
       writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
 
@@ -1413,6 +1466,7 @@ export default function AdminDashboard() {
     const deletedStudents = (targetClass?.students || []).map((s) => ({ ...s, class: targetClass?.className || className }));
 
     const nextClasses = classes.filter((_, idx) => idx !== globalIdx);
+    skipAutoSaveRef.current = true;
     setClasses(nextClasses);
     writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
 
@@ -1445,6 +1499,7 @@ export default function AdminDashboard() {
         students: (cls.students || []).map(student => student.id === updatedStudent.id ? updatedStudent : student),
       };
     });
+    skipAutoSaveRef.current = true;
     setClasses(nextClasses);
     writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
     setEditingStudent(null);
@@ -1464,6 +1519,7 @@ export default function AdminDashboard() {
   const executeDelete = async () => {
     if (activeTab === 'teachers') {
       const nextTeachers = teachers.filter(t => !selectedIds.has(t.email));
+      skipAutoSaveRef.current = true;
       setTeachers(nextTeachers);
       writeStorage('teacherPanelTeachers', nextTeachers, activeSchoolId);
       try {
@@ -1481,6 +1537,7 @@ export default function AdminDashboard() {
         if (idx !== selectedClassIdx) return cls;
         return { ...cls, students: (cls.students || []).filter(s => !selectedIds.has(s.id)) };
       });
+      skipAutoSaveRef.current = true;
       setClasses(nextClasses);
       writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
 
@@ -1502,7 +1559,10 @@ export default function AdminDashboard() {
       saveDeletedExamKeysAdmin(deletedKeys, activeSchoolId);
 
       try {
-        await Promise.all(idsToDelete.map((id) => deleteExamSession(id, activeSchoolId).catch(() => {})));
+        await Promise.all(idsToDelete.map(async (id) => {
+          await deleteExamSession(id, activeSchoolId).catch(() => {});
+          await deleteExamParticipantsForExam(id, activeSchoolId).catch(() => {});
+        }));
         await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId).catch(() => {});
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('schoolExamsUpdate', { detail: nextExams }));
@@ -1715,6 +1775,10 @@ export default function AdminDashboard() {
   const totalTeachers = safeTeachers.length;
   const totalStudents = safeClasses.reduce((acc, c) => acc + (Array.isArray(c?.students) ? c.students.length : 0), 0);
   const totalExams = safeExams.length;
+
+  if (!routeState.matched) {
+    return <Navigate to="/admin" replace />;
+  }
 
   return (
     <div className="tp-shell">
@@ -2717,6 +2781,7 @@ export default function AdminDashboard() {
                 onAdd={async (newT) => {
                   const teacherWithSchool = { ...newT, schoolId: activeSchoolId };
                   const nextTeachers = [...teachers, teacherWithSchool];
+                  skipAutoSaveRef.current = true;
                   setTeachers(nextTeachers);
                   writeStorage('teacherPanelTeachers', nextTeachers, activeSchoolId);
                   setShowAddTeacher(false);
@@ -3209,7 +3274,7 @@ export default function AdminDashboard() {
                     </div>
                   ) : (
                     <div className="tp-student-roster-grid" style={{ padding: 0 }}>
-                      {sortStudentsByRoll(targetStudents).map((s, idx) => (
+                      {targetStudents.map((s, idx) => (
                         <div key={s?.id || idx} className={`tp-student-roster-card ${deleteMode && selectedIds.has(s?.id) ? 'tp-card-selected' : ''}`} onClick={deleteMode ? () => toggleSelect(s?.id) : undefined} style={{ cursor: deleteMode ? 'pointer' : 'default' }}>
                           {deleteMode && (
                             <div className={`tp-roster-checkbox ${selectedIds.has(s?.id) ? 'tp-cb-checked' : ''}`}>
@@ -3258,7 +3323,7 @@ export default function AdminDashboard() {
                       signatures={['Prepared By', 'Class Teacher', 'Headmaster']}
                     >
                       <div className="printable-credentials-grid print-grid-2col">
-                        {sortStudentsByRoll(targetStudents).map((student, idx) => (
+                        {targetStudents.map((student, idx) => (
                           <div key={student?.id || idx} className="printable-card print-card-box">
                             <div className="printable-card-header">
                               <span className="printable-card-school school-mini-name">{schoolProfile?.schoolName || window.localStorage.getItem('schoolName') || 'ScholasticBase'}</span>
@@ -3296,7 +3361,6 @@ export default function AdminDashboard() {
                   {editingStudent && (
                     <EditStudentModal
                       student={editingStudent}
-                      existingStudents={targetStudents}
                       classColor={CLASS_COLORS[selectedClassIdx % CLASS_COLORS.length]}
                       onClose={() => setEditingStudent(null)}
                       onSave={handleUpdateStudent}
@@ -3320,15 +3384,13 @@ export default function AdminDashboard() {
                   {showAddStudent && (
                     <AddStudentModal
                       classNum={targetClass.classNum}
-                      existingStudents={targetStudents}
                       onClose={() => setShowAddStudent(false)}
                       onAdd={async (newS) => {
                         const existingStudents = Array.isArray(targetClass?.students) ? targetClass.students : [];
-                        const manualRoll = normalizeRoll(newS?.roll);
-                        if (!manualRoll) return;
+                        const nextRoll = String(existingStudents.length + 1).padStart(2, '0');
                         const studentWithDetails = {
                           ...newS,
-                          roll: manualRoll,
+                          roll: nextRoll,
                           className: targetClass?.className,
                           classNum: targetClass?.classNum,
                           schoolId: activeSchoolId,
@@ -3337,6 +3399,7 @@ export default function AdminDashboard() {
                           if (idx !== selectedClassIdx) return cls;
                           return { ...cls, students: [...existingStudents, studentWithDetails] };
                         });
+                        skipAutoSaveRef.current = true;
                         setClasses(nextClasses);
                         writeStorage('teacherPanelClasses', nextClasses, activeSchoolId);
                         setShowAddStudent(false);
@@ -3400,10 +3463,97 @@ export default function AdminDashboard() {
                           {e.date ? `Date: ${e.date}` : (e.branchKey ? `Branch: ${SCHOOL_BRANCHES[e.branchKey]?.name || e.branchKey}` : 'Active Session')}
                         </p>
                       </div>
+                      {!deleteMode && (
+                        <button
+                          type="button"
+                          title="Edit Exam & Subjects"
+                          onClick={async (ev) => {
+                            ev.stopPropagation();
+                            const exId = getExamKey(e);
+                            let resList = [];
+                            try {
+                              resList = await getResultsForExam(exId, activeSchoolId);
+                            } catch {}
+                            setEditingExamResultsAdmin(Array.isArray(resList) ? resList : []);
+                            setEditingExamAdmin(e);
+                          }}
+                          style={{
+                            marginLeft: 'auto',
+                            padding: '6px 10px',
+                            borderRadius: 8,
+                            border: '1px solid #bfdbfe',
+                            background: '#eff6ff',
+                            color: '#1d4ed8',
+                            fontWeight: 700,
+                            fontSize: 12,
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          ✏️ Edit
+                        </button>
+                      )}
                     </div>
                   );
                 })}
               </div>
+            )}
+
+            {editingExamAdmin && (
+              <ExamConfigModal
+                classes={classes}
+                groupSubjectsDocs={groupSubjectsDocs}
+                optionalConfig={optionalConfig}
+                initialExam={editingExamAdmin}
+                existingResultsForExam={editingExamResultsAdmin}
+                hasEnteredResults={editingExamResultsAdmin.length > 0}
+                schoolId={activeSchoolId}
+                actorId={user?.userId || user?.id || 'admin'}
+                actorName={user?.name || user?.userId || 'Administrator'}
+                onClose={() => {
+                  setEditingExamAdmin(null);
+                  setEditingExamResultsAdmin([]);
+                }}
+                onSave={async (savedExam, meta = {}) => {
+                  const resolvedId = getExamKey(editingExamAdmin);
+                  const candidateExam = {
+                    ...editingExamAdmin,
+                    ...savedExam,
+                    examId: resolvedId,
+                    id: resolvedId,
+                    key: resolvedId,
+                    schoolId: activeSchoolId,
+                  };
+                  try {
+                    await ensureFirebaseAuth();
+                    const res = await saveDynamicExamChanges({
+                      schoolId: activeSchoolId,
+                      existingExam: editingExamAdmin,
+                      updatedExam: candidateExam,
+                      classes,
+                      groupSubjectsDocs,
+                      optionalConfig,
+                      removedSubjects: meta?.removedSubjects || [],
+                      addedSubjects: meta?.addedSubjects || [],
+                      participants: meta?.participants || [],
+                      actorId: meta?.actorId || user?.userId || 'admin',
+                      actorName: meta?.actorName || user?.name || user?.userId || 'Administrator',
+                    });
+                    const persisted = res.exam || candidateExam;
+                    const nextExams = exams.map((item) => (getExamKey(item) === resolvedId ? persisted : item));
+                    setExams(nextExams);
+                    saveStoredExamSessionsAdmin(nextExams, activeSchoolId);
+                    if (typeof window !== 'undefined') {
+                      window.dispatchEvent(new CustomEvent('schoolExamsUpdate', { detail: nextExams }));
+                    }
+                    setEditingExamAdmin(null);
+                    setEditingExamResultsAdmin([]);
+                    showAlert(`Examination "${persisted.name}" updated successfully.`, 'Exam Updated', 'success');
+                  } catch (err) {
+                    showAlert(err?.message || 'Could not update examination.', 'Save Failed', 'error');
+                  }
+                }}
+              />
             )}
 
             <div className="tp-delete-section">
@@ -3423,8 +3573,10 @@ export default function AdminDashboard() {
             {showAddExam && (
               <AddExamModal
                 classes={classes}
+                schoolId={activeSchoolId}
+                actorName={user?.name || user?.userId || 'Admin'}
                 onClose={() => setShowAddExam(false)}
-                onAdd={async (newEx) => {
+                onAdd={async (newEx, participants = []) => {
                   const newKey = getExamKey(newEx);
                   const nextExams = [...exams.filter((item) => getExamKey(item) !== newKey), newEx];
                   setExams(nextExams);
@@ -3434,6 +3586,7 @@ export default function AdminDashboard() {
                   setShowAddExam(false);
                   try {
                     await saveExamSession(newEx, activeSchoolId);
+                    await enrollExamParticipants(newEx, participants, activeSchoolId).catch(() => {});
                     await saveTeacherPanelData({ examSessions: nextExams }, activeSchoolId).catch(() => {});
                     if (typeof window !== 'undefined') {
                       window.dispatchEvent(new CustomEvent('schoolExamsUpdate', { detail: nextExams }));

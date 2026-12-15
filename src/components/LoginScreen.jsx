@@ -1,6 +1,5 @@
 import { useEffect, useState, useRef } from 'react';
-import { useNavigate, useParams, useLocation } from 'react-router-dom';
-import { canUserAccessPath, getDefaultHomeForUser } from '../utils/routePersistence.js';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import useFormFields from '../hooks/useFormFields.js';
 import schoolHallway from '../school_hallway.webp';
@@ -163,24 +162,25 @@ export default function LoginScreen() {
   const { schoolProfile } = useSchoolProfile();
   const { lang, setLanguage, t } = useLanguage();
 
-  const resolvePostAuthTarget = (authUser) => {
-    const from = location.state?.from;
-    if (from?.pathname && canUserAccessPath(authUser, from.pathname)) {
-      return `${from.pathname}${from.search || ''}${from.hash || ''}`;
-    }
-    return getDefaultHomeForUser(authUser);
-  };
-
   useEffect(() => {
     if (user) {
       const validRoles = ['admin', 'teacher', 'student', 'principal'];
       const userRole = String(user?.role || '').toLowerCase();
       if (user.isSuperAdmin || validRoles.includes(userRole)) {
-        navigate(resolvePostAuthTarget(user), { replace: true });
+        const defaultTarget = user.isSuperAdmin ? '/admin' : `/${userRole}`;
+        const fromLoc = location.state?.from;
+        const fromPath = fromLoc?.pathname ? `${fromLoc.pathname}${fromLoc.search || ''}` : '';
+        const allowedPrefixes =
+          user.isSuperAdmin || userRole === 'admin'
+            ? ['/admin', '/teacher', '/student', '/principal']
+            : userRole === 'principal'
+              ? ['/principal', '/teacher', '/student']
+              : [`/${userRole}`];
+        const canResumeFrom = fromPath && allowedPrefixes.some((prefix) => fromPath === prefix || fromPath.startsWith(`${prefix}/`));
+        navigate(canResumeFrom ? fromPath : defaultTarget, { replace: true });
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, navigate]);
+  }, [user, navigate, location.state]);
 
   const { fields, handleChange } = useFormFields({
     userId: '',
@@ -296,7 +296,7 @@ export default function LoginScreen() {
         }
       }
 
-      const loggedUser = await signIn({
+      const user = await signIn({
         userId: fields.userId,
         password: fields.password,
         eiinNumber: fields.eiinNumber,
@@ -304,8 +304,8 @@ export default function LoginScreen() {
         accessMode,
         loginKey: fields.loginKey
       });
-      // Restore requested route if permitted, otherwise route to user's portal base
-      navigate(resolvePostAuthTarget(loggedUser), { replace: true });
+      // Super admins always navigate to /admin as their home base
+      navigate(user.isSuperAdmin ? '/admin' : `/${user.role}`, { replace: true });
     } catch (err) {
       setError(err.message || 'Incorrect username or password.');
     } finally {

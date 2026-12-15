@@ -1,22 +1,24 @@
 import { useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
-import { getDefaultHomeForUser } from '../utils/routePersistence.js';
 import { PortalSkeleton } from './SkeletonLoader.jsx';
 
-function RedirectNotice({ to, state = undefined, message, subtext = 'Redirecting you...' }) {
+function RedirectNotice({ to, message }) {
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
-    const timer = setTimeout(() => navigate(to, { replace: true, ...(state ? { state } : {}) }), 350);
+    const timer = setTimeout(() => {
+      navigate(to, { replace: true, state: { from: location } });
+    }, 350);
     return () => clearTimeout(timer);
-  }, [navigate, to, state]);
+  }, [navigate, to, location]);
 
   return (
     <div className="page-shell">
       <div className="page-shell-card">
         <p>{message}</p>
-        <small>{subtext}</small>
+        <small>Redirecting you to the login page...</small>
       </div>
     </div>
   );
@@ -24,7 +26,6 @@ function RedirectNotice({ to, state = undefined, message, subtext = 'Redirecting
 
 export default function ProtectedRoute({ children, allowedRoles = [] }) {
   const { user, loading } = useAuth();
-  const location = useLocation();
 
   if (loading) {
     return <PortalSkeleton message="Authenticating & verifying permissions..." />;
@@ -34,9 +35,7 @@ export default function ProtectedRoute({ children, allowedRoles = [] }) {
     return (
       <RedirectNotice
         to="/login"
-        state={{ from: location }}
         message="You must be signed in to view this page."
-        subtext="Redirecting you to the login page..."
       />
     );
   }
@@ -56,12 +55,10 @@ export default function ProtectedRoute({ children, allowedRoles = [] }) {
 
   // Standard role check
   if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(userRole)) {
-    const authorizedHome = getDefaultHomeForUser(user);
     return (
       <RedirectNotice
-        to={authorizedHome}
-        message="You do not have permission to view this panel."
-        subtext="Redirecting you to your authorized dashboard..."
+        to="/login"
+        message="You must be signed in with the correct role to view this page."
       />
     );
   }

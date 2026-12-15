@@ -1,222 +1,192 @@
-import { doc as fsDoc, runTransaction } from 'firebase/firestore';
-import { db as firestoreDb, ensureFirebaseAnonymousAuth, isFirebaseConfigured } from './firebaseClient.js';
-import { syncCacheAfterTransaction } from './firebaseDb.js';
 import {
   COLLECTIONS,
   buildGroupSubjectDocId,
+  cleanId,
   loadGroupSubjectRecords,
   saveGroupSubjectRecord,
+  saveSubjectRecord,
   subscribeToCollection,
 } from './dataSchema.js';
-import { ensureSubjectOrderMetadata, normalizeSubjectKey } from '../utils/subjectOrder.js';
+import { extractFirebaseErrorDetails, saveDoc as dbSaveDoc } from './firebaseDb.js';
+import { normalizeBranchId, cleanSlug } from '../utils/examScope.js';
 
-export const classifyFirebaseError = (err) => {
-  const code = String(err?.code || '').toLowerCase();
-  const message = String(err?.message || err || '').toLowerCase();
+export const normalizeSubjectNameList = (subjects = []) => (
+  Array.isArray(subjects)
+    ? [...new Set(subjects.map((s) => String(s || '').trim()).filter(Boolean))]
+    : []
+);
 
-  if (code.includes('permission-denied') || code.includes('unauthenticated') || message.includes('permission') || message.includes('insufficient')) {
+/**
+ * Builds structured, single-source-of-truth Group Subject Assignment entries
+ * preserving stable subjectId references and full academic scope.
+ */
+export const buildGroupSubjectAssignments = ({
+  schoolId = 'PROGGA_DEFAULT',
+  branchId = 'secondary',
+  classId,
+  className = '',
+  groupId,
+  groupName,
+  subjects = [],
+  existingAssignments = [],
+  assignmentType = 'normal',
+  now = new Date().toISOString(),
+}) => {
+  const normalizedNames = normalizeSubjectNameList(subjects);
+  const existingById = new Map();
+  (Array.isArray(existingAssignments) ? existingAssignments : []).forEach((item) => {
+    if (!item) return;
+    const sId = String(item.subjectId || cleanId(item.subjectName || item.name, 'subject')).trim();
+    if (sId) existingById.set(sId, item);
+  });
+
+  const resolvedBranchId = normalizeBranchId(branchId || className);
+  const resolvedClassId = String(classId || cleanSlug(className, 'class')).trim();
+  const resolvedGroupId = String(groupId || cleanSlug(groupName, 'group')).trim();
+
+  return normalizedNames.map((subjectName) => {
+    const subjectId = cleanId(subjectName, 'subject');
+    const prev = existingById.get(subjectId);
     return {
-      category: 'permission-denied',
-      userMessage: 'Permission denied: You do not have permission to modify group subjects. Please sign in again.',
+      schoolId: schoolId || 'PROGGA_DEFAULT',
+      branchId: resolvedBranchId,
+      classId: resolvedClassId,
+      groupId: resolvedGroupId,
+      groupName: String(groupName || '').trim(),
+      subjectId,
+      subjectName,
+      assignmentType: prev?.assignmentType || assignmentType,
+      isActive: prev?.isActive !== false,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
     };
-  }
-  if (code.includes('unavailable') || message.includes('offline') || message.includes('failed to get document')) {
-    return {
-      category: 'unavailable',
-      userMessage: 'Firebase service is temporarily unavailable or you are offline. Please check your connection and try again.',
-    };
-  }
-  if (code.includes('not-found')) {
-    return {
-      category: 'not-found',
-      userMessage: 'Target group subject record was not found in the database.',
-    };
-  }
-  if (code.includes('invalid-argument') || message.includes('invalid') || message.includes('document reference')) {
-    return {
-      category: 'invalid-reference',
-      userMessage: 'Invalid class or group reference. Please refresh and try again.',
-    };
-  }
-  if (message.includes('network') || message.includes('fetch') || message.includes('timeout')) {
-    return {
-      category: 'network',
-      userMessage: 'Network error while saving to Firebase. Please check your internet connection and retry.',
-    };
-  }
-  return {
-    category: 'unknown',
-    userMessage: err?.message || 'Failed to synchronize group subjects with Firebase.',
-  };
+  });
 };
 
-export const normalizeGroupSubjectList = (subjects) => {
-  if (!Array.isArray(subjects)) return [];
-  const seen = new Set();
-  const result = [];
-  for (const raw of subjects) {
-    const clean = String(raw || '').trim();
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(clean);
+export const extractActiveSubjectsFromGroupDoc = (entry) => {
+  if (!entry || typeof entry !== 'object') return [];
+  if (Array.isArray(entry.assignments) && entry.assignments.length > 0) {
+    return normalizeSubjectNameList(
+      entry.assignments
+        .filter((a) => a && a.isActive !== false && a.subjectName)
+        .map((a) => a.subjectName)
+    );
   }
-  return result;
+  return normalizeSubjectNameList(entry.subjects || []);
 };
 
 export const loadGroupSubjects = async (schoolId) => {
   try {
     return await loadGroupSubjectRecords(schoolId);
   } catch (err) {
-    const classified = classifyFirebaseError(err);
-    console.warn(`[groupSubjects] Load error (${classified.category}):`, err?.message || err);
-    return {};
+    const details = extractFirebaseErrorDetails(err, {
+      operation: 'loadGroupSubjects',
+      collection: COLLECTIONS.groupSubjects,
+    });
+    console.error('[groupSubjects] Load error:', details, err);
+    return [];
   }
 };
 export const loadGroupSubjectsFromFirestore = loadGroupSubjects;
 
-export const subscribeToGroupSubjects = (onNext, onError, schoolId) => {
+export const subscribeToGroupSubjects = (schoolId, onUpdate, onError) => {
   return subscribeToCollection(
     COLLECTIONS.groupSubjects,
     (docs) => {
-      if (typeof onNext === 'function') {
-        onNext(Array.isArray(docs) ? docs : []);
+      if (typeof onUpdate === 'function') {
+        onUpdate(Array.isArray(docs) ? docs : []);
       }
     },
     (err) => {
-      const classified = classifyFirebaseError(err);
-      console.warn(`[groupSubjects] Subscription error (${classified.category}):`, err?.message || err);
-      if (typeof onError === 'function') onError(err, classified);
+      if (typeof onError === 'function') onError(err);
     },
     1500,
     schoolId
   );
 };
 
-export const saveGroupSubjects = async (
-  { classId, className, classIdx, groupName, subjects, subjectOrders: passedOrders = null, nextSubjectOrder: passedNextOrder = null },
-  schoolId
-) => {
-  const cleanGroupName = String(groupName || '').trim();
-  if (!cleanGroupName) {
-    const err = new Error('Group name is required to save group subjects.');
-    err.code = 'invalid-argument';
-    throw err;
-  }
-
-  const normalizedSubjects = normalizeGroupSubjectList(subjects);
+export const saveGroupSubjects = async ({
+  classId,
+  className,
+  classIdx,
+  groupId,
+  groupName,
+  branchId,
+  subjects,
+  existingAssignments = [],
+}, schoolId) => {
+  const normalizedSubjects = normalizeSubjectNameList(subjects);
   const effectiveClassKey = classId ?? classIdx;
-  if (effectiveClassKey === undefined || effectiveClassKey === null || effectiveClassKey === '') {
-    const err = new Error('Class identifier is required to save group subjects.');
-    err.code = 'invalid-argument';
-    throw err;
-  }
+  const resolvedGroupId = String(groupId || cleanSlug(groupName, 'group')).trim();
+  const resolvedBranchId = normalizeBranchId(branchId || className);
+  const docId = buildGroupSubjectDocId(effectiveClassKey, groupName);
+  const now = new Date().toISOString();
 
-  const docId = buildGroupSubjectDocId(effectiveClassKey, cleanGroupName);
-  const resolvedSchoolId = schoolId || 'PROGGA_DEFAULT';
+  const assignments = buildGroupSubjectAssignments({
+    schoolId: schoolId || 'PROGGA_DEFAULT',
+    branchId: resolvedBranchId,
+    classId: String(effectiveClassKey),
+    className,
+    groupId: resolvedGroupId,
+    groupName,
+    subjects: normalizedSubjects,
+    existingAssignments,
+    now,
+  });
 
   try {
-    if (isFirebaseConfigured && firestoreDb) {
-      await ensureFirebaseAnonymousAuth();
-      const docRef = fsDoc(firestoreDb, COLLECTIONS.groupSubjects, String(docId));
-      const result = await runTransaction(firestoreDb, async (tx) => {
-        const snap = await tx.get(docRef);
-        const existingData = snap.exists() ? snap.data() : {};
-
-        // Migrate existing subjects once if subjectOrders is missing
-        const existingBase = ensureSubjectOrderMetadata(
-          existingData.subjects || [],
-          existingData.subjectOrders || passedOrders || {},
-          existingData.nextSubjectOrder ?? passedNextOrder
-        );
-
-        let nextOrder = existingBase.nextSubjectOrder;
-        const nextOrdersMap = {};
-        const nextSubjectsSet = new Set(normalizedSubjects.map((s) => normalizeSubjectKey(s)));
-
-        // Keep existing serials for subjects that remain active; assign new monotonic serials for newly added subjects
-        for (const sub of normalizedSubjects) {
-          const key = normalizeSubjectKey(sub);
-          if (existingBase.subjectOrders[key] != null) {
-            nextOrdersMap[key] = existingBase.subjectOrders[key];
-          } else if (passedOrders && passedOrders[key] != null && Number.isFinite(Number(passedOrders[key]))) {
-            nextOrdersMap[key] = Number(passedOrders[key]);
-            if (Number(passedOrders[key]) >= nextOrder) {
-              nextOrder = Number(passedOrders[key]) + 1;
-            }
-          } else {
-            nextOrdersMap[key] = nextOrder;
-            nextOrder += 1;
-          }
-        }
-
-        // Prune deleted keys from nextOrdersMap (implicit since we only copied active normalizedSubjects),
-        // while preserving monotonic nextOrder so deleted serials are never reused.
-        const sortedSubjects = [...normalizedSubjects].sort((a, b) => {
-          const oa = nextOrdersMap[normalizeSubjectKey(a)] ?? Number.MAX_SAFE_INTEGER;
-          const ob = nextOrdersMap[normalizeSubjectKey(b)] ?? Number.MAX_SAFE_INTEGER;
-          return oa - ob;
-        });
-
-        const nowIso = new Date().toISOString();
-        const payload = {
-          id: docId,
-          classId: effectiveClassKey,
-          className: className || existingData.className || '',
-          classIdx: classIdx ?? existingData.classIdx ?? null,
-          groupName: cleanGroupName,
-          subjects: sortedSubjects,
-          subjectOrders: nextOrdersMap,
-          nextSubjectOrder: nextOrder,
-          orderMigratedAt: existingData.orderMigratedAt || nowIso,
-          schoolId: existingData.schoolId || resolvedSchoolId,
-          updatedAt: nowIso,
-        };
-
-        tx.set(docRef, payload, { merge: true });
-        return payload;
-      });
-
-      syncCacheAfterTransaction(COLLECTIONS.groupSubjects, docId, result, resolvedSchoolId);
-      return {
-        docId,
-        subjects: result.subjects,
-        subjectOrders: result.subjectOrders,
-        nextSubjectOrder: result.nextSubjectOrder,
-      };
-    }
-
-    const fallbackMeta = ensureSubjectOrderMetadata(normalizedSubjects, passedOrders, passedNextOrder);
-    const ok = await saveGroupSubjectRecord({
-      classId: effectiveClassKey,
-      className: className || '',
-      classIdx,
-      groupName: cleanGroupName,
-      subjects: fallbackMeta.subjects,
-      subjectOrders: fallbackMeta.subjectOrders,
-      nextSubjectOrder: fallbackMeta.nextSubjectOrder,
-      schoolId: resolvedSchoolId,
-    });
-    if (!ok) {
-      const err = new Error('Firebase did not confirm the group subject update.');
-      err.code = 'unavailable';
-      throw err;
-    }
-    return {
+    await dbSaveDoc(
+      COLLECTIONS.groupSubjects,
       docId,
-      subjects: fallbackMeta.subjects,
-      subjectOrders: fallbackMeta.subjectOrders,
-      nextSubjectOrder: fallbackMeta.nextSubjectOrder,
-    };
+      {
+        id: docId,
+        schoolId: schoolId || 'PROGGA_DEFAULT',
+        branchId: resolvedBranchId,
+        classId: effectiveClassKey,
+        className,
+        classIdx,
+        groupId: resolvedGroupId,
+        groupName,
+        subjects: normalizedSubjects,
+        assignments,
+        isActive: true,
+        updatedAt: now,
+      },
+      schoolId || 'PROGGA_DEFAULT'
+    );
+
+    // Ensure Subject Master records exist for stable subjectId references (non-blocking best-effort)
+    Promise.all(
+      normalizedSubjects.map((subName) => saveSubjectRecord(subName, schoolId).catch(() => {}))
+    ).catch(() => {});
+
+    return { docId, subjects: normalizedSubjects, assignments };
   } catch (err) {
-    const classified = classifyFirebaseError(err);
-    console.error(`[groupSubjects] Save failed (${classified.category}) for ${docId}:`, err?.message || err);
-    const wrapped = new Error(classified.userMessage);
-    wrapped.code = err?.code || classified.category;
-    wrapped.category = classified.category;
-    wrapped.cause = err;
-    throw wrapped;
+    // Fallback to legacy helper signature if needed
+    try {
+      await saveGroupSubjectRecord({
+        classId: effectiveClassKey,
+        className,
+        classIdx,
+        groupName,
+        subjects: normalizedSubjects,
+        schoolId,
+      });
+      return { docId, subjects: normalizedSubjects, assignments };
+    } catch (innerErr) {
+      const targetErr = innerErr || err;
+      const details = extractFirebaseErrorDetails(targetErr, {
+        operation: 'saveGroupSubjects',
+        collection: COLLECTIONS.groupSubjects,
+        docId,
+      });
+      console.error('[groupSubjects] Save error:', details, targetErr);
+      const enriched = new Error(details.message);
+      enriched.name = details.name;
+      enriched.code = details.code;
+      enriched.syncDetails = details;
+      throw enriched;
+    }
   }
 };
 export const saveGroupSubjectsToFirestore = saveGroupSubjects;

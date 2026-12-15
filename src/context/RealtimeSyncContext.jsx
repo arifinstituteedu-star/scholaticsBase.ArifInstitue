@@ -168,7 +168,7 @@ export function RealtimeSyncProvider({ children }) {
   useEffect(() => {
     const handleDbError = (event) => {
       const detail = event?.detail;
-      if (detail?.isPermissionError) {
+      if (detail && (detail.isPermissionError || detail.isQuotaError || detail.category === 'unavailable')) {
         setSyncError(detail);
         setSyncErrorDismissed(false);
       }
@@ -386,8 +386,21 @@ export function RealtimeSyncProvider({ children }) {
           }}
         >
           <span style={{ flex: 1 }}>
-            <strong>Firebase Sync Blocked ({syncError.code || 'permission-denied'}):</strong>{' '}
-            Changes are not reaching Firebase server. Enable <b>Anonymous Auth</b> and publish <b>firestore.rules</b> in Firebase Console.
+            <strong>
+              {syncError.service || 'Firebase'} Sync Error ({syncError.code || syncError.category || 'unknown'}):
+            </strong>{' '}
+            {syncError.isPermissionError ? (
+              <>
+                Changes are not reaching Firebase server{syncError.projectId ? ` (${syncError.projectId})` : ''}. Enable{' '}
+                <b>Anonymous Auth</b> and publish <b>firestore.rules</b> in Firebase Console.
+              </>
+            ) : (
+              <>
+                {syncError.message}
+                {syncError.docPath ? ` [Path: ${syncError.docPath}]` : ''}
+                {syncError.projectId ? ` [Project: ${syncError.projectId}]` : ''}
+              </>
+            )}
           </span>
           <button
             type="button"

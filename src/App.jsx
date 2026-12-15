@@ -16,27 +16,11 @@ import SuperAdminSwitcher from './components/SuperAdminSwitcher.jsx';
 import SectionErrorBoundary from './components/SectionErrorBoundary.jsx';
 import { PortalSkeleton } from './components/SkeletonLoader.jsx';
 
-// Lazily loaded with chunk-mismatch protection after fresh deployments
-const lazyWithRetry = (importer) =>
-  lazy(() =>
-    importer().catch((err) => {
-      if (typeof window !== 'undefined' && typeof window.sessionStorage !== 'undefined') {
-        const key = 'scholasticbase_chunk_retry_at';
-        const last = Number(window.sessionStorage.getItem(key) || 0);
-        if (Date.now() - last > 10000) {
-          window.sessionStorage.setItem(key, String(Date.now()));
-          window.location.reload();
-          return new Promise(() => {});
-        }
-      }
-      throw err;
-    })
-  );
-
-const AdminDashboard = lazyWithRetry(() => import('./components/AdminDashboard.jsx'));
-const TeacherPanel = lazyWithRetry(() => import('./components/TeacherPanel.jsx'));
-const StudentView = lazyWithRetry(() => import('./components/StudentView.jsx'));
-const PrincipalDashboard = lazyWithRetry(() => import('./components/PrincipalDashboard.jsx'));
+// Lazily loaded — only downloaded when the user navigates to that route
+const AdminDashboard = lazy(() => import('./components/AdminDashboard.jsx'));
+const TeacherPanel = lazy(() => import('./components/TeacherPanel.jsx'));
+const StudentView = lazy(() => import('./components/StudentView.jsx'));
+const PrincipalDashboard = lazy(() => import('./components/PrincipalDashboard.jsx'));
 
 export default function App() {
   return (

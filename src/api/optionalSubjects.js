@@ -18,6 +18,7 @@ import {
   subscribeToDoc,
   withWriteMetadata,
 } from './dataSchema.js';
+import { extractFirebaseErrorDetails } from './firebaseDb.js';
 import {
   DEFAULT_CALCULATION_PROFILES,
   DEFAULT_GRADE_SCALE,
@@ -70,10 +71,8 @@ const createEmptyConfig = () => ({
   sessions: [DEFAULT_ACADEMIC_SESSION],
   classSettings: {},       // { [classContextKey]: { optionalSubjectEnabled, allocationPolicy, calculationProfileId, gradeScaleId } }
   groupOptionalSubjects: {}, // { [groupContextKey]: Array<OptionalSubjectDef> }
-  deletedGroupOptionalSubjects: {}, // { [groupContextKey]: Array<{ subjectId, subjectName, deletedAt, deletedBy }> }
   studentAllocations: {},  // { [groupContextKey]: { [studentKey]: { studentId, studentName, roll, subjectIds: string[], subjects: string[], assignedAt, updatedAt } } }
   allocationHistory: [],   // Array<{ id, sessionId, branchKey, classKey, groupName, studentKey, previousSubjects, newSubjects, changedBy, changedAt, reason }>
-  deletedOptionalSubjectAudit: [], // Audit backups created before destructive historical cleanup
   calculationProfiles: { ...DEFAULT_CALCULATION_PROFILES },
   gradeScales: {
     default_scale: {
@@ -96,10 +95,8 @@ export const readOptionalConfigLocal = (schoolId) => {
       ...parsed,
       classSettings: parsed.classSettings || {},
       groupOptionalSubjects: parsed.groupOptionalSubjects || {},
-      deletedGroupOptionalSubjects: parsed.deletedGroupOptionalSubjects || {},
       studentAllocations: parsed.studentAllocations || {},
       allocationHistory: Array.isArray(parsed.allocationHistory) ? parsed.allocationHistory : [],
-      deletedOptionalSubjectAudit: Array.isArray(parsed.deletedOptionalSubjectAudit) ? parsed.deletedOptionalSubjectAudit : [],
       calculationProfiles: { ...base.calculationProfiles, ...(parsed.calculationProfiles || {}) },
       gradeScales: { ...base.gradeScales, ...(parsed.gradeScales || {}) },
     };
@@ -118,152 +115,24 @@ export const writeOptionalConfigLocal = (config, schoolId) => {
   }
 };
 
-export const cleanupOrphanedOptionalAllocations = (config) => {
-  if (!config || typeof config !== 'object') return { config, changed: false };
-  const studentAllocations = config.studentAllocations;
-  if (!studentAllocations || typeof studentAllocations !== 'object') {
-    return { config, changed: false };
-  }
-
-  const groupOptionalSubjects = config.groupOptionalSubjects || {};
-  const deletedGroupOptionalSubjects = config.deletedGroupOptionalSubjects || {};
-  const nextAllocations = { ...studentAllocations };
-  const nextHistory = Array.isArray(config.allocationHistory) ? [...config.allocationHistory] : [];
-  const now = new Date().toISOString();
-  let changed = false;
-
-  for (const [grpKey, groupMap] of Object.entries(studentAllocations)) {
-    if (!groupMap || typeof groupMap !== 'object') continue;
-    const parts = grpKey.split('::');
-    const classCtx = parts.length >= 3 ? parts.slice(0, 3).join('::') : '';
-    const classSettings = classCtx ? config.classSettings?.[classCtx] : null;
-    const isClassDisabled = classSettings && classSettings.optionalSubjectEnabled === false;
-
-    const configuredList = Array.isArray(groupOptionalSubjects[grpKey]) ? groupOptionalSubjects[grpKey] : [];
-    const activeIds = new Set(
-      configuredList
-        .filter((o) => o && o.status !== 'Inactive')
-        .map((o) => String(o.subjectId || '').trim().toLowerCase())
-        .filter(Boolean)
-    );
-    const activeNames = new Set(
-      configuredList
-        .filter((o) => o && o.status !== 'Inactive')
-        .map((o) => String(o.subjectName || o.name || '').trim().toLowerCase())
-        .filter(Boolean)
-    );
-    const tombstones = Array.isArray(deletedGroupOptionalSubjects[grpKey]) ? deletedGroupOptionalSubjects[grpKey] : [];
-    const tombstoneNames = new Set(
-      tombstones.map((t) => String(t?.subjectName || t?.name || '').trim().toLowerCase()).filter(Boolean)
-    );
-    const tombstoneIds = new Set(
-      tombstones.map((t) => String(t?.subjectId || '').trim().toLowerCase()).filter(Boolean)
-    );
-
-    const nextGroupMap = {};
-    let groupChanged = false;
-
-    for (const [stuKey, alloc] of Object.entries(groupMap)) {
-      if (!alloc || typeof alloc !== 'object') {
-        groupChanged = true;
-        continue;
-      }
-      const prevSubjects = Array.isArray(alloc.subjects) ? alloc.subjects : [];
-      const prevIds = Array.isArray(alloc.subjectIds) ? alloc.subjectIds : [];
-
-      const keptEntries = prevSubjects
-        .map((subName, idx) => ({
-          name: String(subName || '').trim(),
-          id: String(prevIds[idx] || '').trim(),
-        }))
-        .filter((item) => {
-          const nLower = item.name.toLowerCase();
-          const iLower = item.id.toLowerCase();
-          if (!nLower) return false;
-          if (isClassDisabled) return false;
-          if (tombstoneNames.has(nLower) || (iLower && tombstoneIds.has(iLower))) return false;
-          return activeNames.has(nLower) || (iLower && activeIds.has(iLower));
-        });
-
-      const keptSubjects = keptEntries.map((e) => e.name);
-      const keptIds = keptEntries.map((e) => e.id).filter(Boolean);
-
-      if (keptSubjects.length !== prevSubjects.length || keptIds.length !== prevIds.length) {
-        groupChanged = true;
-        nextHistory.unshift({
-          id: `hist_orphan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          sessionId: parts[0] || config.activeSession || DEFAULT_ACADEMIC_SESSION,
-          branchKey: parts[1] || 'general',
-          classKey: parts[2] || '',
-          groupName: parts[3] || alloc.groupName || '',
-          studentKey: stuKey,
-          studentName: alloc.studentName || '',
-          previousSubjects: prevSubjects,
-          newSubjects: keptSubjects,
-          changedBy: 'System Sync',
-          changedAt: now,
-          reason: 'orphaned_optional_cleanup',
-        });
-        if (keptSubjects.length > 0) {
-          nextGroupMap[stuKey] = {
-            ...alloc,
-            subjects: keptSubjects,
-            subjectIds: keptIds,
-            updatedAt: now,
-          };
-        }
-      } else {
-        nextGroupMap[stuKey] = alloc;
-      }
-    }
-
-    if (groupChanged) {
-      nextAllocations[grpKey] = nextGroupMap;
-      changed = true;
-    }
-  }
-
-  if (!changed) return { config, changed: false };
-  return {
-    config: {
-      ...config,
-      studentAllocations: nextAllocations,
-      allocationHistory: nextHistory.slice(0, 500),
-    },
-    changed: true,
-  };
-};
-
 export const loadOptionalConfig = async (schoolId) => {
-  const localRaw = readOptionalConfigLocal(schoolId);
-  const localCleanup = cleanupOrphanedOptionalAllocations(localRaw);
-  const local = localCleanup.config;
-  if (localCleanup.changed) {
-    writeOptionalConfigLocal(local, schoolId);
-  }
+  const local = readOptionalConfigLocal(schoolId);
   try {
     const docRef = { collection: COLLECTIONS.schoolData, docId: buildConfigDocId(schoolId), schoolId };
     const remote = await getDocumentData(docRef);
     if (remote) {
       const base = createEmptyConfig();
-      const mergedRaw = {
+      const merged = {
         ...base,
         ...remote,
         classSettings: remote.classSettings || local.classSettings || {},
         groupOptionalSubjects: remote.groupOptionalSubjects || local.groupOptionalSubjects || {},
-        deletedGroupOptionalSubjects: remote.deletedGroupOptionalSubjects || local.deletedGroupOptionalSubjects || {},
         studentAllocations: remote.studentAllocations || local.studentAllocations || {},
         allocationHistory: Array.isArray(remote.allocationHistory) ? remote.allocationHistory : local.allocationHistory,
-        deletedOptionalSubjectAudit: Array.isArray(remote.deletedOptionalSubjectAudit) ? remote.deletedOptionalSubjectAudit : local.deletedOptionalSubjectAudit,
         calculationProfiles: { ...base.calculationProfiles, ...(remote.calculationProfiles || {}) },
         gradeScales: { ...base.gradeScales, ...(remote.gradeScales || {}) },
       };
-      const cleaned = cleanupOrphanedOptionalAllocations(mergedRaw);
-      const merged = cleaned.config;
       writeOptionalConfigLocal(merged, schoolId);
-      if (cleaned.changed && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
-        saveDocument(docRef, withWriteMetadata(merged, schoolId ? { schoolId } : {}), { merge: false }).catch(() => {});
-      }
       return merged;
     }
   } catch (err) {
@@ -273,19 +142,25 @@ export const loadOptionalConfig = async (schoolId) => {
 };
 
 export const saveOptionalConfig = async (config, schoolId) => {
-  const cleaned = cleanupOrphanedOptionalAllocations({ ...createEmptyConfig(), ...(config || {}) });
-  const payload = cleaned.config;
+  const payload = { ...createEmptyConfig(), ...(config || {}) };
   writeOptionalConfigLocal(payload, schoolId);
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return true;
-  }
+  const docId = buildConfigDocId(schoolId);
+  const docRef = { collection: COLLECTIONS.schoolData, docId, schoolId };
   try {
-    const docRef = { collection: COLLECTIONS.schoolData, docId: buildConfigDocId(schoolId), schoolId };
-    await saveDocument(docRef, withWriteMetadata(payload, schoolId ? { schoolId } : {}), { merge: false });
+    await saveDocument(docRef, withWriteMetadata(payload, schoolId ? { schoolId } : {}));
     return true;
   } catch (err) {
-    console.warn('[optionalSubjects] Firestore save note (saved locally):', err?.message || err);
-    return false;
+    const details = extractFirebaseErrorDetails(err, {
+      operation: 'saveOptionalConfig',
+      collection: COLLECTIONS.schoolData,
+      docId,
+    });
+    console.error('[optionalSubjects] Firestore save error:', details, err);
+    const enriched = new Error(details.message);
+    enriched.name = details.name;
+    enriched.code = details.code;
+    enriched.syncDetails = details;
+    throw enriched;
   }
 };
 
@@ -297,26 +172,20 @@ export const subscribeToOptionalConfig = (schoolId, onUpdate) => {
     (remote) => {
       if (!remote || typeof onUpdate !== 'function') return;
       const base = createEmptyConfig();
-      const mergedRaw = {
+      const merged = {
         ...base,
         ...remote,
         classSettings: remote.classSettings || {},
         groupOptionalSubjects: remote.groupOptionalSubjects || {},
-        deletedGroupOptionalSubjects: remote.deletedGroupOptionalSubjects || {},
         studentAllocations: remote.studentAllocations || {},
         allocationHistory: Array.isArray(remote.allocationHistory) ? remote.allocationHistory : [],
-        deletedOptionalSubjectAudit: Array.isArray(remote.deletedOptionalSubjectAudit) ? remote.deletedOptionalSubjectAudit : [],
         calculationProfiles: { ...base.calculationProfiles, ...(remote.calculationProfiles || {}) },
         gradeScales: { ...base.gradeScales, ...(remote.gradeScales || {}) },
       };
-      const cleaned = cleanupOrphanedOptionalAllocations(mergedRaw);
-      const merged = cleaned.config;
       writeOptionalConfigLocal(merged, schoolId);
       onUpdate(merged);
     },
-    () => {},
-    1500,
-    schoolId
+    () => {}
   );
 };
 
@@ -403,26 +272,11 @@ export const saveGroupOptionalSubjects = async (config, params, subjects, school
     status: s.status === 'Inactive' ? 'Inactive' : 'Active',
   })).filter((s) => s.subjectName);
 
-  const activeIds = new Set(normalized.map((s) => String(s.subjectId || '').trim().toLowerCase()));
-  const activeNames = new Set(normalized.map((s) => s.subjectName.toLowerCase()));
-  const prevTombstones = Array.isArray(config?.deletedGroupOptionalSubjects?.[grpKey])
-    ? config.deletedGroupOptionalSubjects[grpKey]
-    : [];
-  const nextTombstones = prevTombstones.filter((t) => {
-    const tid = String(t?.subjectId || '').trim().toLowerCase();
-    const tname = String(t?.subjectName || '').trim().toLowerCase();
-    return !(tid && activeIds.has(tid)) && !(tname && activeNames.has(tname));
-  });
-
   const nextConfig = {
     ...(config || createEmptyConfig()),
     groupOptionalSubjects: {
       ...(config?.groupOptionalSubjects || {}),
       [grpKey]: normalized,
-    },
-    deletedGroupOptionalSubjects: {
-      ...(config?.deletedGroupOptionalSubjects || {}),
-      [grpKey]: nextTombstones,
     },
   };
   await saveOptionalConfig(nextConfig, schoolId);
@@ -609,12 +463,16 @@ export const buildExamOptionalSnapshot = ({
     };
   }
 
-  const optionalSubjects = getGroupOptionalSubjects(config, {
+  const rawOptionalSubjects = getGroupOptionalSubjects(config, {
     branchKey,
     classKey,
     groupName,
     sessionId: effectiveSession,
   });
+  const optionalSubjects = rawOptionalSubjects.filter((o) => o && o.status !== 'Inactive');
+  const activeOptionalNameSet = new Set(
+    optionalSubjects.map((o) => String(o.subjectName || '').trim().toLowerCase()).filter(Boolean)
+  );
   const allocations = getGroupAllocations(config, {
     branchKey,
     classKey,
@@ -642,7 +500,9 @@ export const buildExamOptionalSnapshot = ({
   (groupStudents || []).forEach((student) => {
     const sKey = getStudentStableKey(student);
     const alloc = allocations[sKey];
-    const assignedNames = Array.isArray(alloc?.subjects) ? alloc.subjects : [];
+    const assignedNames = (Array.isArray(alloc?.subjects) ? alloc.subjects : []).filter(
+      (subName) => activeOptionalNameSet.has(String(subName || '').trim().toLowerCase())
+    );
     if (assignedNames.length === 0) {
       unassignedCount += 1;
     } else {
@@ -699,31 +559,18 @@ export const isStudentApplicableForSubject = (examSession, student, subjectName)
 
   const snap = examSession.optionalSnapshot;
   const subClean = String(subjectName || '').trim().toLowerCase();
-  if (!subClean) return false;
-
-  if (
-    Array.isArray(snap.deletedOptionalSubjects) &&
-    snap.deletedOptionalSubjects.some((n) => String(n || '').trim().toLowerCase() === subClean)
-  ) {
-    return false;
-  }
+  const isCompulsory = (snap.compulsorySubjects || []).some(
+    (c) => String(c || '').trim().toLowerCase() === subClean
+  );
+  if (isCompulsory) return true;
 
   const isOptional = (snap.optionalSubjects || []).some(
     (o) => String(o.subjectName || '').trim().toLowerCase() === subClean
   );
 
   if (!isOptional) {
-    const inCompulsory = (snap.compulsorySubjects || []).some(
-      (s) => String(s || '').trim().toLowerCase() === subClean
-    );
-    if (inCompulsory) return true;
-    if (Array.isArray(snap.compulsorySubjects) && snap.compulsorySubjects.length > 0) {
-      const inRules = examSession?.subjectRules && Object.keys(examSession.subjectRules).some(
-        (k) => String(k || '').trim().toLowerCase() === subClean && examSession.subjectRules[k]?.included !== false
-      );
-      if (!inRules) return false;
-    }
-    return true; // Compulsory or custom exam subject applies to everyone in the group
+    // If compulsorySubjects is populated, any unknown/deleted/inactive optional subject is NOT applicable
+    return Array.isArray(snap.compulsorySubjects) && snap.compulsorySubjects.length === 0;
   }
 
   const sKey = getStudentStableKey(student);

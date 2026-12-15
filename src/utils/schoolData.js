@@ -13,7 +13,6 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import defaultLogo from '../greenfield_logo.webp';
-import { compareRolls } from './studentRoll.js';
 
 export const LOCAL_STORAGE_KEYS = {
   USERS: 'schoolAppLocalUsers',
@@ -579,8 +578,7 @@ export function getAllStudents(schoolId = getActiveSchoolId()) {
 
   const result = Array.from(map.values()).sort((a, b) => {
     if (a.classNum !== b.classNum) return (Number(a.classNum) || 0) - (Number(b.classNum) || 0);
-    const rollCmp = compareRolls(a, b);
-    if (rollCmp !== 0) return rollCmp;
+    if (a.roll !== b.roll) return (Number(a.roll) || 0) - (Number(b.roll) || 0);
     return a.name.localeCompare(b.name);
   });
   studentsCacheMap.set(cacheKey, result);

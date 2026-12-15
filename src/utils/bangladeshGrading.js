@@ -1,5 +1,3 @@
-import { addDecimals } from './decimalMath.js';
-
 export const BANGLADESH_GRADE_SCALE = [
     { min: 80, max: 100, grade: 'A+', gradePoint: 5.0, remarks: 'Outstanding', color: '#7c3aed' },
     { min: 70, max: 79, grade: 'A', gradePoint: 4.0, remarks: 'Excellent', color: '#2563eb' },
@@ -17,7 +15,7 @@ export const getBangladeshGradeInfo = (marks) => {
     }
 
     const clampedValue = Math.max(0, Math.min(100, value));
-    const gradeInfo = BANGLADESH_GRADE_SCALE.find((item) => clampedValue >= item.min) || BANGLADESH_GRADE_SCALE[BANGLADESH_GRADE_SCALE.length - 1];
+    const gradeInfo = BANGLADESH_GRADE_SCALE.find((item) => clampedValue >= item.min && clampedValue <= item.max) || BANGLADESH_GRADE_SCALE[BANGLADESH_GRADE_SCALE.length - 1];
 
     return {
         ...gradeInfo,
@@ -41,7 +39,7 @@ export const getDynamicGradeInfo = (marks, totalMarks = 100, passMarks = 33) => 
     const clampedPercentage = Math.max(0, Math.min(100, percentage));
 
     // Find grade using standard Bangladesh grade scale
-    const gradeInfo = BANGLADESH_GRADE_SCALE.find((item) => clampedPercentage >= item.min) || BANGLADESH_GRADE_SCALE[BANGLADESH_GRADE_SCALE.length - 1];
+    const gradeInfo = BANGLADESH_GRADE_SCALE.find((item) => clampedPercentage >= item.min && clampedPercentage <= item.max) || BANGLADESH_GRADE_SCALE[BANGLADESH_GRADE_SCALE.length - 1];
 
     // If gradeInfo finds 'F' but we passed the passMarks check, force 'D' as the lowest pass grade
     if (gradeInfo.grade === 'F') {
@@ -85,7 +83,7 @@ export const getDynamicGradeInfoWithComponents = (cqMarks, mcqMarks, rule = {}) 
 
     // ── Legacy fallback: rule has no CQ/MCQ fields ──────────────────────────
     if (!hasCqMcqRule) {
-        const total = addDecimals(cqMarks, Number.isFinite(Number(mcqMarks)) ? mcqMarks : 0);
+        const total = Number(cqMarks) + (Number.isFinite(Number(mcqMarks)) ? Number(mcqMarks) : 0);
         return getDynamicGradeInfo(total, rule.totalMarks ?? 100, rule.passMarks ?? 33);
     }
 
@@ -135,13 +133,13 @@ export const getDynamicGradeInfoWithComponents = (cqMarks, mcqMarks, rule = {}) 
     }
 
     // ── Both components passed → compute combined percentage grade ───────────
-    const combinedMarks = addDecimals(cq, hasMcq && Number.isFinite(mcq) ? mcq : 0);
-    const combinedTotal = addDecimals(cqTotal, hasMcq ? mcqTotal : 0);
+    const combinedMarks = cq + (hasMcq && Number.isFinite(mcq) ? mcq : 0);
+    const combinedTotal = cqTotal + (hasMcq ? mcqTotal : 0);
     const percentage = combinedTotal > 0 ? (combinedMarks / combinedTotal) * 100 : 0;
     const clamped = Math.max(0, Math.min(100, percentage));
 
     const gradeInfo = BANGLADESH_GRADE_SCALE.find(
-        (item) => clamped >= item.min
+        (item) => clamped >= item.min && clamped <= item.max
     ) || BANGLADESH_GRADE_SCALE[BANGLADESH_GRADE_SCALE.length - 1];
 
     // Edge case: if percentage lands in F band but both components passed, bump to D

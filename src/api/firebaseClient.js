@@ -4,10 +4,7 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
-  persistentLocalCache,
-  persistentMultipleTabManager,
 } from 'firebase/firestore';
-import { startPerfTimer } from '../utils/perfDiagnostics.js';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import { getStorage } from 'firebase/storage';
 
@@ -67,20 +64,11 @@ if (isFirebaseConfigured) {
     firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
     try {
-      // Enable multi-tab IndexedDB persistent cache in browser environments for instant reloads;
-      // fall back safely to memoryLocalCache in Node/SSR or restricted WebViews.
-      const canUseIndexedDb = typeof window !== 'undefined' && typeof indexedDB !== 'undefined';
       db = initializeFirestore(firebaseApp, {
-        localCache: canUseIndexedDb
-          ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
-          : memoryLocalCache(),
+        localCache: memoryLocalCache(),
       });
     } catch {
-      try {
-        db = initializeFirestore(firebaseApp, { localCache: memoryLocalCache() });
-      } catch {
-        db = getFirestore(firebaseApp);
-      }
+      db = getFirestore(firebaseApp);
     }
 
     auth = getAuth(firebaseApp);
@@ -122,14 +110,9 @@ export async function ensureFirebaseAnonymousAuth() {
     return { uid: 'firebase_unauth', isAnonymous: true };
   }
   if (!pendingAuthPromise) {
-    const endTimer = startPerfTimer('firebase.auth.signInAnonymously');
     pendingAuthPromise = signInAnonymously(auth)
-      .then((cred) => {
-        endTimer({ cacheHit: false });
-        return cred?.user || { uid: 'firebase_anon', isAnonymous: true };
-      })
+      .then((cred) => cred?.user || { uid: 'firebase_anon', isAnonymous: true })
       .catch((err) => {
-        endTimer({ failed: true });
         if (err?.code === 'auth/configuration-not-found' || err?.code === 'auth/operation-not-allowed') {
           authConfigMissingWarned = true;
           console.warn(

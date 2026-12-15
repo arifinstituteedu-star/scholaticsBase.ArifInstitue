@@ -1,25 +1,39 @@
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { readUiRouteState, writeUiRouteState } from '../utils/routePersistence.js';
-import { deleteResultEntry, saveResultEntry, subscribeToResults, subscribeToExams, saveExamSession, deleteExamSession, getStoredResultsFromLocal, subscribeToTeacherPanelData, saveTeacherPanelData, ensureFirebaseAuth } from '../api/dataSchema.js';
-import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
-import { sanitizeExamAgainstClassSubjects, getExamActiveSubjects } from '../api/subjectCascade.js';
-import { persistReconciledExams } from '../api/optionalSubjectCascade.js';
-import { isResultObsoleteOptionalForExam, sanitizeExamAgainstOptionalConfig, getValidClassGroupSubjects, normalizeBranchKey } from '../utils/examSubjectSync.js';
-import { sortSubjectsByOrder, findGroupMapEntry, normalizeSubjectKey } from '../utils/subjectOrder.js';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { isFirebaseActive } from '../api/firebaseDb.js';
 import {
-  buildExamStudentRowKey,
-  findClassForExam,
-  findMatchingStudent,
-  getEligibleStudentsForExam,
-  getExamEvaluationSummary,
-  getExamGroupScope,
-  isResultEligibleForExam,
-  isStudentEligibleForExam,
-  isStudentInGroup,
-  resolveClassGroupEntry,
-} from '../utils/examStudentFilter.js';
-import { addDecimals, sumDecimals, divideDecimals, toCleanDecimalNumber } from '../utils/decimalMath.js';
+  deleteResultEntry,
+  saveResultEntry,
+  subscribeToResults,
+  subscribeToExams,
+  saveExamSession,
+  deleteExamSession,
+  getStoredResultsFromLocal,
+  subscribeToTeacherPanelData,
+  saveTeacherPanelData,
+  ensureFirebaseAuth,
+  enrollExamParticipants,
+  subscribeToExamParticipants,
+  subscribeToExamResults,
+  syncExamParticipants,
+  deleteExamParticipantsForExam,
+  validateAndSaveResultEntry,
+  getStoredExamParticipantsFromLocal,
+} from '../api/dataSchema.js';
+import {
+  EXAM_SCOPES,
+  buildExamDocument,
+  cleanSlug,
+  computeExamStatistics,
+  doesResultMatchExamScope,
+  getClassGroupsWithIds,
+  isAllGroupsLabel,
+  resolveClassRecord,
+  resolveExamScope,
+  resolveGroupInfo,
+  resolveScopedExamStudents,
+  selectEligibleParticipantsForExam,
+} from '../utils/examScope.js';
 import { getBangladeshGradeInfo, getDynamicGradeInfo, getDynamicGradeInfoWithComponents, resolveRuleTotals } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -35,6 +49,9 @@ import { useDelayedLoading } from '../utils/optimisticSync.js';
 import defaultLogo from '../greenfield_logo.webp';
 import './ExamResultView.css';
 import { calculateStudentResult } from '../utils/resultCalculationEngine.js';
+import ExamConfigModal from './ExamConfigModal.jsx';
+import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
+import { saveDynamicExamChanges, doesSubjectMatch, resolveSubjectId } from '../api/subjectCascadeService.js';
 import {
   loadOptionalConfig,
   readOptionalConfigLocal,
@@ -258,7 +275,37 @@ const getSubjectResults = (student = {}, className = '', configuredSubjects = DE
 /* ═════════════════════════════════════════════════════════════
    Main Component
    ═════════════════════════════════════════════════════════════ */
-export default function ExamResultView({ classes = [], defaultToEntry = false, readOnly = false }) {
+export default function ExamResultView({
+  classes = [],
+  defaultToEntry = false,
+  readOnly = false,
+  currentTeacherAssignments = [],
+  basePath = '',
+  examIdParam = undefined,
+}) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const params = useParams();
+  const rawRouteExamId = examIdParam !== undefined ? examIdParam : params?.examId;
+  const activeUrlExamId = useMemo(() => {
+    if (!rawRouteExamId) return '';
+    try {
+      return decodeURIComponent(String(rawRouteExamId)).trim();
+    } catch {
+      return String(rawRouteExamId).trim();
+    }
+  }, [rawRouteExamId]);
+
+  const resolvedBasePath = useMemo(() => {
+    if (basePath) return basePath.replace(/\/+$/, '');
+    const path = String(location?.pathname || '').replace(/\/+$/, '');
+    if (activeUrlExamId) {
+      const encoded = encodeURIComponent(activeUrlExamId);
+      if (path.endsWith(`/${encoded}`)) return path.slice(0, -(encoded.length + 1)) || '/teacher/results';
+      if (path.endsWith(`/${activeUrlExamId}`)) return path.slice(0, -(activeUrlExamId.length + 1)) || '/teacher/results';
+    }
+    return path || '/teacher/results';
+  }, [basePath, location?.pathname, activeUrlExamId]);
   const schoolProfileCtx = useSchoolProfile() || {};
   const schoolProfile = schoolProfileCtx.schoolProfile || schoolProfileCtx.defaultSchoolProfile || {};
 
@@ -289,40 +336,18 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       : '')
     || '';
 
-  const safeClasses = useMemo(() => sortClasses(Array.isArray(classes) ? classes : []), [classes]);
-
-  const location = useLocation();
-  const navigate = useNavigate();
-
-  const initialPaperSize = useMemo(() => {
-    const params = new URLSearchParams(location.search);
-    const saved = readUiRouteState(`examView_${activeSchoolId || 'default'}`);
-    return (params.get('paper') || saved.paper) === 'a3' ? 'a3' : 'a4';
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSchoolId]);
-
-  // Search & Filter States (initialized from current URL query params ONLY when ?exam= is in the URL)
-  const [searchClass, setSearchClass] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('exam') ? (p.get('cls') || '') : '';
-  });
-  const [searchRoll, setSearchRoll] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('exam') ? (p.get('roll') || '') : '';
-  });
-  const [searchGroup, setSearchGroup] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('exam') ? (p.get('grp') || '') : '';
-  });
-  const [searchSubject, setSearchSubject] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('exam') ? (p.get('sub') || '') : '';
-  });
-  const [selectedStudentKey, setSelectedStudentKey] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('exam') ? (p.get('stu') || null) : null;
-  });
+  // Search & Filter States
+  const [searchClass, setSearchClass] = useState('');
+  const [searchRoll, setSearchRoll] = useState('');
+  const [searchName, setSearchName] = useState('');
+  const [searchGroup, setSearchGroup] = useState('');
+  const [searchSubject, setSearchSubject] = useState('');
+  const [sortBy, setSortBy] = useState('roll'); // 'roll' | 'name' | 'total' | 'gpa' | 'rank'
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [selectedStudentKey, setSelectedStudentKey] = useState(null);
   const [showEntryForm, setShowEntryForm] = useState(!readOnly && defaultToEntry);
+  const [selectedQuickParticipantId, setSelectedQuickParticipantId] = useState('');
   const [editingResultKey, setEditingResultKey] = useState(null);
   const [editingResultSource, setEditingResultSource] = useState(null);
   const [entryMeta, setEntryMeta] = useState({
@@ -340,29 +365,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   ]);
   const [enteredResults, setEnteredResults] = useState([]);
   const [firestoreResults, setFirestoreResults] = useState(() => getStoredResultsFromLocal(activeSchoolId));
-  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
-  const groupSubjectsDocsRef = useRef(groupSubjectsDocs);
-  useEffect(() => {
-    groupSubjectsDocsRef.current = groupSubjectsDocs;
-  }, [groupSubjectsDocs]);
-
-  useEffect(() => {
-    let active = true;
-    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
-      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
-    });
-    const unsub = subscribeToGroupSubjects(
-      (docs) => {
-        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
-      },
-      () => {},
-      activeSchoolId
-    );
-    return () => {
-      active = false;
-      unsub?.();
-    };
-  }, [activeSchoolId]);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedResultKeys, setSelectedResultKeys] = useState([]);
   const [deletedResultKeys, setDeletedResultKeys] = useState([]);
@@ -394,121 +396,135 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   // Exam States
   const [examSessions, setExamSessions] = useState(() => getStoredExamSessions(activeSchoolId));
-  const [hasLoadedExamsRemote, setHasLoadedExamsRemote] = useState(false);
+  const [hasLoadedExamsRemote, setHasLoadedExamsRemote] = useState(() => !isFirebaseActive);
+  const [hasLoadedExamsCollection, setHasLoadedExamsCollection] = useState(() => !isFirebaseActive);
   const showExamDirectorySkeleton = useDelayedLoading(!hasLoadedExamsRemote && examSessions.length === 0, 150);
-  const [selectedExamSession, setSelectedExamSession] = useState(null);
+  const [examParticipants, setExamParticipants] = useState([]);
+  const [examScopedResults, setExamScopedResults] = useState([]);
+  const [isLoadingExamData, setIsLoadingExamData] = useState(false);
+  const [examDataError, setExamDataError] = useState('');
+  const [isSyncingParticipants, setIsSyncingParticipants] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
-  const [tabulationPaperSize, setTabulationPaperSize] = useState(initialPaperSize); // 'a4' | 'a3'
+  const [tabulationPaperSize, setTabulationPaperSize] = useState('a4'); // 'a4' | 'a3'
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
-  const [hasLoadedOptionalConfig, setHasLoadedOptionalConfig] = useState(() => {
-    const local = readOptionalConfigLocal(activeSchoolId);
-    return Boolean(
-      (local?.classSettings && Object.keys(local.classSettings).length > 0) ||
-      (local?.groupOptionalSubjects && Object.keys(local.groupOptionalSubjects).length > 0) ||
-      (local?.deletedGroupOptionalSubjects && Object.keys(local.deletedGroupOptionalSubjects).length > 0)
-    );
-  });
-  const optionalConfigRef = useRef(optionalConfig);
-  const hasLoadedOptionalConfigRef = useRef(hasLoadedOptionalConfig);
-  const reconciledSignaturesRef = useRef(new Set());
+  const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
+  const hasAuthoritativeExamsRef = useRef(false);
+  const examDataRequestSeqRef = useRef(0);
+  const prevUrlExamIdRef = useRef(activeUrlExamId);
 
-  useEffect(() => {
-    optionalConfigRef.current = optionalConfig;
-  }, [optionalConfig]);
+  const resetTemporaryExamState = useCallback((preserveEntryForm = false) => {
+    setSelectedStudentKey(null);
+    setSearchRoll('');
+    setSearchName('');
+    setSearchSubject('');
+    setCurrentPage(1);
+    setSelectedQuickParticipantId('');
+    setEditingResultKey(null);
+    setEditingResultSource(null);
+    setSelectionMode(false);
+    setSelectedResultKeys([]);
+    if (!preserveEntryForm) {
+      setShowEntryForm(!readOnly && defaultToEntry);
+    }
+  }, [readOnly, defaultToEntry]);
 
+  // Synchronize temporary page context whenever the URL :examId changes
   useEffect(() => {
-    hasLoadedOptionalConfigRef.current = hasLoadedOptionalConfig;
-  }, [hasLoadedOptionalConfig]);
+    const prevId = prevUrlExamIdRef.current;
+    if (prevId !== activeUrlExamId) {
+      prevUrlExamIdRef.current = activeUrlExamId;
+      const shouldOpenEntry = Boolean(location?.state?.openEntryForm && !readOnly);
+      resetTemporaryExamState(shouldOpenEntry);
+      if (shouldOpenEntry) {
+        setShowEntryForm(true);
+      }
+      if (!activeUrlExamId) {
+        setExamParticipants([]);
+        setExamScopedResults([]);
+        setIsLoadingExamData(false);
+        setExamDataError('');
+      }
+    }
+  }, [activeUrlExamId, location?.state, readOnly, resetTemporaryExamState]);
+
+  const setSelectedExamSession = useCallback((examOrNull, navOptions = {}) => {
+    const id = examOrNull ? String(examOrNull.examId || examOrNull.id || examOrNull.key || '').trim() : '';
+    if (id) {
+      if (id !== activeUrlExamId) {
+        resetTemporaryExamState(Boolean(navOptions.openEntryForm));
+        navigate(`${resolvedBasePath}/${encodeURIComponent(id)}`, {
+          state: navOptions.openEntryForm ? { openEntryForm: true } : undefined,
+        });
+      } else if (navOptions.openEntryForm && !readOnly) {
+        setShowEntryForm(true);
+      }
+    } else {
+      resetTemporaryExamState(false);
+      setExamParticipants([]);
+      setExamScopedResults([]);
+      setIsLoadingExamData(false);
+      setExamDataError('');
+      setShowConfigModal(false);
+      setEditingExam(null);
+      if (activeUrlExamId || location.pathname !== resolvedBasePath) {
+        navigate(resolvedBasePath);
+      }
+    }
+  }, [activeUrlExamId, location.pathname, navigate, readOnly, resolvedBasePath, resetTemporaryExamState]);
 
   useEffect(() => {
     let active = true;
     loadOptionalConfig(activeSchoolId).then((cfg) => {
-      if (active && cfg) {
-        setOptionalConfig(cfg);
-        setHasLoadedOptionalConfig(true);
-      }
+      if (active && cfg) setOptionalConfig(cfg);
     });
     const unsubRemote = subscribeToOptionalConfig(activeSchoolId, (cfg) => {
-      if (active && cfg) {
-        setOptionalConfig(cfg);
-        setHasLoadedOptionalConfig(true);
-      }
+      if (active && cfg) setOptionalConfig(cfg);
     });
     const onCfgUpdate = (e) => {
       if (!e?.detail?.schoolId || e.detail.schoolId === activeSchoolId) {
         setOptionalConfig(e.detail?.config || readOptionalConfigLocal(activeSchoolId));
-        setHasLoadedOptionalConfig(true);
       }
     };
     window.addEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+
+    loadGroupSubjectsFromFirestore(activeSchoolId).then((docs) => {
+      if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+    });
+    const unsubGroupSubs = subscribeToGroupSubjects(
+      activeSchoolId,
+      (docs) => {
+        if (active && Array.isArray(docs)) setGroupSubjectsDocs(docs);
+      },
+      () => {}
+    );
+
+    const onResultsPurged = (e) => {
+      const detail = e?.detail || {};
+      if (detail.schoolId && activeSchoolId && detail.schoolId !== activeSchoolId) return;
+      const examIdSet = new Set((detail.affectedExamIds || []).map((id) => String(id).trim().toLowerCase()));
+      const subId = detail.subjectId || '';
+      const subName = detail.subjectName || '';
+      const keepResult = (r) => {
+        if (!r) return false;
+        const rExam = String(r.examId || r.term || 'current').trim().toLowerCase();
+        if (examIdSet.size > 0 && !examIdSet.has(rExam)) return true;
+        return !doesSubjectMatch(r.subjectId || r.subject, subId, subName);
+      };
+      setEnteredResults((prev) => prev.filter(keepResult));
+      setFirestoreResults((prev) => prev.filter(keepResult));
+      setExamScopedResults((prev) => prev.filter(keepResult));
+    };
+    window.addEventListener('schoolResultsPurged', onResultsPurged);
+
     return () => {
       active = false;
       unsubRemote?.();
+      unsubGroupSubs?.();
       window.removeEventListener('schoolOptionalConfigUpdate', onCfgUpdate);
+      window.removeEventListener('schoolResultsPurged', onResultsPurged);
     };
   }, [activeSchoolId]);
-
-  // Automatically reconcile previously created unpublished exams against current Class/Group & Optional Subject config
-  useEffect(() => {
-    if (!hasLoadedOptionalConfig || !Array.isArray(examSessions) || examSessions.length === 0) return;
-
-    const examsToPersist = [];
-    let anyChanged = false;
-    const nextExamsList = examSessions.map((exam) => {
-      const eId = String(exam?.examId || exam?.id || exam?.key || '').trim().toLowerCase();
-      const eClass = String(exam?.targetClass || '').trim().toLowerCase();
-      const examResults = (firestoreResults || []).filter((r) => {
-        if (!r) return false;
-        const rId = String(r.examId || r.term || 'current').trim().toLowerCase();
-        const rClass = String(r.class || r.targetClass || '').trim().toLowerCase();
-        return rId === eId && (!eClass || !rClass || rClass === eClass);
-      });
-      const classClean = sanitizeExamAgainstClassSubjects(exam, safeClasses);
-      const { exam: sanitized, changed, removedSubjects } = sanitizeExamAgainstOptionalConfig(
-        classClean,
-        optionalConfig,
-        safeClasses,
-        groupSubjectsDocs,
-        examResults
-      );
-      const classCleanChanged = classClean !== exam;
-      if (changed || classCleanChanged) {
-        anyChanged = true;
-        const examKey = String(sanitized?.examId || sanitized?.id || sanitized?.key || '');
-        const sig = `${examKey}::${(removedSubjects || []).slice().sort().join(',')}`;
-        if (!reconciledSignaturesRef.current.has(sig)) {
-          reconciledSignaturesRef.current.add(sig);
-          examsToPersist.push(sanitized);
-        }
-        return sanitized;
-      }
-      return exam;
-    });
-
-    if (!anyChanged) return;
-
-    setExamSessions(nextExamsList);
-    saveStoredExamSessions(nextExamsList, activeSchoolId);
-
-    if (selectedExamSession) {
-      const selectedId = String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '');
-      const updatedSelected = nextExamsList.find(
-        (ex) => String(ex?.examId || ex?.id || ex?.key || '') === selectedId
-      );
-      if (updatedSelected && updatedSelected !== selectedExamSession) {
-        setSelectedExamSession(updatedSelected);
-      }
-    }
-
-    if (examsToPersist.length > 0) {
-      persistReconciledExams({
-        schoolId: activeSchoolId,
-        examsToPersist,
-        nextExamsList,
-      }).catch(() => {});
-    }
-  }, [hasLoadedOptionalConfig, optionalConfig, examSessions, safeClasses, groupSubjectsDocs, firestoreResults, activeSchoolId, selectedExamSession]);
   const [deletedExamKeys, setDeletedExamKeys] = useState(() => {
     if (typeof window === 'undefined' || !window.localStorage) return [];
     try {
@@ -519,6 +535,28 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       return [];
     }
   });
+
+  const deletedExamKeysRef = useRef(deletedExamKeys);
+  deletedExamKeysRef.current = deletedExamKeys;
+
+  const isExamDeletedWithKeys = useCallback((examId, targetClass, examName, keysList, activeSessionsList) => {
+    if (!keysList || keysList.length === 0) return false;
+    const cleanId = String(examId || '').trim();
+    const cleanClass = String(targetClass || '').trim();
+    const cleanName = String(examName || '').trim();
+
+    const existsInActiveExamSessions = Array.isArray(activeSessionsList) && activeSessionsList.some((e) => {
+      const eId = String(e?.examId || e?.id || e?.key || '').trim();
+      return eId && eId === cleanId && e?.status !== 'deleted';
+    });
+    if (existsInActiveExamSessions) return false;
+
+    return (
+      (cleanId && keysList.includes(cleanId)) ||
+      (cleanId && cleanClass && keysList.includes(`${cleanId}::${cleanClass}`)) ||
+      (cleanName && cleanClass && keysList.includes(`${cleanName}::${cleanClass}`))
+    );
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.localStorage) return;
@@ -613,6 +651,11 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           } catch (err) {
             console.warn('Document delete in exams collection failed or missing:', err);
           }
+          try {
+            await deleteExamParticipantsForExam(targetExamId, activeSchoolId);
+          } catch (err) {
+            console.warn('Participant delete failed:', err);
+          }
         }
 
         if (matchingResults.length > 0) {
@@ -627,58 +670,47 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       })();
 
       if (
-        selectedExamSession &&
-        ((selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key) === targetExamId &&
-          (!examClass || selectedExamSession?.targetClass === examClass))
+        activeUrlExamId &&
+        targetExamId === activeUrlExamId
       ) {
-        handleBackToDirectory({ replace: true });
+        setSelectedExamSession(null);
       }
     }
   };
 
   useEffect(() => {
-    // Initial load from local storage
+    let active = true;
+    // Reset school-scoped results immediately when school changes to avoid cross-school data flash
     const initialLocal = getStoredResultsFromLocal(activeSchoolId);
-    if (initialLocal.length > 0) {
-      setFirestoreResults(initialLocal);
-    }
+    setFirestoreResults(Array.isArray(initialLocal) ? initialLocal : []);
 
     const unsubscribe = subscribeToResults(
       (snapshot) => {
-        if (!snapshot || !snapshot.docs) return;
+        if (!active || !snapshot || !snapshot.docs) return;
         setHasLoadedExamsRemote(true);
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
           const key = data.resultId || item.id;
           return { key, id: key, resultId: key, ...data };
         });
-        const localDocs = getStoredResultsFromLocal(activeSchoolId);
-        const map = new Map();
-        // Add local docs first
-        localDocs.forEach((item) => {
-          const key = item?.key || item?.id || item?.resultId;
-          if (key) map.set(key, item);
-        });
-        // Let live Firestore snapshot override local docs with authoritative server data
-        firestoreDocs.forEach((item) => {
-          const key = item?.key || item?.id || item?.resultId;
-          if (key) map.set(key, item);
-        });
 
-        const mergedResults = Array.from(map.values());
-        setFirestoreResults(mergedResults);
+        // Authoritative Firestore snapshot replaces stale local cache so deleted subjects/marks never resurrect
+        setFirestoreResults(firestoreDocs);
 
-        // Sync local storage with latest merged snapshot
         try {
-          const key = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
+          const legacyKey = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
+          const primaryKey = `scholasticbase_results_${activeSchoolId || 'PROGGA_DEFAULT'}`;
           if (typeof window !== 'undefined' && window.localStorage) {
-            window.localStorage.setItem(key, JSON.stringify(mergedResults));
+            const serialized = JSON.stringify(firestoreDocs);
+            window.localStorage.setItem(legacyKey, serialized);
+            window.localStorage.setItem(primaryKey, serialized);
           }
         } catch {
           // ignore storage quota error
         }
       },
       (err) => {
+        if (!active) return;
         const code = String(err?.code || '').toLowerCase();
         const msg = String(err?.message || '').toLowerCase();
         if (code !== 'permission-denied' && !msg.includes('permission')) {
@@ -686,11 +718,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         }
         const localDocs = getStoredResultsFromLocal(activeSchoolId);
         if (localDocs.length > 0) setFirestoreResults(localDocs);
+        setHasLoadedExamsRemote(true);
       },
       activeSchoolId
     );
 
     const handleStorageChange = (e) => {
+      if (!active) return;
       const storageKey = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
       if (e.key === storageKey && e.newValue) {
         try {
@@ -703,80 +737,45 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         }
       }
     };
-    const handleCustomResultsUpdate = (e) => {
-      if (e?.detail?.schoolId && e.detail.schoolId !== activeSchoolId) return;
-      const updatedLocal = Array.isArray(e?.detail?.results)
-        ? e.detail.results
-        : getStoredResultsFromLocal(activeSchoolId);
-      setFirestoreResults(updatedLocal);
-      setEnteredResults((prev) =>
-        (prev || []).filter((r) =>
-          updatedLocal.some((u) => (u?.key || u?.id || u?.resultId) === (r?.key || r?.id || r?.resultId))
-        )
-      );
-    };
     window.addEventListener('storage', handleStorageChange);
-    window.addEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
 
     const unsubscribeTeacherPanel = subscribeToTeacherPanelData(
       (docSnap) => {
-        if (!docSnap || !docSnap.exists()) return;
+        if (!active || !docSnap || !docSnap.exists()) return;
         const remoteData = docSnap.data();
 
         if (Array.isArray(remoteData?.examSessions)) {
-          const freshExams = remoteData.examSessions
-            .filter((exam) => {
-              const k = exam?.examId || exam?.id || exam?.key;
-              return k && !isExamDeleted(k, exam?.targetClass, exam?.name);
-            })
-            .map((exam) => {
-              const classClean = sanitizeExamAgainstClassSubjects(exam, classes);
-              return hasLoadedOptionalConfigRef.current
-                ? sanitizeExamAgainstOptionalConfig(classClean, optionalConfigRef.current, classes, groupSubjectsDocsRef.current).exam
-                : classClean;
-            });
-
+          const keysSnapshot = deletedExamKeysRef.current;
+          const freshExams = remoteData.examSessions.filter((exam) => {
+            const k = exam?.examId || exam?.id || exam?.key;
+            return k && !isExamDeletedWithKeys(k, exam?.targetClass, exam?.name, keysSnapshot, []);
+          });
           setExamSessions((prev) => {
-            const mergedMap = new Map();
-            (prev || []).forEach((item) => {
-              const k = String(item?.examId || item?.id || item?.key || '');
-              if (k) mergedMap.set(k, item);
+            const map = new Map();
+            // When authoritative `exams` collection has loaded, keep newer records by updatedAt
+            const baseList = hasAuthoritativeExamsRef.current ? prev : [];
+            freshExams.forEach((ex) => {
+              const id = ex?.examId || ex?.id || ex?.key;
+              if (id) map.set(id, ex);
             });
-            freshExams.forEach((remoteItem) => {
-              const k = String(remoteItem?.examId || remoteItem?.id || remoteItem?.key || '');
-              if (!k) return;
-              const existing = mergedMap.get(k);
-              const existingTime = existing?.updatedAt ? Date.parse(existing.updatedAt) : 0;
-              const remoteTime = remoteItem?.updatedAt ? Date.parse(remoteItem.updatedAt) : 0;
-              if (!existing || remoteTime >= existingTime) {
-                mergedMap.set(k, remoteItem);
+            baseList.forEach((ex) => {
+              const id = ex?.examId || ex?.id || ex?.key;
+              if (!id) return;
+              const existing = map.get(id);
+              if (!existing || String(ex.updatedAt || '') >= String(existing.updatedAt || '')) {
+                map.set(id, ex);
               }
             });
-            const merged = Array.from(mergedMap.values());
+            const merged = Array.from(map.values());
             saveStoredExamSessions(merged, activeSchoolId);
             return merged;
           });
         }
 
-        if (Array.isArray(remoteData?.storedResults) && remoteData.storedResults.length > 0) {
+        if (Array.isArray(remoteData?.storedResults)) {
           setFirestoreResults((prev) => {
-            const map = new Map();
-            (prev || []).forEach((r) => {
-              const k = r?.key || r?.id || r?.resultId;
-              if (k) map.set(k, r);
-            });
-            remoteData.storedResults.forEach((r) => {
-              const k = r?.key || r?.id || r?.resultId;
-              if (k) map.set(k, r);
-            });
-            const merged = Array.from(map.values());
-            try {
-              const key = activeSchoolId ? `progga_stored_results_${activeSchoolId}` : 'progga_stored_results';
-              if (typeof window !== 'undefined' && window.localStorage) {
-                window.localStorage.setItem(key, JSON.stringify(merged));
-              }
-            } catch { }
-            return merged;
+            if (prev && prev.length > 0) return prev;
+            return remoteData.storedResults;
           });
         }
       },
@@ -785,31 +784,32 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     );
 
     return () => {
+      active = false;
       if (typeof unsubscribe === 'function') unsubscribe();
       if (typeof unsubscribeTeacherPanel === 'function') unsubscribeTeacherPanel();
       window.removeEventListener('storage', handleStorageChange);
-      window.removeEventListener('schoolResultsUpdate', handleCustomResultsUpdate);
     };
-  }, [activeSchoolId]);
+  }, [activeSchoolId, isExamDeletedWithKeys]);
 
   useEffect(() => {
+    let active = true;
+    hasAuthoritativeExamsRef.current = false;
+    setHasLoadedExamsCollection(!isFirebaseActive);
+    setExamSessions(getStoredExamSessions(activeSchoolId));
+
     const unsubscribe = subscribeToExams(
       (snapshot) => {
-        if (!snapshot || !snapshot.docs) return;
+        if (!active || !snapshot || !snapshot.docs) return;
+        hasAuthoritativeExamsRef.current = true;
         setHasLoadedExamsRemote(true);
+        setHasLoadedExamsCollection(true);
         const firestoreDocs = snapshot.docs.map((item) => {
           const data = item.data() || {};
           const examId = data.examId || item.id;
           return { key: item.id, id: item.id, examId, ...data };
         });
 
-        const localDocs = getStoredExamSessions(activeSchoolId);
         const map = new Map();
-        localDocs.forEach((item) => {
-          const id = item?.examId || item?.id || item?.key;
-          if (id && !deletedExamKeys.includes(id)) map.set(id, item);
-        });
-
         const activeServerExamIds = new Set();
         firestoreDocs.forEach((item) => {
           const id = item?.examId || item?.id || item?.key;
@@ -819,8 +819,9 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           }
         });
 
-        if (activeServerExamIds.size > 0 && Array.isArray(deletedExamKeys) && deletedExamKeys.length > 0) {
-          const hasStaleKeys = deletedExamKeys.some((k) => activeServerExamIds.has(k) || activeServerExamIds.has(k.split('::')[0]));
+        const currentDeletedKeys = deletedExamKeysRef.current;
+        if (activeServerExamIds.size > 0 && Array.isArray(currentDeletedKeys) && currentDeletedKeys.length > 0) {
+          const hasStaleKeys = currentDeletedKeys.some((k) => activeServerExamIds.has(k) || activeServerExamIds.has(k.split('::')[0]));
           if (hasStaleKeys) {
             setDeletedExamKeys((prev) => {
               const next = prev.filter((k) => !activeServerExamIds.has(k) && !activeServerExamIds.has(k.split('::')[0]));
@@ -833,16 +834,12 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           }
         }
 
-        const merged = Array.from(map.values()).map((ex) => {
-          const classClean = sanitizeExamAgainstClassSubjects(ex, classes);
-          return hasLoadedOptionalConfigRef.current
-            ? sanitizeExamAgainstOptionalConfig(classClean, optionalConfigRef.current, classes, groupSubjectsDocsRef.current).exam
-            : classClean;
-        });
+        const merged = Array.from(map.values());
         setExamSessions(merged);
         saveStoredExamSessions(merged, activeSchoolId);
       },
       (err) => {
+        if (!active) return;
         const code = String(err?.code || '').toLowerCase();
         const msg = String(err?.message || '').toLowerCase();
         if (code !== 'permission-denied' && !msg.includes('permission')) {
@@ -850,11 +847,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         }
         const localDocs = getStoredExamSessions(activeSchoolId);
         if (localDocs.length > 0) setExamSessions(localDocs);
+        setHasLoadedExamsCollection(true);
       },
       activeSchoolId
     );
 
     const handleExamStorageChange = (e) => {
+      if (!active) return;
       const key = activeSchoolId ? `progga_exam_sessions_${activeSchoolId}` : 'progga_exam_sessions';
       if (e.key === key && e.newValue) {
         try {
@@ -866,6 +865,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       }
     };
     const handleCustomExamsUpdate = () => {
+      if (!active) return;
       const localDocs = getStoredExamSessions(activeSchoolId);
       if (localDocs.length > 0) setExamSessions(localDocs);
     };
@@ -874,219 +874,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     window.addEventListener('schoolExamsUpdate', handleCustomExamsUpdate);
 
     return () => {
+      active = false;
       if (typeof unsubscribe === 'function') unsubscribe();
       window.removeEventListener('storage', handleExamStorageChange);
       window.removeEventListener('schoolExamsUpdate', handleCustomExamsUpdate);
     };
-  }, [activeSchoolId, deletedExamKeys]);
+  }, [activeSchoolId]);
 
-
-  const prevSyncedUrlExamIdRef = useRef(new URLSearchParams(location.search).get('exam') || '');
-
-  const buildExamDetailSearch = useCallback((exam, overrides = {}) => {
-    const examId = String(exam?.examId || exam?.id || exam?.key || '');
-    const clsObj = findClassForExam(exam, safeClasses);
-    const scope = getExamGroupScope(exam, clsObj);
-    const params = new URLSearchParams(location.search);
-    if (examId) params.set('exam', examId);
-    else params.delete('exam');
-
-    const clsVal = overrides.cls !== undefined ? overrides.cls : (exam?.targetClass || '');
-    if (clsVal) params.set('cls', clsVal);
-    else params.delete('cls');
-
-    const grpVal = overrides.grp !== undefined ? overrides.grp : (scope.isGroupScoped ? scope.groupName : '');
-    if (grpVal) params.set('grp', grpVal);
-    else params.delete('grp');
-
-    ['sub', 'roll', 'stu'].forEach((k) => {
-      if (overrides[k]) params.set(k, overrides[k]);
-      else params.delete(k);
-    });
-
-    if (tabulationPaperSize === 'a3') params.set('paper', 'a3');
-    else params.delete('paper');
-
-    return params.toString() ? `?${params.toString()}` : '';
-  }, [safeClasses, location.search, tabulationPaperSize]);
-
-  const openExamInView = useCallback((exam, { replace = false } = {}) => {
-    if (!exam) return;
-    const examId = String(exam.examId || exam.id || exam.key || '');
-    const clsObj = findClassForExam(exam, safeClasses);
-    const scope = getExamGroupScope(exam, clsObj);
-    const nextCls = exam.targetClass || '';
-    const nextGrp = scope.isGroupScoped ? scope.groupName : '';
-
-    prevSyncedUrlExamIdRef.current = examId;
-    setSelectedExamSession(exam);
-    setSelectedStudentKey(null);
-    setSearchClass(nextCls);
-    setSearchGroup(nextGrp);
-    setSearchSubject('');
-    setSearchRoll('');
-
-    const nextSearch = buildExamDetailSearch(exam, { cls: nextCls, grp: nextGrp });
-    const targetUrl = `${location.pathname}${nextSearch}${location.hash || ''}`;
-    if (`${location.pathname}${location.search}${location.hash || ''}` !== targetUrl) {
-      navigate(targetUrl, { replace });
-    }
-  }, [safeClasses, buildExamDetailSearch, location.pathname, location.search, location.hash, navigate]);
-
-  const handleBackToDirectory = useCallback(({ replace = false } = {}) => {
-    prevSyncedUrlExamIdRef.current = '';
-    setSelectedExamSession(null);
-    setSelectedStudentKey(null);
-    setSearchClass('');
-    setSearchGroup('');
-    setSearchSubject('');
-    setSearchRoll('');
-    setShowEntryForm(false);
-    setEditingResultKey(null);
-
-    writeUiRouteState(`examView_${activeSchoolId || 'default'}`, {
-      examId: null,
-      cls: null,
-      grp: null,
-      sub: null,
-      roll: null,
-      stu: null,
-      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
-    });
-
-    const params = new URLSearchParams(location.search);
-    ['exam', 'cls', 'grp', 'sub', 'roll', 'stu'].forEach((k) => params.delete(k));
-    const nextSearch = params.toString() ? `?${params.toString()}` : '';
-    const targetUrl = `${location.pathname}${nextSearch}${location.hash || ''}`;
-    if (`${location.pathname}${location.search}${location.hash || ''}` !== targetUrl) {
-      navigate(targetUrl, { replace });
-    }
-  }, [activeSchoolId, tabulationPaperSize, location.pathname, location.search, location.hash, navigate]);
-
-  // URL -> State synchronization (URL ?exam= is the single source of truth for open vs directory view)
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const urlExamId = params.get('exam') || '';
-    const currentSelectedId = selectedExamSession
-      ? String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '')
-      : '';
-
-    if (!urlExamId) {
-      prevSyncedUrlExamIdRef.current = '';
-      if (selectedExamSession !== null) {
-        setSelectedExamSession(null);
-        setSelectedStudentKey(null);
-        setSearchClass('');
-        setSearchGroup('');
-        setSearchSubject('');
-        setSearchRoll('');
-        setShowEntryForm(false);
-      }
-      return;
-    }
-
-    if (!Array.isArray(examSessions) || examSessions.length === 0) {
-      return;
-    }
-
-    const matched = examSessions.find(
-      (ex) => String(ex?.examId || ex?.id || ex?.key || '') === String(urlExamId)
-    );
-
-    if (matched) {
-      const switchedFromUrl = prevSyncedUrlExamIdRef.current !== urlExamId;
-      if (currentSelectedId !== urlExamId || switchedFromUrl) {
-        prevSyncedUrlExamIdRef.current = urlExamId;
-        const clsObj = findClassForExam(matched, safeClasses);
-        const scope = getExamGroupScope(matched, clsObj);
-        setSelectedExamSession(matched);
-        setSearchClass(params.get('cls') || matched.targetClass || '');
-        setSearchGroup(params.get('grp') || (scope.isGroupScoped ? scope.groupName : ''));
-        setSearchSubject(params.get('sub') || '');
-        setSearchRoll(params.get('roll') || '');
-        setSelectedStudentKey(params.get('stu') || null);
-      }
-    } else if (hasLoadedExamsRemote) {
-      handleBackToDirectory({ replace: true });
-    }
-  }, [location.search, examSessions, hasLoadedExamsRemote, selectedExamSession, safeClasses, handleBackToDirectory]);
-
-  // State -> URL filter sync ONLY when on an exam results route and URL ?exam= matches selectedExamSession
-  useEffect(() => {
-    const cleanPath = String(location.pathname || '').replace(/\/+$/, '') || '/';
-    const isExamResultsRoute = cleanPath === '/' || /\/(results|exam|exam-results|transcripts)$/i.test(cleanPath);
-    if (!isExamResultsRoute) return;
-
-    writeUiRouteState(`examView_${activeSchoolId || 'default'}`, {
-      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
-    });
-
-    const params = new URLSearchParams(location.search);
-    const urlExamId = params.get('exam') || '';
-    const currentSelectedId = selectedExamSession
-      ? String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '')
-      : '';
-
-    if (!currentSelectedId || urlExamId !== currentSelectedId) {
-      return;
-    }
-
-    const desired = {
-      cls: searchClass || null,
-      grp: searchGroup || null,
-      sub: searchSubject || null,
-      roll: searchRoll || null,
-      stu: selectedStudentKey || null,
-      paper: tabulationPaperSize !== 'a4' ? tabulationPaperSize : null,
-    };
-    let changed = false;
-    Object.entries(desired).forEach(([k, v]) => {
-      const cur = params.get(k);
-      if (!v && cur !== null) {
-        params.delete(k);
-        changed = true;
-      } else if (v && cur !== String(v)) {
-        params.set(k, String(v));
-        changed = true;
-      }
-    });
-    if (changed) {
-      const nextSearch = params.toString() ? `?${params.toString()}` : '';
-      navigate(`${location.pathname}${nextSearch}${location.hash || ''}`, { replace: true });
-    }
-  }, [selectedExamSession, searchClass, searchGroup, searchSubject, searchRoll, selectedStudentKey, tabulationPaperSize, activeSchoolId, location.pathname, location.search, location.hash, navigate]);
-
-  const selectedExamClassObj = useMemo(
-    () => findClassForExam(selectedExamSession, safeClasses),
-    [selectedExamSession, safeClasses]
-  );
-
-  const selectedExamGroupScope = useMemo(
-    () => getExamGroupScope(selectedExamSession, selectedExamClassObj),
-    [selectedExamSession, selectedExamClassObj]
-  );
-
-  // Sync Quick Entry default form metadata when toggling entry form inside an open exam
-  useEffect(() => {
-    if (selectedExamSession && showEntryForm && !editingResultKey) {
-      setEntryMeta(prev => ({
-        ...prev,
-        class: selectedExamSession.targetClass || prev.class,
-        group: selectedExamGroupScope.isGroupScoped ? selectedExamGroupScope.groupName : prev.group,
-      }));
-    }
-  }, [selectedExamSession, selectedExamGroupScope, showEntryForm, editingResultKey]);
-
-  useEffect(() => {
-    if (readOnly) {
-      setShowEntryForm(false);
-      setSelectionMode(false);
-      setSelectedResultKeys([]);
-    }
-  }, [readOnly]);
-
-  const getGradeFromMarks = (marks) => getBangladeshGradeInfo(marks).grade;
-
+  const safeClasses = useMemo(() => sortClasses(Array.isArray(classes) ? classes : []), [classes]);
   const allowedClassNamesNormalized = useMemo(() =>
     new Set(safeClasses.map(c => String(c?.className || '').trim().toLowerCase()).filter(Boolean)),
     [safeClasses]
@@ -1098,32 +893,340 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     return allowedClassNamesNormalized.has(resClass);
   }, [hasClassScope, allowedClassNamesNormalized]);
 
+  // Helper to check if an exam has been deleted
+  const isExamDeleted = useCallback((examId, targetClass, examName) => {
+    return isExamDeletedWithKeys(examId, targetClass, examName, deletedExamKeys, examSessions);
+  }, [deletedExamKeys, examSessions, isExamDeletedWithKeys]);
+
+  const allResults = useMemo(() => {
+    return [...(enteredResults || []), ...(firestoreResults || [])];
+  }, [enteredResults, firestoreResults]);
+
+  // Helper to filter results for an exam card (respecting exam group/scope)
+  const getEnrolledResultsForExamCard = useCallback((examOrId, targetClass) => {
+    const isExamObj = typeof examOrId === 'object' && examOrId !== null;
+    const examId = isExamObj ? (examOrId.examId || examOrId.id || examOrId.key) : examOrId;
+    const scope = isExamObj
+      ? resolveExamScope(examOrId, classes)
+      : resolveExamScope({ examId, targetClass, targetGroup: 'All', examScope: 'CLASS' }, classes);
+
+    return (allResults || []).filter((r) => {
+      if (!r || !isResultInAllowedClass(r)) return false;
+      return doesResultMatchExamScope(r, scope, null, activeSchoolId);
+    });
+  }, [allResults, classes, activeSchoolId, isResultInAllowedClass]);
+
+  const teacherAssignmentScope = useMemo(() => {
+    const list = Array.isArray(currentTeacherAssignments) ? currentTeacherAssignments : [];
+    if (list.length === 0) return { restricted: false, classTeachers: new Set(), groupKeys: new Set() };
+    const classTeachers = new Set();
+    const groupKeys = new Set();
+    list.forEach((a) => {
+      if (!a) return;
+      let cName = String(a.className || '').trim();
+      if (!cName && a.classIdx != null && classes[Number(a.classIdx)]) {
+        cName = String(classes[Number(a.classIdx)].className || '').trim();
+      }
+      if (!cName) return;
+      const cSlug = cleanSlug(cName, '');
+      if (a.scope === 'classTeacher') {
+        classTeachers.add(cSlug);
+      } else if (a.groupName) {
+        groupKeys.add(`${cSlug}::${cleanSlug(a.groupName, '')}`);
+      } else {
+        classTeachers.add(cSlug);
+      }
+    });
+    return { restricted: true, classTeachers, groupKeys };
+  }, [currentTeacherAssignments, classes]);
+
+  const isExamAllowedForTeacher = useCallback((exam) => {
+    if (!teacherAssignmentScope.restricted) return true;
+    const scope = resolveExamScope(exam, classes);
+    const cSlug = cleanSlug(scope.className || exam?.targetClass, '');
+    if (teacherAssignmentScope.classTeachers.has(cSlug)) return true;
+    if (scope.examScope === EXAM_SCOPES.GROUP && scope.groupName) {
+      return teacherAssignmentScope.groupKeys.has(`${cSlug}::${cleanSlug(scope.groupName, '')}`);
+    }
+    if (scope.examScope === EXAM_SCOPES.CLASS) {
+      return Array.from(teacherAssignmentScope.groupKeys).some((k) => k.startsWith(`${cSlug}::`));
+    }
+    return false;
+  }, [teacherAssignmentScope, classes]);
+
+  const uniqueExamIdsInResults = useMemo(() => {
+    const ids = new Set();
+    allResults.forEach((r) => {
+      if (r) ids.add(r.examId || 'current');
+    });
+    return [...ids];
+  }, [allResults]);
+
+  const unfilteredExamsWithResults = useMemo(() => {
+    const list = [];
+
+    if (Array.isArray(examSessions)) {
+      examSessions.forEach((e) => {
+        const examId = e?.examId || e?.id || e?.key;
+        if (e && examId) {
+          if (!isExamDeleted(examId, e.targetClass, e.name)) {
+            list.push({
+              ...e,
+              examId,
+              branchKey: e.branchKey || getBranchKeyByClass(e.targetClass || e),
+            });
+          }
+        }
+      });
+    }
+
+    if (Array.isArray(uniqueExamIdsInResults)) {
+      uniqueExamIdsInResults.forEach((examId) => {
+        const matchingResults = allResults.filter(r => (r.examId || 'current') === examId);
+        const targetClasses = [...new Set(matchingResults.map(r => r.class).filter(Boolean))];
+
+        targetClasses.forEach((cls) => {
+          const name = examId === 'current' ? 'General Term (Legacy)' : examId;
+          if (isExamDeleted(examId, cls, name)) return;
+          if (list.some((e) => e.examId === examId && String(e.targetClass || '').trim().toLowerCase() === String(cls || '').trim().toLowerCase())) return;
+
+          const enrolledResults = getEnrolledResultsForExamCard(examId, cls);
+          if (enrolledResults.length === 0) return;
+
+          list.push({
+            examId,
+            name,
+            targetClass: cls,
+            branchKey: getBranchKeyByClass(cls),
+            subjectRules: {},
+            isLegacy: true,
+          });
+        });
+      });
+    }
+    return list;
+  }, [examSessions, uniqueExamIdsInResults, allResults, isExamDeleted, getEnrolledResultsForExamCard]);
+
+  const examsWithResults = useMemo(() => {
+    return unfilteredExamsWithResults.filter((candidate) => isExamAllowedForTeacher(candidate));
+  }, [unfilteredExamsWithResults, isExamAllowedForTeacher]);
+
+  // URL is the single source of truth for the currently opened examination
+  const selectedExamSession = useMemo(() => {
+    if (!activeUrlExamId) return null;
+    return examsWithResults.find(
+      (e) => String(e?.examId || e?.id || e?.key || '').trim() === activeUrlExamId
+    ) || null;
+  }, [activeUrlExamId, examsWithResults]);
+
+  const rawExamForUrl = useMemo(() => {
+    if (!activeUrlExamId) return null;
+    return unfilteredExamsWithResults.find(
+      (e) => String(e?.examId || e?.id || e?.key || '').trim() === activeUrlExamId
+    ) || null;
+  }, [activeUrlExamId, unfilteredExamsWithResults]);
+
+  const examRouteStatus = useMemo(() => {
+    if (!activeUrlExamId) return 'directory';
+    if (selectedExamSession) return 'ready';
+    if (rawExamForUrl && !isExamAllowedForTeacher(rawExamForUrl)) return 'forbidden';
+    if (!hasLoadedExamsCollection) return 'loading';
+    return 'not_found';
+  }, [activeUrlExamId, selectedExamSession, rawExamForUrl, isExamAllowedForTeacher, hasLoadedExamsCollection]);
+
+  const activeExamId = useMemo(() => {
+    if (!selectedExamSession) return '';
+    return String(selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key || '').trim();
+  }, [selectedExamSession]);
+
+  const activeExamScope = useMemo(() => {
+    if (!selectedExamSession) return null;
+    return resolveExamScope(selectedExamSession, classes);
+  }, [selectedExamSession, classes]);
+
+  // Subscribe to targeted exam participants & results ONLY for the authorized selected exam
+  useEffect(() => {
+    const requestSeq = ++examDataRequestSeqRef.current;
+    let active = true;
+
+    if (!activeExamId || examRouteStatus !== 'ready') {
+      setExamParticipants([]);
+      setExamScopedResults([]);
+      setIsLoadingExamData(false);
+      setExamDataError('');
+      return () => {
+        active = false;
+      };
+    }
+
+    // Clear previous exam results immediately so Exam A data never flashes on Exam B
+    setExamScopedResults([]);
+    setExamDataError('');
+    setIsLoadingExamData(Boolean(isFirebaseActive));
+
+    const cachedParticipants = getStoredExamParticipantsFromLocal(activeExamId, activeSchoolId);
+    setExamParticipants(cachedParticipants.length > 0 ? cachedParticipants : []);
+
+    let participantsLoaded = !isFirebaseActive;
+    let resultsLoaded = !isFirebaseActive;
+    const maybeClearLoading = () => {
+      if (active && requestSeq === examDataRequestSeqRef.current && (participantsLoaded || resultsLoaded)) {
+        setIsLoadingExamData(false);
+      }
+    };
+
+    const unsubParticipants = subscribeToExamParticipants(
+      activeExamId,
+      (docs) => {
+        if (!active || requestSeq !== examDataRequestSeqRef.current) return;
+        participantsLoaded = true;
+        setExamParticipants(Array.isArray(docs) ? docs : []);
+        maybeClearLoading();
+      },
+      (err) => {
+        if (!active || requestSeq !== examDataRequestSeqRef.current) return;
+        console.warn('Could not subscribe to exam participants:', err);
+        participantsLoaded = true;
+        const code = String(err?.code || '').toLowerCase();
+        if (code.includes('permission')) {
+          setExamDataError('Permission denied while loading exam participants.');
+        }
+        maybeClearLoading();
+      },
+      activeSchoolId
+    );
+
+    const unsubExamRes = subscribeToExamResults(
+      activeExamId,
+      (snap) => {
+        if (!active || requestSeq !== examDataRequestSeqRef.current || !snap?.docs) return;
+        resultsLoaded = true;
+        const docs = snap.docs.map((item) => {
+          const data = item.data() || {};
+          const key = data.resultId || item.id;
+          return { key, id: key, resultId: key, ...data };
+        });
+        setExamScopedResults(docs);
+        maybeClearLoading();
+      },
+      (err) => {
+        if (!active || requestSeq !== examDataRequestSeqRef.current) return;
+        console.warn('Could not subscribe to exam results:', err);
+        resultsLoaded = true;
+        const code = String(err?.code || '').toLowerCase();
+        if (code.includes('permission')) {
+          setExamDataError('Permission denied while loading exam results.');
+        } else {
+          setExamDataError('Unable to reach Firestore right now. Showing available cached data.');
+        }
+        maybeClearLoading();
+      },
+      activeSchoolId
+    );
+
+    return () => {
+      active = false;
+      if (typeof unsubParticipants === 'function') unsubParticipants();
+      if (typeof unsubExamRes === 'function') unsubExamRes();
+    };
+  }, [activeExamId, activeSchoolId, examRouteStatus]);
+
+  // Preset search class, locked group, and entry form meta when selecting exam session
+  useEffect(() => {
+    if (selectedExamSession && activeExamScope) {
+      setSearchClass(activeExamScope.className || selectedExamSession.targetClass || '');
+      if (activeExamScope.examScope === EXAM_SCOPES.GROUP && activeExamScope.isValid) {
+        setSearchGroup(activeExamScope.groupName);
+      } else if (activeExamScope.examScope === EXAM_SCOPES.CLASS) {
+        setSearchGroup('');
+      }
+      if (showEntryForm && !editingResultKey) {
+        setEntryMeta(prev => ({
+          ...prev,
+          class: activeExamScope.className || selectedExamSession.targetClass || '',
+          group: activeExamScope.examScope === EXAM_SCOPES.GROUP ? activeExamScope.groupName : prev.group,
+        }));
+      }
+    } else if (!selectedExamSession) {
+      setSearchClass('');
+      setSearchGroup('');
+    }
+  }, [selectedExamSession, activeExamScope, showEntryForm, editingResultKey]);
+
+  useEffect(() => {
+    if (readOnly) {
+      setShowEntryForm(false);
+      setSelectionMode(false);
+      setSelectedResultKeys([]);
+    }
+  }, [readOnly]);
+
+  const getGradeFromMarks = (marks) => getBangladeshGradeInfo(marks).grade;
+
   const classOptions = useMemo(() => sortClasses(safeClasses.map(c => c?.className).filter(Boolean)), [safeClasses]);
   const selectedClassData = safeClasses.find(c => c?.className === entryMeta.class);
   const selectedClassGroups = useMemo(() => normalizeGroupList(selectedClassData?.groups), [selectedClassData]);
   const searchClassObj = safeClasses.find(c => c?.className === searchClass);
   const searchClassGroups = useMemo(() => normalizeGroupList(searchClassObj?.groups), [searchClassObj]);
   const entrySubjectOptions = useMemo(() => {
+    if (selectedExamSession?.subjectRules && Object.keys(selectedExamSession.subjectRules).length > 0) {
+      const ordered = Array.isArray(selectedExamSession.subjectOrder) && selectedExamSession.subjectOrder.length > 0
+        ? selectedExamSession.subjectOrder.filter((s) => selectedExamSession.subjectRules[s])
+        : [];
+      const ruleSubjects = normalizeSubjects([...ordered, ...Object.keys(selectedExamSession.subjectRules)]);
+      if (selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled && entryMeta.studentId) {
+        return ruleSubjects.filter((sub) =>
+          isStudentApplicableForSubject(selectedExamSession, {
+            id: entryMeta.studentId,
+            studentId: entryMeta.studentId,
+            roll: entryMeta.roll,
+            name: entryMeta.name,
+          }, sub)
+        );
+      }
+      return ruleSubjects;
+    }
+
     if (selectedExamSession) {
-      const activeExamSubs = getExamActiveSubjects(selectedExamSession, [], safeClasses, optionalConfig, groupSubjectsDocs);
-      if (activeExamSubs.length > 0) {
-        return sortSubjectsByOrder(activeExamSubs, {
-          classData: selectedClassData,
-          groupName: selectedExamGroupScope.isGroupScoped ? selectedExamGroupScope.groupName : entryMeta.group,
-          examSession: selectedExamSession,
-          groupSubjectsDocs,
-        });
+      const eligibility = getEligibleGroupSubjectsForExam({
+        exam: selectedExamSession,
+        classObj: selectedClassData,
+        groupName: activeExamScope?.examScope === EXAM_SCOPES.GROUP ? activeExamScope.groupName : entryMeta.group,
+        groupId: activeExamScope?.examScope === EXAM_SCOPES.GROUP ? activeExamScope.groupId : '',
+        branchId: activeExamScope?.branchId,
+        groupSubjectsDocs,
+        optionalConfig,
+        schoolId: activeSchoolId,
+      });
+      if (eligibility.allSubjects.length > 0) {
+        return eligibility.allSubjects;
       }
     }
-    const subjects = getValidClassGroupSubjects(selectedClassData, entryMeta.group || 'All', groupSubjectsDocs, { classes: safeClasses });
-    const ordered = sortSubjectsByOrder(subjects, {
-      classData: selectedClassData,
-      groupName: entryMeta.group,
-      examSession: selectedExamSession,
-      groupSubjectsDocs,
+
+    const groupKey = activeExamScope?.examScope === EXAM_SCOPES.GROUP
+      ? activeExamScope.groupName
+      : entryMeta.group;
+    const groupSubjects = (groupKey && selectedClassData?.groupSubjects?.[groupKey]) || [];
+    if (activeExamScope?.examScope === EXAM_SCOPES.GROUP) {
+      return normalizeSubjects(groupSubjects);
+    }
+    const classSubjects = Object.values(selectedClassData?.groupSubjects || {}).flat();
+    const subjects = normalizeSubjects(groupSubjects.length > 0 ? groupSubjects : classSubjects);
+    return subjects.length > 0 ? subjects : DEFAULT_SUBJECTS;
+  }, [selectedExamSession, activeExamScope, selectedClassData, groupSubjectsDocs, optionalConfig, activeSchoolId, entryMeta.group, entryMeta.studentId, entryMeta.roll, entryMeta.name]);
+
+  useEffect(() => {
+    if (entrySubjectOptions.length === 0) return;
+    setEntryRows((prev) => {
+      let changed = false;
+      const next = prev.map((row) => {
+        if (row.subject && entrySubjectOptions.includes(row.subject)) return row;
+        changed = true;
+        return { ...row, subject: entrySubjectOptions[0] };
+      });
+      return changed ? next : prev;
     });
-    return ordered;
-  }, [selectedClassData, entryMeta.group, selectedExamSession, selectedExamGroupScope, safeClasses, optionalConfig, groupSubjectsDocs]);
+  }, [entrySubjectOptions]);
 
   const handleEntryMetaChange = (field) => (event) => {
     setEntryMeta(prev => ({ ...prev, [field]: event.target.value }));
@@ -1341,44 +1444,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       return;
     }
     if (!entryMeta.class.trim() || !entryMeta.roll.trim() || !entryMeta.name.trim()) {
+      showAlert('Please select an enrolled participant before saving marks.', 'Missing Student', 'warning');
       return;
-    }
-
-    if (selectedExamSession && !editingResultKey) {
-      const targetClassObj = findClassForExam(selectedExamSession, safeClasses);
-      const scope = getExamGroupScope(selectedExamSession, targetClassObj);
-      if (scope.isGroupScoped) {
-        const effectiveGroup = entryMeta.group || scope.groupName;
-        const fakeStu = {
-          id: entryMeta.studentId,
-          studentId: entryMeta.studentId,
-          roll: entryMeta.roll,
-          name: entryMeta.name,
-          className: entryMeta.class,
-          group: effectiveGroup,
-        };
-        if (!isStudentEligibleForExam(fakeStu, selectedExamSession, targetClassObj)) {
-          showAlert(
-            `Group "${effectiveGroup}" does not match this examination's assigned group "${scope.displayLabel}".`,
-            'Group Mismatch',
-            'warning'
-          );
-          return;
-        }
-        const classStudents = Array.isArray(targetClassObj?.students) ? targetClassObj.students : [];
-        const matchedExisting = findMatchingStudent(
-          { studentId: entryMeta.studentId, roll: entryMeta.roll, name: entryMeta.name },
-          classStudents
-        );
-        if (matchedExisting && !isStudentEligibleForExam(matchedExisting, selectedExamSession, targetClassObj)) {
-          showAlert(
-            `Student "${matchedExisting.name}" (Roll #${matchedExisting.roll}) belongs to "${extractGroupLabel(matchedExisting.group || matchedExisting.section) || 'another group'}", not "${scope.displayLabel}".`,
-            'Ineligible Student',
-            'warning'
-          );
-          return;
-        }
-      }
     }
 
     // A row is valid when it has a subject and at least a CQ mark (or legacy marks)
@@ -1389,99 +1456,41 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       return;
     }
 
-    if (editingResultKey) {
-      const row = validRows[0];
-      // Resolve rule for this subject from the exam session
-      const results = (editingResultSource === 'firestore' ? firestoreResults : enteredResults).filter(isResultInAllowedClass);
-      const originalResult = results.find(r => r.key === editingResultKey);
-      const examIdToSave = originalResult?.examId || selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key || 'current';
-      const examObj = examSessions.find(e => (e.examId || e.id || e.key) === examIdToSave) || selectedExamSession;
-      const rule = examObj?.subjectRules?.[row.subject] || { totalMarks: 100, passMarks: 33 };
-      const resolved = resolveRuleTotals(rule);
-
-      let cqMarks, mcqMarks, marks;
-      if (resolved.hasCqMcq) {
-        cqMarks = toCleanDecimalNumber(row.cqMarks ?? 0, 0);
-        mcqMarks = resolved.hasMcq ? toCleanDecimalNumber(row.mcqMarks ?? 0, 0) : 0;
-        marks = addDecimals(cqMarks, mcqMarks);
-      } else {
-        // Legacy: cqMarks holds the single combined mark
-        marks = toCleanDecimalNumber(row.cqMarks ?? row.marks, NaN);
-        if (Number.isNaN(marks)) return;
-        cqMarks = marks;
-        mcqMarks = 0;
-      }
-
-      const gradeInfo = getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, rule);
-      const updatedResult = {
-        class: entryMeta.class,
-        roll: entryMeta.roll,
-        name: entryMeta.name,
-        studentName: entryMeta.name,
-        fatherName: entryMeta.fatherName || 'N/A',
-        motherName: entryMeta.motherName || 'N/A',
-        studentId: entryMeta.studentId || 'N/A',
-        group: entryMeta.group || 'N/A',
-        section: entryMeta.group || 'N/A',
-        profilePic: entryMeta.profilePic || '',
-        subject: row.subject,
-        marks,
-        cqMarks,
-        mcqMarks,
-        status: gradeInfo.status,
-        grade: gradeInfo.grade,
-        gradePoint: gradeInfo.gradePoint,
-        remarks: gradeInfo.remarks,
-        examId: examIdToSave,
-      };
-
-      await saveResultEntry({ ...updatedResult, schoolId: activeSchoolId, key: editingResultKey }, activeSchoolId);
-      setEnteredResults(prev => prev.map(result => result.key === editingResultKey ? {
-        ...result,
-        ...updatedResult,
-      } : result));
-    } else {
-      const examIdToSave = selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key || 'current';
-      const cleanStudentId = String(entryMeta.studentId || entryMeta.roll || entryMeta.name || 'stu')
-        .trim()
-        .toLowerCase()
-        .replace(/[^\w\s\u0980-\u09FF-]/g, '')
-        .replace(/[\s_]+/g, '-');
-      const newRows = validRows.map(row => {
-        const rule = selectedExamSession?.subjectRules?.[row.subject] || { totalMarks: 100, passMarks: 33 };
+    try {
+      if (editingResultKey) {
+        const row = validRows[0];
+        const results = (editingResultSource === 'firestore' ? firestoreResults : enteredResults).filter(isResultInAllowedClass);
+        const originalResult = results.find(r => r.key === editingResultKey);
+        const examIdToSave = originalResult?.examId || selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key || 'current';
+        const examObj = examSessions.find(e => (e.examId || e.id || e.key) === examIdToSave) || selectedExamSession;
+        const rule = examObj?.subjectRules?.[row.subject] || { totalMarks: 100, passMarks: 33 };
         const resolved = resolveRuleTotals(rule);
 
         let cqMarks, mcqMarks, marks;
         if (resolved.hasCqMcq) {
-          cqMarks = toCleanDecimalNumber(row.cqMarks ?? 0, 0);
-          mcqMarks = resolved.hasMcq ? toCleanDecimalNumber(row.mcqMarks ?? 0, 0) : 0;
-          marks = addDecimals(cqMarks, mcqMarks);
+          cqMarks = Number(row.cqMarks ?? 0);
+          mcqMarks = resolved.hasMcq ? Number(row.mcqMarks ?? 0) : 0;
+          marks = cqMarks + mcqMarks;
         } else {
-          marks = toCleanDecimalNumber(row.cqMarks ?? row.marks, 0);
+          marks = parseInt(row.cqMarks ?? row.marks, 10);
+          if (Number.isNaN(marks)) return;
           cqMarks = marks;
           mcqMarks = 0;
         }
 
         const gradeInfo = getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, rule);
-        const resultKey = `${cleanStudentId}-${examIdToSave}-${row.subject}`.toLowerCase().replace(/[^\w\s\u0980-\u09FF-]/g, '').replace(/[\s_]+/g, '-').replace(/-+/g, '-');
-        const effectiveEntryGroup = selectedExamGroupScope.isGroupScoped
-          ? selectedExamGroupScope.groupName
-          : (entryMeta.group || 'N/A');
-        const effectiveEntryGroupId = selectedExamGroupScope.isGroupScoped
-          ? selectedExamGroupScope.groupId
-          : (resolveClassGroupEntry(selectedClassData, effectiveEntryGroup).id || '');
-
-        return {
+        const groupInfo = resolveGroupInfo(selectedClassData, entryMeta.group);
+        const updatedResult = {
           class: entryMeta.class,
           roll: entryMeta.roll,
           name: entryMeta.name,
           studentName: entryMeta.name,
           fatherName: entryMeta.fatherName || 'N/A',
           motherName: entryMeta.motherName || 'N/A',
-          studentId: cleanStudentId,
-          group: effectiveEntryGroup,
-          section: effectiveEntryGroup,
-          ...(effectiveEntryGroupId ? { groupId: effectiveEntryGroupId } : {}),
+          studentId: entryMeta.studentId || 'N/A',
+          group: groupInfo.groupName || entryMeta.group || 'N/A',
+          groupId: groupInfo.groupId || '',
+          section: groupInfo.groupName || entryMeta.group || 'N/A',
           profilePic: entryMeta.profilePic || '',
           subject: row.subject,
           marks,
@@ -1493,13 +1502,92 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           remarks: gradeInfo.remarks,
           examId: examIdToSave,
           schoolId: activeSchoolId,
-          key: resultKey,
+          key: editingResultKey,
         };
-      });
 
-      await Promise.all(newRows.map(({ key, ...result }) => saveResultEntry({ ...result, schoolId: activeSchoolId, key }, activeSchoolId)));
-      const allUpdatedResults = [...(enteredResults || []), ...(firestoreResults || []), ...newRows];
-      saveTeacherPanelData({ storedResults: allUpdatedResults }, activeSchoolId).catch(() => { });
+        if (examObj) {
+          await validateAndSaveResultEntry({
+            result: updatedResult,
+            exam: examObj,
+            classes,
+            participants: examParticipants,
+            schoolId: activeSchoolId,
+          });
+        } else {
+          await saveResultEntry(updatedResult, activeSchoolId);
+        }
+        setEnteredResults(prev => prev.map(result => result.key === editingResultKey ? {
+          ...result,
+          ...updatedResult,
+        } : result));
+      } else {
+        const examIdToSave = selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key || 'current';
+        const consistentStudentId = String(entryMeta.studentId || '').trim() || cleanSlug(`${entryMeta.class}-${entryMeta.roll}-${entryMeta.name}`, 'stu');
+        const groupInfo = resolveGroupInfo(selectedClassData, entryMeta.group);
+
+        const newRows = validRows.map(row => {
+          const rule = selectedExamSession?.subjectRules?.[row.subject] || { totalMarks: 100, passMarks: 33 };
+          const resolved = resolveRuleTotals(rule);
+
+          let cqMarks, mcqMarks, marks;
+          if (resolved.hasCqMcq) {
+            cqMarks = Number(row.cqMarks ?? 0);
+            mcqMarks = resolved.hasMcq ? Number(row.mcqMarks ?? 0) : 0;
+            marks = cqMarks + mcqMarks;
+          } else {
+            marks = parseInt(row.cqMarks ?? row.marks, 10);
+            cqMarks = Number.isNaN(marks) ? 0 : marks;
+            mcqMarks = 0;
+            marks = Number.isNaN(marks) ? 0 : marks;
+          }
+
+          const gradeInfo = getDynamicGradeInfoWithComponents(cqMarks, mcqMarks, rule);
+          const resultKey = `${cleanSlug(consistentStudentId, 'stu')}-${cleanSlug(examIdToSave, 'exam')}-${cleanSlug(row.subject, 'sub')}`;
+          return {
+            class: entryMeta.class,
+            roll: entryMeta.roll,
+            name: entryMeta.name,
+            studentName: entryMeta.name,
+            fatherName: entryMeta.fatherName || 'N/A',
+            motherName: entryMeta.motherName || 'N/A',
+            studentId: consistentStudentId,
+            group: groupInfo.groupName || entryMeta.group || 'N/A',
+            groupId: groupInfo.groupId || '',
+            section: groupInfo.groupName || entryMeta.group || 'N/A',
+            profilePic: entryMeta.profilePic || '',
+            subject: row.subject,
+            marks,
+            cqMarks,
+            mcqMarks,
+            status: gradeInfo.status,
+            grade: gradeInfo.grade,
+            gradePoint: gradeInfo.gradePoint,
+            remarks: gradeInfo.remarks,
+            examId: examIdToSave,
+            schoolId: activeSchoolId,
+            key: resultKey,
+          };
+        });
+
+        await Promise.all(
+          newRows.map(({ key, ...result }) =>
+            selectedExamSession
+              ? validateAndSaveResultEntry({
+                  result: { ...result, key },
+                  exam: selectedExamSession,
+                  classes,
+                  participants: examParticipants,
+                  schoolId: activeSchoolId,
+                })
+              : saveResultEntry({ ...result, schoolId: activeSchoolId, key }, activeSchoolId)
+          )
+        );
+        const allUpdatedResults = [...(enteredResults || []), ...(firestoreResults || []), ...newRows];
+        saveTeacherPanelData({ storedResults: allUpdatedResults }, activeSchoolId).catch(() => { });
+      }
+    } catch (err) {
+      showAlert(err?.message || 'Could not save result due to scope validation.', 'Validation Error', 'error');
+      return;
     }
 
     showAlert('Result saved and verified successfully.', 'Result Saved', 'success');
@@ -1516,202 +1604,117 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     return [...new Set(classNames)].sort();
   }, [classes]);
 
-  // Helper to check if an exam has been deleted
-  const isExamDeleted = useCallback((examId, targetClass, examName) => {
-    if (!deletedExamKeys || deletedExamKeys.length === 0) return false;
-    const cleanId = String(examId || '').trim();
-    const cleanClass = String(targetClass || '').trim();
-    const cleanName = String(examName || '').trim();
-
-    const existsInActiveExamSessions = Array.isArray(examSessions) && examSessions.some((e) => {
-      const eId = String(e?.examId || e?.id || e?.key || '').trim();
-      return eId && eId === cleanId && e?.status !== 'deleted';
-    });
-    if (existsInActiveExamSessions) return false;
-
-    return (
-      (cleanId && deletedExamKeys.includes(cleanId)) ||
-      (cleanId && cleanClass && deletedExamKeys.includes(`${cleanId}::${cleanClass}`)) ||
-      (cleanName && cleanClass && deletedExamKeys.includes(`${cleanName}::${cleanClass}`))
-    );
-  }, [deletedExamKeys, examSessions]);
-
-  const allResults = useMemo(() => {
+  // Combine global results cache with targeted exam-scoped Firestore results
+  const mergedResultsForActiveExam = useMemo(() => {
+    if (!activeExamId) return [];
     const map = new Map();
-    [...(enteredResults || []), ...(firestoreResults || [])].forEach((r, idx) => {
+    (allResults || []).forEach((r) => {
       if (!r) return;
-      const k = r.key || r.id || r.resultId || `${r.examId || 'current'}::${r.studentId || r.roll || idx}::${r.subject || idx}`;
-      map.set(String(k), r);
+      const rExam = String(r.examId || r.term || 'current').trim().toLowerCase();
+      if (rExam !== activeExamId.toLowerCase()) return;
+      const k = r.key || r.id || r.resultId || `${r.studentId}-${r.subject}`;
+      map.set(k, r);
+    });
+    (examScopedResults || []).forEach((r) => {
+      if (!r) return;
+      const k = r.key || r.id || r.resultId || `${r.studentId}-${r.subject}`;
+      map.set(k, r);
     });
     return Array.from(map.values());
-  }, [enteredResults, firestoreResults]);
+  }, [activeExamId, allResults, examScopedResults]);
 
-  // Helper to filter results for an exam card (respecting class, examId, and group eligibility)
-  const getEnrolledResultsForExamCard = useCallback((examOrId, targetClass) => {
-    if (examOrId && typeof examOrId === 'object') {
-      const eligible = getEligibleStudentsForExam(examOrId, safeClasses);
-      return (allResults || []).filter((r) =>
-        r && isResultInAllowedClass(r) && isResultEligibleForExam(r, examOrId, safeClasses, eligible)
-      );
+  // Authoritative Group/Participant-Isolated Student List for the selected exam session
+  const scopedExamResolution = useMemo(() => {
+    if (!selectedExamSession) {
+      return { scope: null, participantsSource: 'none', students: [] };
     }
-
-    const targetClassClean = String(targetClass || '').trim().toLowerCase();
-    return (allResults || []).filter((r) => {
-      if (!r) return false;
-      const rClassClean = String(r?.class || '').trim().toLowerCase();
-      const rExamClean = String(r?.examId || r?.term || 'current').trim().toLowerCase();
-      const targetExamClean = String(examOrId || 'current').trim().toLowerCase();
-      return rClassClean === targetClassClean && rExamClean === targetExamClean && isResultInAllowedClass(r);
+    return resolveScopedExamStudents({
+      exam: selectedExamSession,
+      classes,
+      participants: examParticipants,
+      examResults: mergedResultsForActiveExam,
+      schoolId: activeSchoolId,
     });
-  }, [allResults, isResultInAllowedClass, safeClasses]);
+  }, [selectedExamSession, classes, examParticipants, mergedResultsForActiveExam, activeSchoolId]);
 
-  // Helper to resolve exams with results
-  const uniqueExamIdsInResults = useMemo(() => {
-    const ids = new Set();
-    allResults.forEach((r) => {
-      if (r) ids.add(r.examId || 'current');
-    });
-    return [...ids];
-  }, [allResults]);
-
-  const examsWithResults = useMemo(() => {
-    const list = [];
-
-    // 1. Add all configured exam sessions from database
-    if (Array.isArray(examSessions)) {
-      examSessions.forEach((e) => {
-        const examId = e?.examId || e?.id || e?.key;
-        if (e && examId) {
-          if (!isExamDeleted(examId, e.targetClass, e.name)) {
-            list.push({
-              ...e,
-              examId,
-              branchKey: e.branchKey || getBranchKeyByClass(e.targetClass || e),
-            });
-          }
-        }
-      });
-    }
-
-    // 2. Add legacy exam sessions only if they have results for enrolled students
-    if (Array.isArray(uniqueExamIdsInResults)) {
-      uniqueExamIdsInResults.forEach((examId) => {
-        const matchingResults = allResults.filter(r => (r.examId || 'current') === examId);
-        const targetClasses = [...new Set(matchingResults.map(r => r.class).filter(Boolean))];
-
-        targetClasses.forEach((cls) => {
-          const name = examId === 'current' ? 'General Term (Legacy)' : examId;
-          if (isExamDeleted(examId, cls, name)) return;
-          if (list.some((e) => e.examId === examId && String(e.targetClass || '').trim().toLowerCase() === String(cls || '').trim().toLowerCase())) return;
-
-          // Do not include legacy exams if no enrolled students have results in this class
-          const enrolledResults = getEnrolledResultsForExamCard(examId, cls);
-          if (enrolledResults.length === 0) return;
-
-          list.push({
-            examId: examId,
-            name: name,
-            targetClass: cls,
-            branchKey: getBranchKeyByClass(cls),
-            subjectRules: {},
-            isLegacy: true,
-          });
-        });
-      });
-    }
-    return list;
-  }, [examSessions, uniqueExamIdsInResults, allResults, isExamDeleted, getEnrolledResultsForExamCard]);
-
-  // Group results by student for the selected exam session (strictly scoped to eligible class & group)
   const studentResults = useMemo(() => {
-    if (!selectedExamSession) return [];
+    if (!selectedExamSession || !scopedExamResolution?.scope) return [];
+    const scope = scopedExamResolution.scope;
+    const scopedStudents = scopedExamResolution.students || [];
+    if (scopedStudents.length === 0) return [];
+
     const grouped = {};
-    let sequence = 0;
+    const byStudentId = new Map();
+    const byRollName = new Map();
+    const participantIdsSet = new Set();
 
-    const targetClassData = findClassForExam(selectedExamSession, safeClasses);
-    const eligibleStudents = getEligibleStudentsForExam(selectedExamSession, safeClasses);
-    const examClassName = selectedExamSession?.targetClass || targetClassData?.className || '';
-    const isOptionalMode = Boolean(selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled);
-
-    const addStudent = (student, className) => {
-      if (!student) return;
-      const key = buildExamStudentRowKey(student, className);
-      if (!grouped[key]) {
-        sequence += 1;
-        const resolvedGroup = resolveClassGroupEntry(targetClassData, student);
-        grouped[key] = {
-          key,
-          class: className,
-          roll: student?.roll || '00',
-          name: student?.name || 'Student',
-          fatherName: student?.fatherName || 'N/A',
-          motherName: student?.motherName || 'N/A',
-          studentId: student?.id || student?.studentId || 'N/A',
-          group: resolvedGroup.name || extractGroupLabel(student?.group || student?.section) || 'N/A',
-          ...(resolvedGroup.id || student?.groupId ? { groupId: resolvedGroup.id || student.groupId } : {}),
-          profilePic: student?.profilePic || '',
-          subjects: [],
-          _resultOrder: sequence,
-        };
-      }
-    };
-
-    eligibleStudents.forEach((student) => addStudent(student, examClassName));
-
-    const activeResults = allResults.filter(
-      (r) =>
-        r &&
-        isResultInAllowedClass(r) &&
-        isResultEligibleForExam(r, selectedExamSession, safeClasses, eligibleStudents) &&
-        !isResultObsoleteOptionalForExam(r, selectedExamSession, optionalConfig, safeClasses, groupSubjectsDocs)
-    );
-
-    activeResults.forEach((result) => {
-      if (!result) return;
-      const resultName = result?.name || result?.studentName || 'Unknown Student';
-
-      const matchingStudent = findMatchingStudent(result, eligibleStudents);
-      const targetKey = matchingStudent
-        ? buildExamStudentRowKey(matchingStudent, examClassName)
-        : buildExamStudentRowKey(
-            {
-              id: result?.studentId,
-              roll: result?.roll,
-              name: resultName,
-              group: result?.group || result?.section,
-              groupId: result?.groupId,
-            },
-            result?.class || examClassName
-          );
-
-      const candidateStudentForOpt = matchingStudent || {
-        id: result?.studentId,
-        studentId: result?.studentId,
-        roll: result?.roll,
-        name: resultName,
+    scopedStudents.forEach((student, idx) => {
+      const sId = String(student.studentId || student.id || '').trim();
+      const key = `${student.class || scope.className}::${sId || `${student.roll}-${student.name}`}`;
+      const row = {
+        key,
+        class: student.class || scope.className || '',
+        classId: student.classId || scope.classId || '',
+        roll: student.roll || '00',
+        name: student.name || 'Student',
+        fatherName: student.fatherName || 'N/A',
+        motherName: student.motherName || 'N/A',
+        studentId: sId || 'N/A',
+        group: student.group || scope.groupName || 'N/A',
+        groupId: student.groupId || scope.groupId || '',
+        profilePic: student.profilePic || '',
+        subjects: [],
+        _resultOrder: idx + 1,
       };
-      if (isOptionalMode && !isStudentApplicableForSubject(selectedExamSession, candidateStudentForOpt, result?.subject)) {
-        return;
+      grouped[key] = row;
+      if (sId) {
+        const lowerId = sId.toLowerCase();
+        byStudentId.set(lowerId, key);
+        participantIdsSet.add(lowerId);
       }
+      const rnKey = `${String(row.roll).trim().toLowerCase()}::${String(row.name).trim().toLowerCase()}`;
+      byRollName.set(rnKey, key);
+    });
 
-      if (!grouped[targetKey]) {
-        sequence += 1;
-        const resolvedResGroup = resolveClassGroupEntry(targetClassData, result);
-        grouped[targetKey] = {
-          key: targetKey,
-          class: result?.class || examClassName,
-          roll: result?.roll || '00',
-          name: resultName,
-          fatherName: result?.fatherName || 'N/A',
-          motherName: result?.motherName || 'N/A',
-          studentId: result?.studentId || 'N/A',
-          group: resolvedResGroup.name || extractGroupLabel(result?.group || result?.section) || 'N/A',
-          ...(resolvedResGroup.id || result?.groupId ? { groupId: resolvedResGroup.id || result.groupId } : {}),
-          profilePic: result?.profilePic || '',
-          subjects: [],
-          _resultOrder: sequence,
-        };
+    const enforceParticipantSet =
+      scopedExamResolution.participantsSource === 'examParticipants' ||
+      scopedExamResolution.participantsSource === 'derived_group_roster'
+        ? participantIdsSet
+        : null;
+
+    const configuredSubjectKeys = selectedExamSession?.subjectRules
+      ? Object.keys(selectedExamSession.subjectRules).filter(Boolean)
+      : [];
+    const configuredSlugSet = new Set(configuredSubjectKeys.map((s) => cleanSlug(s, '')));
+
+    const validResults = mergedResultsForActiveExam.filter((r) => {
+      if (!doesResultMatchExamScope(r, scope, enforceParticipantSet, activeSchoolId) || !isResultInAllowedClass(r)) {
+        return false;
       }
+      if (configuredSlugSet.size > 0) {
+        return configuredSlugSet.has(cleanSlug(r.subjectId || r.subject, ''));
+      }
+      return true;
+    });
+
+    const seenResultKeys = new Set();
+    validResults.forEach((result) => {
+      if (!result) return;
+      const rId = String(result.studentId || '').trim().toLowerCase();
+      const rName = String(result.name || result.studentName || '').trim().toLowerCase();
+      const rRoll = String(result.roll || '').trim().toLowerCase();
+
+      const targetKey =
+        (rId && byStudentId.get(rId)) ||
+        byRollName.get(`${rRoll}::${rName}`) ||
+        null;
+
+      // Never add non-enrolled students from stray results
+      if (!targetKey || !grouped[targetKey]) return;
+
+      const dedupSubKey = `${targetKey}::${String(result.subject || '').trim().toLowerCase()}`;
+      if (seenResultKeys.has(dedupSubKey)) return;
+      seenResultKeys.add(dedupSubKey);
 
       const rule = selectedExamSession?.subjectRules?.[result?.subject] || { totalMarks: 100, passMarks: 33 };
       const resolved = resolveRuleTotals(rule);
@@ -1721,8 +1724,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       const hasCqMcqData = rawCq != null && Number.isFinite(rawCq);
 
       const calculatedMarks = hasCqMcqData
-        ? addDecimals(rawCq, rawMcq != null && Number.isFinite(rawMcq) ? rawMcq : 0)
-        : toCleanDecimalNumber(result.marks ?? 0, 0);
+        ? (rawCq + (rawMcq != null && Number.isFinite(rawMcq) ? rawMcq : 0))
+        : Number(result.marks ?? 0);
 
       const gradeInfo = hasCqMcqData || resolved.hasCqMcq
         ? getDynamicGradeInfoWithComponents(
@@ -1732,11 +1735,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         )
         : getDynamicGradeInfo(calculatedMarks, resolved.totalMarks, resolved.passMarks);
 
-      const subKeyNorm = String(result.subject || '').trim().toLowerCase();
-      const existingSubIdx = grouped[targetKey].subjects.findIndex(
-        (s) => String(s?.subject || '').trim().toLowerCase() === subKeyNorm
-      );
-      const subjectEntry = {
+      grouped[targetKey].subjects.push({
         subject: result.subject,
         marks: calculatedMarks,
         cqMarks: rawCq,
@@ -1751,58 +1750,44 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         failReason: gradeInfo.failReason ?? null,
         resultKey: result.key || result.resultId || `${result.studentId}-${result.subject}`,
         resultSource: firestoreResults.some((item) => (item.key || item.resultId) === (result.key || result.resultId)) ? 'firestore' : 'local',
-      };
-
-      if (existingSubIdx >= 0) {
-        grouped[targetKey].subjects[existingSubIdx] = subjectEntry;
-      } else {
-        grouped[targetKey].subjects.push(subjectEntry);
-      }
+      });
     });
 
-    return Object.values(grouped).map((student) => {
-      const classObj = (safeClasses || []).find((c) => c && c.className === student.class) || targetClassData;
-      return {
-        ...student,
-        subjects: sortSubjectsByOrder(student.subjects || [], {
-          classData: classObj,
-          groupName: student.group,
-          examSession: selectedExamSession,
-          groupSubjectsDocs,
-        }),
-      };
-    });
-  }, [safeClasses, allResults, firestoreResults, selectedExamSession, isResultInAllowedClass, optionalConfig, groupSubjectsDocs]);
+    return Object.values(grouped);
+  }, [selectedExamSession, scopedExamResolution, mergedResultsForActiveExam, activeSchoolId, isResultInAllowedClass, firestoreResults]);
 
-  // Filter based on search criteria
+  // Filter based on search criteria (strictly within the exam's enrolled participants)
   const subjectOptions = useMemo(() => {
     const subjects = new Set();
+    if (selectedExamSession?.subjectRules) {
+      Object.keys(selectedExamSession.subjectRules).forEach((s) => s && subjects.add(s));
+    }
     studentResults.forEach((student) => {
       (student.subjects || []).forEach((subject) => {
         if (subject?.subject) subjects.add(subject.subject);
       });
     });
-    const classObj = (classes || []).find((c) => c && c.className === (searchClass || selectedExamSession?.targetClass));
-    return sortSubjectsByOrder([...subjects], {
-      classData: classObj,
-      groupName: searchGroup || selectedExamSession?.targetGroup,
-      examSession: selectedExamSession,
-      groupSubjectsDocs,
-    });
-  }, [studentResults, classes, searchClass, searchGroup, selectedExamSession, groupSubjectsDocs]);
+    return [...subjects].sort();
+  }, [selectedExamSession, studentResults]);
 
   const filteredResults = useMemo(() => {
+    const isGroupExam = activeExamScope?.examScope === EXAM_SCOPES.GROUP && activeExamScope?.isValid;
+    const lockedGroupLower = isGroupExam ? activeExamScope.groupName.toLowerCase() : '';
     const hasClassFilter = Boolean(searchClass);
-    const hasGroupFilter = Boolean(searchGroup);
+    const hasGroupFilter = isGroupExam ? true : (Boolean(searchGroup) && !isAllGroupsLabel(searchGroup));
+    const qRoll = String(searchRoll || '').trim().toLowerCase();
+    const qName = String(searchName || '').trim().toLowerCase();
 
     return studentResults.filter(student => {
       const classMatch = !hasClassFilter || student.class.toLowerCase() === searchClass.toLowerCase();
-      const rollMatch = !searchRoll || student.roll === searchRoll;
-      const groupMatch = !hasGroupFilter || isStudentInGroup(student, searchGroup, searchClassObj);
+      const rollMatch = !qRoll || String(student.roll || '').trim().toLowerCase().includes(qRoll);
+      const nameMatch = !qName || String(student.name || '').toLowerCase().includes(qName) || String(student.roll || '').toLowerCase().includes(qName);
+      const targetGrp = isGroupExam ? lockedGroupLower : searchGroup.toLowerCase();
+      const groupMatch = !hasGroupFilter || extractGroupLabel(student.group).toLowerCase() === targetGrp;
       const subjectMatch = !searchSubject || (student.subjects || []).some((subject) => subject?.subject?.toLowerCase().includes(searchSubject.toLowerCase()));
-      return classMatch && rollMatch && groupMatch && subjectMatch;
+      return classMatch && rollMatch && nameMatch && groupMatch && subjectMatch;
     });
-  }, [studentResults, searchClass, searchRoll, searchGroup, searchSubject, searchClassObj]);
+  }, [studentResults, activeExamScope, searchClass, searchRoll, searchName, searchGroup, searchSubject]);
 
   const calculateAverageMarks = (subjects = []) => {
     const marks = (subjects || [])
@@ -1810,7 +1795,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       .filter((value) => Number.isFinite(value));
 
     if (marks.length === 0) return 0;
-    return divideDecimals(sumDecimals(marks), marks.length, 2);
+    return Math.round((marks.reduce((sum, value) => sum + value, 0) / marks.length) * 10) / 10;
   };
 
   const calculateAverageGpa = (subjects = []) => {
@@ -1842,50 +1827,40 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const getProficiencyFromPercentage = (percentage) => getBangladeshGradeInfo(percentage).remarks;
 
-  // Returns the expected subject list for a student based on validated exam config or class+group config
+  // Returns the expected subject list for a student based on their exam config or class+group config
   const getExpectedSubjects = (student) => {
-    const classData = (safeClasses || []).find((c) => c.className === student.class) || findClassForExam(selectedExamSession, safeClasses);
-    const studentGroup = String(student.group || '').trim();
-    const sortCtx = {
-      classData,
-      groupName: studentGroup,
-      examSession: selectedExamSession,
-      groupSubjectsDocs,
-    };
-
-    if (selectedExamSession) {
-      const reconciled = sanitizeExamAgainstOptionalConfig(
-        sanitizeExamAgainstClassSubjects(selectedExamSession, safeClasses),
-        optionalConfig,
-        safeClasses,
-        groupSubjectsDocs,
-        student.subjects || []
-      ).exam;
-
-      if (reconciled?.optionalSnapshot?.optionalSubjectEnabled) {
-        const snap = reconciled.optionalSnapshot;
-        const compulsory = (snap.compulsorySubjects || []).map((s) => String(s || '').trim()).filter(Boolean);
-        const applicableOptional = (snap.optionalSubjects || [])
-          .map((o) => String(o.subjectName || '').trim())
-          .filter((subName) => subName && isStudentApplicableForSubject(reconciled, student, subName));
-        return sortSubjectsByOrder(Array.from(new Set([...compulsory, ...applicableOptional])), sortCtx);
-      }
-
-      if (reconciled?.subjectRules && Object.keys(reconciled.subjectRules).length > 0) {
-        return sortSubjectsByOrder(
-          Object.keys(reconciled.subjectRules).map((sub) => String(sub || '').trim()).filter(Boolean),
-          sortCtx
-        );
-      }
+    if (selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled) {
+      const snap = selectedExamSession.optionalSnapshot;
+      const compulsory = (snap.compulsorySubjects || []).map((s) => String(s || '').trim()).filter(Boolean);
+      const applicableOptional = (snap.optionalSubjects || [])
+        .map((o) => String(o.subjectName || '').trim())
+        .filter((subName) => subName && isStudentApplicableForSubject(selectedExamSession, student, subName));
+      return Array.from(new Set([...compulsory, ...applicableOptional]));
     }
 
-    const expected = getValidClassGroupSubjects(
-      classData,
-      studentGroup || 'All',
-      groupSubjectsDocs,
-      { classes: safeClasses }
-    );
-    return sortSubjectsByOrder(expected, sortCtx);
+    if (selectedExamSession?.subjectRules && Object.keys(selectedExamSession.subjectRules).length > 0) {
+      return Object.keys(selectedExamSession.subjectRules).map((sub) => String(sub || '').trim()).filter(Boolean);
+    }
+
+    const classData = resolveClassRecord(classes, student.class);
+    if (!classData || !classData.groupSubjects) return [];
+
+    const studentGroup = activeExamScope?.examScope === EXAM_SCOPES.GROUP && activeExamScope?.isValid
+      ? activeExamScope.groupName
+      : String(student.group || '').trim();
+    let expected = [];
+    if (studentGroup && classData.groupSubjects[studentGroup]) {
+      expected = classData.groupSubjects[studentGroup] || [];
+    } else if (activeExamScope?.examScope !== EXAM_SCOPES.GROUP) {
+      const groups = Object.keys(classData.groupSubjects);
+      if (groups.length === 1) {
+        expected = classData.groupSubjects[groups[0]] || [];
+      } else {
+        const allSubjects = Object.values(classData.groupSubjects).flat();
+        expected = [...new Set(allSubjects)];
+      }
+    }
+    return expected.map((sub) => String(sub || '').trim()).filter(Boolean);
   };
 
   // A student's result is complete only when ALL expected subjects have been entered
@@ -2010,7 +1985,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       const resolved = resolveRuleTotals(rule);
       const marks = Number(sub.marks);
       if (Number.isFinite(marks)) {
-        totalMarksObtained = addDecimals(totalMarksObtained, marks);
+        totalMarksObtained += marks;
       }
       if (!countedSubjectKeys.has(key)) {
         countedSubjectKeys.add(key);
@@ -2061,12 +2036,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     };
   };
 
-  const rankedFilteredResults = useMemo(() => {
-    const withFlags = filteredResults.map((student) => {
+  // Evaluate & rank ALL enrolled participants of the active exam once (for accurate statistics & rank)
+  const allEvaluatedParticipants = useMemo(() => {
+    const withFlags = studentResults.map((student) => {
       const complete = isResultComplete(student);
       const summary = calculateResultSummary(student.subjects, complete, student);
       return {
         ...student,
+        totalMarks: summary.totalMarks ?? 0,
         averageMarks: complete ? calculateAverageMarks(student.subjects) : 0,
         averageGpa: complete ? (summary.isOptionalMode ? summary.gradePoint : calculateAverageGpa(student.subjects)) : 0,
         baseGpa: summary.baseGpa ?? null,
@@ -2076,22 +2053,57 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       };
     });
 
-    // Split student records into two distinct arrays: passedStudents and failedOrIncompleteStudents
     const passedStudents = withFlags.filter((s) => s.isComplete && s.status === 'Pass');
     const failedOrIncompleteStudents = withFlags.filter((s) => !s.isComplete || s.status === 'Fail');
 
-    // Sort ONLY the passedStudents array down in descending order based on their cumulative average marks or GPA scores.
     passedStudents.sort((a, b) => {
       if (b.averageMarks !== a.averageMarks) return b.averageMarks - a.averageMarks;
       if ((a._resultOrder || 0) !== (b._resultOrder || 0)) return (a._resultOrder || 0) - (b._resultOrder || 0);
       return a.name.localeCompare(b.name);
     });
 
-    const ranked = passedStudents.map((student, index) => ({ ...student, position: index + 1 }));
-    const unranked = failedOrIncompleteStudents.map((student) => ({ ...student, position: null }));
+    const rankByKey = new Map();
+    passedStudents.forEach((student, index) => {
+      rankByKey.set(student.key, index + 1);
+    });
 
-    return [...ranked, ...unranked];
-  }, [filteredResults, classes, selectedExamSession, groupSubjectsDocs, t]);
+    return withFlags.map((student) => ({
+      ...student,
+      position: rankByKey.get(student.key) ?? null,
+    }));
+  }, [studentResults, classes, selectedExamSession]);
+
+  // Exam-level statistics derived strictly from enrolled participants (never full Class when Group-scoped)
+  const examStats = useMemo(() => computeExamStatistics(allEvaluatedParticipants), [allEvaluatedParticipants]);
+
+  // Filter & sort within the evaluated participant list
+  const rankedFilteredResults = useMemo(() => {
+    const allowedKeys = new Set(filteredResults.map((s) => s.key));
+    const filteredEvaluated = allEvaluatedParticipants.filter((s) => allowedKeys.has(s.key));
+
+    const sorted = [...filteredEvaluated];
+    sorted.sort((a, b) => {
+      if (sortBy === 'name') {
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      }
+      if (sortBy === 'total') {
+        if ((b.totalMarks || 0) !== (a.totalMarks || 0)) return (b.totalMarks || 0) - (a.totalMarks || 0);
+      } else if (sortBy === 'gpa') {
+        if ((b.averageGpa || 0) !== (a.averageGpa || 0)) return (b.averageGpa || 0) - (a.averageGpa || 0);
+      } else if (sortBy === 'rank') {
+        const posA = a.position ?? 999999;
+        const posB = b.position ?? 999999;
+        if (posA !== posB) return posA - posB;
+      }
+      // Default: sort by roll ascending
+      const ra = parseInt(a.roll, 10);
+      const rb = parseInt(b.roll, 10);
+      if (!Number.isNaN(ra) && !Number.isNaN(rb) && ra !== rb) return ra - rb;
+      return String(a.roll || '').localeCompare(String(b.roll || ''), undefined, { numeric: true });
+    });
+
+    return sorted;
+  }, [allEvaluatedParticipants, filteredResults, sortBy]);
 
   const overviewRows = useMemo(() => {
     return rankedFilteredResults.map((student) => {
@@ -2106,78 +2118,98 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         selectableSubjects: student.subjects || [],
       };
     });
-  }, [rankedFilteredResults, t]);
+  }, [rankedFilteredResults]);
+
+  const totalPages = useMemo(() => {
+    if (pageSize <= 0 || overviewRows.length === 0) return 1;
+    return Math.max(1, Math.ceil(overviewRows.length / pageSize));
+  }, [overviewRows.length, pageSize]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(1);
+    }
+  }, [currentPage, totalPages]);
+
+  const paginatedOverviewRows = useMemo(() => {
+    if (pageSize <= 0) return overviewRows;
+    const startIdx = (currentPage - 1) * pageSize;
+    return overviewRows.slice(startIdx, startIdx + pageSize);
+  }, [overviewRows, currentPage, pageSize]);
 
   const visibleSubjectColumns = useMemo(() => {
     const subjectsSet = new Set();
-    const examResultsFlat = (rankedFilteredResults || []).flatMap((student) =>
-      (student.subjects || []).map((subObj) => ({ ...subObj, subject: subObj?.subject }))
-    );
-    const reconciledExam = selectedExamSession
-      ? sanitizeExamAgainstOptionalConfig(
-          sanitizeExamAgainstClassSubjects(selectedExamSession, safeClasses),
-          optionalConfig,
-          safeClasses,
-          groupSubjectsDocs,
-          examResultsFlat
-        ).exam
-      : null;
 
-    // 1. If reconciled exam has configured subjectRules, prioritize those exact validated subjects
-    if (reconciledExam?.subjectRules && Object.keys(reconciledExam.subjectRules).length > 0) {
-      Object.entries(reconciledExam.subjectRules).forEach(([sub, rule]) => {
-        if (sub && rule?.included !== false && (!searchSubject || sub.toLowerCase().includes(searchSubject.toLowerCase()))) {
+    // 1. If selectedExamSession has configured subjectRules, strictly display those subjects in configured order
+    if (selectedExamSession?.subjectRules && Object.keys(selectedExamSession.subjectRules).length > 0) {
+      const ordered = Array.isArray(selectedExamSession.subjectOrder) && selectedExamSession.subjectOrder.length > 0
+        ? selectedExamSession.subjectOrder.filter((s) => selectedExamSession.subjectRules[s])
+        : [];
+      const allKeys = [...new Set([...ordered, ...Object.keys(selectedExamSession.subjectRules)])];
+      allKeys.forEach((sub) => {
+        if (sub && (!searchSubject || sub.toLowerCase().includes(searchSubject.toLowerCase()))) {
           subjectsSet.add(sub);
         }
       });
+      return [...subjectsSet].filter(Boolean);
     }
 
-    // 2. Add any subjects that already have results recorded in this specific exam session
+    // 2. Fallback for legacy exams without subjectRules: subjects present in results or group configuration
     (rankedFilteredResults || []).forEach((student) => {
       (student.subjects || []).forEach((subObj) => {
         const subName = subObj?.subject;
-        if (!subName) return;
-        if (isResultObsoleteOptionalForExam(subObj, reconciledExam || selectedExamSession, optionalConfig, safeClasses, groupSubjectsDocs)) return;
-        if (!searchSubject || subName.toLowerCase().includes(searchSubject.toLowerCase())) {
+        if (subName && (!searchSubject || subName.toLowerCase().includes(searchSubject.toLowerCase()))) {
           subjectsSet.add(subName);
         }
       });
     });
 
-    // 3. Fallback ONLY if selectedExamSession has NO subjectRules configured and NO results entered yet
-    if (subjectsSet.size === 0 && (reconciledExam || selectedExamSession)?.targetClass) {
-      const targetEx = reconciledExam || selectedExamSession;
-      const classObj = findClassForExam(targetEx, safeClasses);
-      const scope = getExamGroupScope(targetEx, classObj);
-      const validFallbackSubs = getValidClassGroupSubjects(
-        classObj,
-        scope.isGroupScoped ? scope.groupName : 'All',
-        groupSubjectsDocs,
-        { classes: safeClasses }
-      );
-      validFallbackSubs.forEach((s) => {
-        if (s && (!searchSubject || s.toLowerCase().includes(searchSubject.toLowerCase()))) {
-          subjectsSet.add(String(s).trim());
+    if (subjectsSet.size === 0 && selectedExamSession?.targetClass) {
+      const classObj = resolveClassRecord(classes, selectedExamSession.classId || selectedExamSession.targetClass);
+      if (classObj?.groupSubjects) {
+        if (activeExamScope?.examScope === EXAM_SCOPES.GROUP && activeExamScope?.groupName) {
+          const grpList = classObj.groupSubjects[activeExamScope.groupName] || [];
+          grpList.forEach((s) => {
+            if (s && (!searchSubject || s.toLowerCase().includes(searchSubject.toLowerCase()))) {
+              subjectsSet.add(String(s).trim());
+            }
+          });
+        } else if (activeExamScope?.examScope === EXAM_SCOPES.CLASS) {
+          Object.values(classObj.groupSubjects).forEach((subList) => {
+            if (Array.isArray(subList)) {
+              subList.forEach((s) => {
+                if (s && (!searchSubject || s.toLowerCase().includes(searchSubject.toLowerCase()))) {
+                  subjectsSet.add(String(s).trim());
+                }
+              });
+            }
+          });
         }
-      });
+      }
+      if (subjectsSet.size === 0 && Array.isArray(classObj?.subjects)) {
+        classObj.subjects.forEach((s) => {
+          if (s && (!searchSubject || s.toLowerCase().includes(searchSubject.toLowerCase()))) {
+            subjectsSet.add(String(s).trim());
+          }
+        });
+      }
     }
 
-    const targetClassName = searchClass || selectedExamSession?.targetClass || rankedFilteredResults?.[0]?.class || '';
-    const targetClassObj = (safeClasses || []).find((c) => c && c.className === targetClassName);
-    const targetGroupName = searchGroup || selectedExamSession?.targetGroup || rankedFilteredResults?.[0]?.group || '';
-    return sortSubjectsByOrder([...subjectsSet].filter(Boolean), {
-      classData: targetClassObj,
-      groupName: targetGroupName,
-      examSession: reconciledExam || selectedExamSession,
-      groupSubjectsDocs,
-    });
-  }, [selectedExamSession, classes, safeClasses, rankedFilteredResults, searchSubject, searchClass, searchGroup, optionalConfig, groupSubjectsDocs]);
+    return [...subjectsSet].filter(Boolean);
+  }, [selectedExamSession, activeExamScope, classes, rankedFilteredResults, searchSubject]);
 
   const handleReset = () => {
-    setSearchClass(selectedExamSession?.targetClass || '');
+    if (selectedExamSession && activeExamScope) {
+      setSearchClass(activeExamScope.className || selectedExamSession.targetClass || '');
+      setSearchGroup(activeExamScope.examScope === EXAM_SCOPES.GROUP ? activeExamScope.groupName : '');
+    } else {
+      setSearchClass('');
+      setSearchGroup('');
+    }
     setSearchRoll('');
-    setSearchGroup(selectedExamGroupScope.isGroupScoped ? selectedExamGroupScope.groupName : '');
+    setSearchName('');
     setSearchSubject('');
+    setCurrentPage(1);
     setSelectedStudentKey(null);
   };
 
@@ -2750,6 +2782,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     }
   };
 
+  const [isPrintingTabulation, setIsPrintingTabulation] = useState(false);
+
   /**
    * handlePrintTabulation
    * Hides all DOM siblings of the tabulation sheet's ancestor chain so only
@@ -2757,6 +2791,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
    */
   const handlePrintTabulation = useCallback(async () => {
     if (typeof window === 'undefined') return;
+    setIsPrintingTabulation(true);
+    await new Promise((r) => setTimeout(r, 40));
     await ensureBengaliFontsLoaded();
     const sheet = tabulationRef.current;
     if (!sheet) { window.print(); return; }
@@ -3082,6 +3118,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     document.head.appendChild(printStyleEl);
 
     const cleanup = () => {
+      setIsPrintingTabulation(false);
       document.body.classList.remove('print-mode-tabulation');
       hiddenEls.forEach((hiddenEl) => delete hiddenEl.dataset.printHidden);
       prevAncestorStyles.forEach(({ el, display, padding, margin, width, maxWidth, minHeight, height, boxShadow, border }) => {
@@ -3132,7 +3169,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const highestMarksMap = useMemo(() => {
     const map = {};
-    rankedFilteredResults.forEach((student) => {
+    const dataset = rankedFilteredResults.length > 0 ? rankedFilteredResults : (enteredResults || []);
+    dataset.forEach((student) => {
       (student.subjects || []).forEach((sub) => {
         if (sub && sub.subject && sub.marks != null) {
           const val = Number(sub.marks);
@@ -3145,18 +3183,19 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       });
     });
     return map;
-  }, [rankedFilteredResults]);
+  }, [rankedFilteredResults, enteredResults]);
 
   const classHighestTotalMarks = useMemo(() => {
+    const dataset = rankedFilteredResults.length > 0 ? rankedFilteredResults : (enteredResults || []);
     let maxTotal = 0;
-    rankedFilteredResults.forEach((student) => {
-      const summary = calculateResultSummary(student.subjects || [], student.isComplete, student);
+    dataset.forEach((student) => {
+      const summary = calculateResultSummary(student.subjects || [], student.isComplete);
       if (summary && summary.totalMarks > maxTotal) {
         maxTotal = summary.totalMarks;
       }
     });
     return maxTotal > 0 ? maxTotal : null;
-  }, [rankedFilteredResults]);
+  }, [rankedFilteredResults, enteredResults]);
 
   const renderEntrySection = () => (
     <div className="mark-sheet-no-print" style={{
@@ -3229,15 +3268,49 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       </div>
 
       <form onSubmit={handleAddResult}>
+        {selectedExamSession && (
+          <div style={{ marginBottom: '16px', padding: '14px 16px', borderRadius: '12px', background: '#eff6ff', border: '1.5px solid #bfdbfe' }}>
+            <label style={{ display: 'block', marginBottom: '7px', color: '#1e3a8a', fontSize: '12px', fontWeight: '800', textTransform: 'uppercase', letterSpacing: '.05em' }}>
+              Select Enrolled Participant * ({studentResults.length} in {activeExamScope?.examScope === EXAM_SCOPES.GROUP ? activeExamScope.groupName : (activeExamScope?.className || 'Exam')})
+            </label>
+            <select
+              value={selectedQuickParticipantId}
+              disabled={Boolean(editingResultKey)}
+              onChange={(e) => {
+                const chosenId = e.target.value;
+                setSelectedQuickParticipantId(chosenId);
+                const found = studentResults.find((s) => String(s.studentId || s.key) === chosenId);
+                if (found) {
+                  setEntryMeta({
+                    class: found.class || selectedExamSession.targetClass || '',
+                    roll: found.roll || '',
+                    name: found.name || '',
+                    fatherName: found.fatherName || '',
+                    motherName: found.motherName || '',
+                    studentId: found.studentId || '',
+                    group: extractGroupLabel(found.group) || '',
+                    profilePic: found.profilePic || '',
+                  });
+                }
+              }}
+              style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #93c5fd', background: '#ffffff', color: '#0f172a', fontWeight: '700', cursor: editingResultKey ? 'not-allowed' : 'pointer' }}
+            >
+              <option value="">-- Choose Enrolled Participant (Roll - Name) --</option>
+              {studentResults.map((stu) => {
+                const val = String(stu.studentId || stu.key);
+                return (
+                  <option key={stu.key} value={val}>
+                    Roll {stu.roll} — {stu.name} ({extractGroupLabel(stu.group)})
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        )}
         <div style={{ display: 'grid', gap: '16px', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>Class</label>
-            <select
-              value={entryMeta.class}
-              onChange={handleClassChange}
-              disabled={Boolean(selectedExamSession && !editingResultKey)}
-              style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #bfdbfe', background: selectedExamSession && !editingResultKey ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', cursor: selectedExamSession && !editingResultKey ? 'not-allowed' : 'pointer', outline: 'none' }}
-            >
+            <select value={entryMeta.class} onChange={handleClassChange} disabled={Boolean(selectedExamSession)} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #bfdbfe', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', cursor: selectedExamSession ? 'not-allowed' : 'pointer', outline: 'none' }}>
               <option value="">{t('results.selectClassFirst')}</option>
               {classOptions.map((cls) => (
                 <option key={cls} value={cls}>{cls}</option>
@@ -3246,23 +3319,23 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.rollNumber')}</label>
-            <input value={entryMeta.roll} onChange={handleEntryMetaChange('roll')} placeholder={t('results.rollNumber')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
+            <input value={entryMeta.roll} onChange={handleEntryMetaChange('roll')} readOnly={Boolean(selectedExamSession)} placeholder={t('results.rollNumber')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.studentName')}</label>
-            <input value={entryMeta.name} onChange={handleEntryMetaChange('name')} placeholder={t('results.studentName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
+            <input value={entryMeta.name} onChange={handleEntryMetaChange('name')} readOnly={Boolean(selectedExamSession)} placeholder={t('results.studentName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.fatherName')}</label>
-            <input value={entryMeta.fatherName} onChange={handleEntryMetaChange('fatherName')} placeholder={t('results.fatherName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
+            <input value={entryMeta.fatherName} onChange={handleEntryMetaChange('fatherName')} readOnly={Boolean(selectedExamSession)} placeholder={t('results.fatherName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.motherName')}</label>
-            <input value={entryMeta.motherName} onChange={handleEntryMetaChange('motherName')} placeholder={t('results.motherName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
+            <input value={entryMeta.motherName} onChange={handleEntryMetaChange('motherName')} readOnly={Boolean(selectedExamSession)} placeholder={t('results.motherName')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.studentId')}</label>
-            <input value={entryMeta.studentId} onChange={handleEntryMetaChange('studentId')} placeholder={t('results.studentId')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
+            <input value={entryMeta.studentId} onChange={handleEntryMetaChange('studentId')} readOnly={Boolean(selectedExamSession)} placeholder={t('results.studentId')} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #e2e8f0', background: selectedExamSession ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', outline: 'none' }} />
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.photo')}</label>
@@ -3270,22 +3343,11 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           </div>
           <div>
             <label style={{ display: 'block', marginBottom: '6px', color: '#1a2e4a', fontSize: '11.5px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '.06em' }}>{t('results.group')}</label>
-            <select
-              value={selectedExamGroupScope.isGroupScoped && !editingResultKey ? selectedExamGroupScope.groupName : entryMeta.group}
-              onChange={handleEntryMetaChange('group')}
-              disabled={Boolean(selectedExamGroupScope.isGroupScoped && !editingResultKey)}
-              style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #bfdbfe', background: selectedExamGroupScope.isGroupScoped && !editingResultKey ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', cursor: selectedExamGroupScope.isGroupScoped && !editingResultKey ? 'not-allowed' : 'pointer', outline: 'none' }}
-            >
-              {selectedExamGroupScope.isGroupScoped && !editingResultKey ? (
-                <option value={selectedExamGroupScope.groupName}>{selectedExamGroupScope.displayLabel}</option>
-              ) : (
-                <>
-                  <option value="">{t('results.selectGroupFirst')}</option>
-                  {selectedClassGroups.map((group) => (
-                    <option key={group} value={group}>{group}</option>
-                  ))}
-                </>
-              )}
+            <select value={entryMeta.group} onChange={handleEntryMetaChange('group')} disabled={Boolean(selectedExamSession && activeExamScope?.examScope === EXAM_SCOPES.GROUP)} style={{ width: '100%', padding: '10px 14px', borderRadius: '10px', border: '1.5px solid #bfdbfe', background: (selectedExamSession && activeExamScope?.examScope === EXAM_SCOPES.GROUP) ? '#f1f5f9' : '#f8fafc', color: '#0f172a', fontWeight: '600', cursor: (selectedExamSession && activeExamScope?.examScope === EXAM_SCOPES.GROUP) ? 'not-allowed' : 'pointer', outline: 'none' }}>
+              <option value="">{t('results.selectGroupFirst')}</option>
+              {selectedClassGroups.map((group) => (
+                <option key={group} value={group}>{group}</option>
+              ))}
             </select>
           </div>
         </div>
@@ -3322,8 +3384,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             const cqV = String(row.cqMarks ?? '');
             const mcqV = String(row.mcqMarks ?? '');
             const liveTotal = rowHasCqMcq
-              ? (cqV !== '' || mcqV !== '' ? addDecimals(toCleanDecimalNumber(cqV, 0), toCleanDecimalNumber(mcqV, 0)) : null)
-              : (cqV !== '' ? toCleanDecimalNumber(cqV, null) : null);
+              ? (cqV !== '' || mcqV !== '' ? Number(cqV || 0) + Number(mcqV || 0) : null)
+              : (cqV !== '' ? Number(cqV) : null);
             const rowCqFail = rowHasCqMcq && cqV !== '' && Number(cqV) < Number(rowRule.cqPass);
             const rowMcqFail = rowHasCqMcq && rowHasMcq && mcqV !== '' && Number(mcqV) < Number(rowRule.mcqPass);
 
@@ -3366,8 +3428,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                     value={cqV}
                     onChange={handleRowChange(row.id, 'cqMarks')}
                     type="number"
-                    inputMode="decimal"
-                    step="any"
                     min="0"
                     max={cqMax}
                     placeholder={`0–${cqMax}`}
@@ -3394,8 +3454,6 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       value={mcqV}
                       onChange={handleRowChange(row.id, 'mcqMarks')}
                       type="number"
-                      inputMode="decimal"
-                      step="any"
                       min="0"
                       max={mcqMax}
                       placeholder={`0–${mcqMax}`}
@@ -3488,204 +3546,268 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   /* ─────────────────────────────────────────────────────────────
      Render: Search Panel
      ───────────────────────────────────────────────────────────── */
-  const renderSearchPanel = () => (
-    <div className="results-search-panel mark-sheet-no-print" style={{
-      background: '#fff',
-      padding: '0',
-      borderRadius: '16px',
-      marginBottom: '20px',
-      border: '1.5px solid #e2e8f0',
-      overflow: 'hidden',
-      boxShadow: '0 4px 14px rgba(15,23,42,0.06)',
-    }}>
-      <div style={{
-        display: 'flex',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        padding: '18px 22px',
-        background: 'linear-gradient(135deg, #1e3a8a, #1d4ed8)',
-        borderBottom: '1px solid rgba(255,255,255,0.15)',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span style={{ fontSize: '20px' }}>🔍</span>
-          <h3 style={{
-            margin: 0,
-            fontSize: '16px',
-            fontWeight: '800',
-            color: '#fff',
-            letterSpacing: '-.01em',
-          }}>
-            {t('results.searchResults')}
-          </h3>
-        </div>
-        <button
-          onClick={handleReset}
-          style={{
-            padding: '7px 16px',
-            fontSize: '12px',
-            fontWeight: '700',
-            background: 'rgba(255,255,255,0.18)',
-            color: '#fff',
-            border: '1px solid rgba(255,255,255,0.3)',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            transition: 'background 0.2s',
-          }}
-          onMouseEnter={e => e.target.style.background = 'rgba(255,255,255,0.3)'}
-          onMouseLeave={e => e.target.style.background = 'rgba(255,255,255,0.18)'}
-        >
-          ↺ Reset
-        </button>
-      </div>
+  const renderSearchPanel = () => {
+    const isGroupLocked = Boolean(selectedExamSession && activeExamScope?.examScope === EXAM_SCOPES.GROUP && activeExamScope?.isValid);
+    const displayedGroupValue = isGroupLocked ? activeExamScope.groupName : searchGroup;
 
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-        gap: '16px',
-        padding: '20px 22px',
+    return (
+      <div className="results-search-panel mark-sheet-no-print" style={{
+        background: '#fff',
+        padding: '0',
+        borderRadius: '16px',
+        marginBottom: '20px',
+        border: '1.5px solid #e2e8f0',
+        overflow: 'hidden',
+        boxShadow: '0 4px 14px rgba(15,23,42,0.06)',
       }}>
-        {/* Class Search */}
-        <div>
-          <label style={{
-            display: 'block',
-            fontSize: '11px',
-            fontWeight: '700',
-            color: '#1a2e4a',
-            marginBottom: '7px',
-            textTransform: 'uppercase',
-            letterSpacing: '.06em',
-          }}>
-            {t('results.className')}
-          </label>
-          <select
-            value={searchClass}
-            onChange={e => {
-              setSearchClass(e.target.value);
-              setSearchGroup('');
-            }}
+        <div style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          padding: '18px 22px',
+          background: 'linear-gradient(135deg, #1e3a8a, #1d4ed8)',
+          borderBottom: '1px solid rgba(255,255,255,0.15)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span style={{ fontSize: '20px' }}>🔍</span>
+            <h3 style={{
+              margin: 0,
+              fontSize: '16px',
+              fontWeight: '800',
+              color: '#fff',
+              letterSpacing: '-.01em',
+            }}>
+              {t('results.searchResults')}
+            </h3>
+          </div>
+          <button
+            onClick={handleReset}
             style={{
-              width: '100%',
-              padding: '11px 14px',
-              fontSize: '14px',
-              borderRadius: '10px',
-              border: '1.5px solid #bfdbfe',
-              background: selectedExamSession ? '#f1f5f9' : '#f0f7ff',
-              color: '#1a2e4a',
-              fontWeight: '600',
-              cursor: selectedExamSession ? 'not-allowed' : 'pointer',
-              outline: 'none',
+              padding: '7px 16px',
+              fontSize: '12px',
+              fontWeight: '700',
+              background: 'rgba(255,255,255,0.18)',
+              color: '#fff',
+              border: '1px solid rgba(255,255,255,0.3)',
+              borderRadius: '8px',
+              cursor: 'pointer',
+              transition: 'background 0.2s',
             }}
-            disabled={!!selectedExamSession}
-            onFocus={e => { e.target.style.borderColor = '#2563eb'; e.target.style.boxShadow = '0 0 0 3px rgba(37,99,235,0.1)'; }}
-            onBlur={e => { e.target.style.borderColor = '#bfdbfe'; e.target.style.boxShadow = 'none'; }}
+            onMouseEnter={e => e.target.style.background = 'rgba(255,255,255,0.3)'}
+            onMouseLeave={e => e.target.style.background = 'rgba(255,255,255,0.18)'}
           >
-            <option value="">{t('common.allClasses')}</option>
-            {classOptions.map(cls => (
-              <option key={cls} value={cls}>{cls}</option>
-            ))}
-          </select>
+            ↺ Reset
+          </button>
         </div>
 
-        {/* Roll Number Search */}
-        <div>
-          <label style={{
-            display: 'block',
-            fontSize: '11px',
-            fontWeight: '700',
-            color: '#1a2e4a',
-            marginBottom: '7px',
-            textTransform: 'uppercase',
-            letterSpacing: '.06em',
-          }}>
-            {t('results.rollNumber')}
-          </label>
-          <input
-            type="text"
-            placeholder="e.g., 01, 02"
-            value={searchRoll}
-            onChange={e => setSearchRoll(e.target.value)}
-            style={{
-              width: '100%',
-              padding: '11px 14px',
-              fontSize: '14px',
-              borderRadius: '10px',
-              border: '1.5px solid #e2e8f0',
-              background: '#f8fafc',
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+          gap: '16px',
+          padding: '20px 22px',
+        }}>
+          {/* Class Search */}
+          <div>
+            <label style={{
+              display: 'block',
+              fontSize: '11px',
+              fontWeight: '700',
               color: '#1a2e4a',
-              fontWeight: '600',
-              outline: 'none',
-            }}
-            onFocus={e => { e.target.style.borderColor = '#2563eb'; e.target.style.boxShadow = '0 0 0 3px rgba(37,99,235,0.1)'; }}
-            onBlur={e => { e.target.style.borderColor = '#e2e8f0'; e.target.style.boxShadow = 'none'; }}
-          />
-        </div>
+              marginBottom: '7px',
+              textTransform: 'uppercase',
+              letterSpacing: '.06em',
+            }}>
+              {t('results.className')}
+            </label>
+            <select
+              value={searchClass}
+              onChange={e => {
+                setSearchClass(e.target.value);
+                setSearchGroup('');
+              }}
+              style={{
+                width: '100%',
+                padding: '11px 14px',
+                fontSize: '14px',
+                borderRadius: '10px',
+                border: '1.5px solid #bfdbfe',
+                background: selectedExamSession ? '#f1f5f9' : '#f0f7ff',
+                color: '#1a2e4a',
+                fontWeight: '600',
+                cursor: selectedExamSession ? 'not-allowed' : 'pointer',
+                outline: 'none',
+              }}
+              disabled={!!selectedExamSession}
+            >
+              <option value="">{t('common.allClasses')}</option>
+              {classOptions.map(cls => (
+                <option key={cls} value={cls}>{cls}</option>
+              ))}
+            </select>
+          </div>
 
-        {/* Group Search */}
-        <div>
-          <label style={{
-            display: 'block',
-            fontSize: '11px',
-            fontWeight: '700',
-            color: '#1a2e4a',
-            marginBottom: '7px',
-            textTransform: 'uppercase',
-            letterSpacing: '.06em',
-          }}>
-            {t('results.groupSection')}
-          </label>
-          <select
-            value={searchGroup}
-            onChange={e => setSearchGroup(e.target.value)}
-            style={{
-              width: '100%',
-              padding: '11px 14px',
-              fontSize: '14px',
-              borderRadius: '10px',
-              border: '1.5px solid #bfdbfe',
-              background: (!searchClass || selectedExamGroupScope.isGroupScoped) ? '#f1f5f9' : '#f0f7ff',
+          {/* Participant Name or Roll Search */}
+          <div>
+            <label style={{
+              display: 'block',
+              fontSize: '11px',
+              fontWeight: '700',
               color: '#1a2e4a',
-              fontWeight: '600',
-              cursor: (!searchClass || selectedExamGroupScope.isGroupScoped) ? 'not-allowed' : 'pointer',
-              outline: 'none',
-              opacity: !searchClass ? 0.6 : 1,
-            }}
-            onFocus={e => { e.target.style.borderColor = '#2563eb'; e.target.style.boxShadow = '0 0 0 3px rgba(37,99,235,0.1)'; }}
-            onBlur={e => { e.target.style.borderColor = '#bfdbfe'; e.target.style.boxShadow = 'none'; }}
-            disabled={!searchClass || selectedExamGroupScope.isGroupScoped}
-            title={selectedExamGroupScope.isGroupScoped ? `Locked to ${selectedExamGroupScope.displayLabel} for this examination` : undefined}
-          >
-            {selectedExamGroupScope.isGroupScoped ? (
-              <option value={selectedExamGroupScope.groupName}>{selectedExamGroupScope.displayLabel}</option>
-            ) : (
-              <>
-                <option value="">{t('common.allGroups')}</option>
-                {searchClassGroups.map(group => (
-                  <option key={group} value={group}>{group}</option>
-                ))}
-              </>
-            )}
-          </select>
+              marginBottom: '7px',
+              textTransform: 'uppercase',
+              letterSpacing: '.06em',
+            }}>
+              Participant Name / Roll
+            </label>
+            <input
+              type="text"
+              placeholder="Search name or roll (e.g., 01, Ayesha)"
+              value={searchName}
+              onChange={e => {
+                setSearchName(e.target.value);
+                setCurrentPage(1);
+              }}
+              style={{
+                width: '100%',
+                padding: '11px 14px',
+                fontSize: '14px',
+                borderRadius: '10px',
+                border: '1.5px solid #e2e8f0',
+                background: '#f8fafc',
+                color: '#1a2e4a',
+                fontWeight: '600',
+                outline: 'none',
+              }}
+              onFocus={e => { e.target.style.borderColor = '#2563eb'; e.target.style.boxShadow = '0 0 0 3px rgba(37,99,235,0.1)'; }}
+              onBlur={e => { e.target.style.borderColor = '#e2e8f0'; e.target.style.boxShadow = 'none'; }}
+            />
+          </div>
+
+          {/* Group Search — Locked to Exam Group for GROUP-scope exams */}
+          <div>
+            <label style={{
+              display: 'block',
+              fontSize: '11px',
+              fontWeight: '700',
+              color: '#1a2e4a',
+              marginBottom: '7px',
+              textTransform: 'uppercase',
+              letterSpacing: '.06em',
+            }}>
+              {t('results.groupSection')} {isGroupLocked ? '🔒' : ''}
+            </label>
+            <select
+              value={displayedGroupValue}
+              onChange={e => {
+                if (!isGroupLocked) {
+                  setSearchGroup(e.target.value);
+                  setCurrentPage(1);
+                }
+              }}
+              style={{
+                width: '100%',
+                padding: '11px 14px',
+                fontSize: '14px',
+                borderRadius: '10px',
+                border: '1.5px solid #bfdbfe',
+                background: (isGroupLocked || !searchClass) ? '#f1f5f9' : '#f0f7ff',
+                color: '#1a2e4a',
+                fontWeight: '700',
+                cursor: (isGroupLocked || !searchClass) ? 'not-allowed' : 'pointer',
+                outline: 'none',
+                opacity: !searchClass ? 0.6 : 1,
+              }}
+              disabled={isGroupLocked || !searchClass}
+            >
+              {isGroupLocked ? (
+                <option value={activeExamScope.groupName}>{activeExamScope.groupName} (Exam Group)</option>
+              ) : (
+                <>
+                  <option value="">{t('common.allGroups')}</option>
+                  {searchClassGroups.map(group => (
+                    <option key={group} value={group}>{group}</option>
+                  ))}
+                </>
+              )}
+            </select>
+          </div>
+
+          {/* Sort By */}
+          <div>
+            <label style={{
+              display: 'block',
+              fontSize: '11px',
+              fontWeight: '700',
+              color: '#1a2e4a',
+              marginBottom: '7px',
+              textTransform: 'uppercase',
+              letterSpacing: '.06em',
+            }}>
+              Sort Participants
+            </label>
+            <select
+              value={sortBy}
+              onChange={e => { setSortBy(e.target.value); setCurrentPage(1); }}
+              style={{
+                width: '100%',
+                padding: '11px 14px',
+                fontSize: '14px',
+                borderRadius: '10px',
+                border: '1.5px solid #e2e8f0',
+                background: '#f8fafc',
+                color: '#1a2e4a',
+                fontWeight: '600',
+                outline: 'none',
+                cursor: 'pointer',
+              }}
+            >
+              <option value="roll">Roll Number (Asc)</option>
+              <option value="name">Student Name (A–Z)</option>
+              <option value="total">Total Marks (High–Low)</option>
+              <option value="gpa">GPA (High–Low)</option>
+              <option value="rank">Merit Rank</option>
+            </select>
+          </div>
         </div>
 
+        <div style={{
+          padding: '12px 22px 16px',
+          fontSize: '13px',
+          color: '#475569',
+          fontWeight: '600',
+          borderTop: '1px solid #f1f5f9',
+          background: '#f8fafc',
+          borderRadius: '0 0 14px 14px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '10px',
+        }}>
+          <div>
+            <span style={{ color: '#1d4ed8', fontWeight: '800' }}>{overviewRows.length}</span>
+            {' '}{overviewRows.length === 1 ? 'participant' : 'participants'}
+            {searchName || searchRoll || searchSubject || (!isGroupLocked && searchGroup)
+              ? ` matching filter (of ${examStats.examParticipants} in exam)`
+              : ` enrolled in this examination`}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }}>
+            <span>Show:</span>
+            <select
+              value={pageSize}
+              onChange={(e) => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
+              style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', fontWeight: '700', color: '#0f172a' }}
+            >
+              <option value={25}>25 / page</option>
+              <option value={50}>50 / page</option>
+              <option value={100}>100 / page</option>
+              <option value={0}>All ({overviewRows.length})</option>
+            </select>
+          </div>
+        </div>
       </div>
-
-      <div style={{
-        padding: '12px 22px 16px',
-        fontSize: '13px',
-        color: '#475569',
-        fontWeight: '600',
-        borderTop: '1px solid #f1f5f9',
-        background: '#f8fafc',
-        borderRadius: '0 0 14px 14px',
-      }}>
-        <span style={{ color: '#1d4ed8', fontWeight: '800' }}>{overviewRows.length}</span>
-        {' '}{overviewRows.length === 1 ? 'student' : 'students'}
-        {searchClass || searchGroup || searchSubject || searchRoll
-          ? ` found${searchClass ? ` in ${searchClass}` : ''}${searchGroup ? ` • ${searchGroup}` : ''}`
-          : ' total'}
-      </div>
-    </div>
-  );
+    );
+  };
 
   /* ─────────────────────────────────────────────────────────────
      Render: Student List
@@ -3700,11 +3822,18 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
     const schoolEiin = schoolProfile?.eiinNumber || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolEiinNumber') : '');
     const schoolLogoUrl = schoolProfile?.logoUrl || schoolProfile?.logo || (typeof window !== 'undefined' ? window.localStorage.getItem('schoolLogo') : null);
 
-    const totalStudentsCount = overviewRows.length;
-    const passedStudentsCount = overviewRows.filter(r => r.isComplete && r.status !== 'Fail').length;
-    const failedStudentsCount = overviewRows.filter(r => !r.isComplete || r.status === 'Fail').length;
-    const passRatePercentage = totalStudentsCount > 0 ? ((passedStudentsCount / totalStudentsCount) * 100).toFixed(1) : '0';
-    const gpa5Count = overviewRows.filter(r => r.isComplete && Number(r.averageGpa || 0) >= 5.0).length;
+    const rowsToRender = isPrintingTabulation ? overviewRows : paginatedOverviewRows;
+    const listStats = computeExamStatistics(overviewRows);
+    const totalStudentsCount = listStats.examParticipants;
+    const passedStudentsCount = listStats.passed;
+    const failedStudentsCount = listStats.failed;
+    const pendingStudentsCount = listStats.pending;
+    const absentStudentsCount = listStats.absent;
+    const passRatePercentage = listStats.passRate;
+    const gpa5Count = listStats.gpa5;
+    const displayGroupSubtitle = activeExamScope?.examScope === EXAM_SCOPES.CLASS
+      ? 'All Groups'
+      : (activeExamScope?.groupName || searchGroup || '');
 
     return (
       <div className="results-tabulation-sheet" ref={tabulationRef}>
@@ -3791,7 +3920,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
                     {/* Subtitle: Class, Group, Subject */}
                     <p className="print-subtitle" style={{ margin: '2px 0 6px', fontSize: '9.5pt', fontWeight: 600, color: '#475569' }}>
-                      {searchClass ? `Class: ${searchClass}` : 'All Classes'} {searchGroup ? `· Group: ${searchGroup}` : ''} {searchSubject ? `· Subject: ${searchSubject}` : ''} · Academic Session: 2026-2027
+                      {searchClass ? `Class: ${searchClass}` : 'All Classes'} {displayGroupSubtitle ? `· Group: ${displayGroupSubtitle}` : ''} {searchSubject ? `· Subject: ${searchSubject}` : ''} · Academic Session: 2026-2027
                     </p>
 
                     {/* Solid bottom divider line right above the table */}
@@ -3818,14 +3947,14 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               </tr>
             </thead>
             <tbody>
-              {overviewRows.length === 0 ? (
+              {rowsToRender.length === 0 ? (
                 <tr>
                   <td colSpan={totalColumnCount} style={{ padding: '56px 16px', textAlign: 'center', color: '#94a3b8', fontSize: '14px', fontWeight: '600' }}>
                     {t('results.noResultFound')}
                   </td>
                 </tr>
               ) : (
-                overviewRows.map((row, rowIdx) => (
+                rowsToRender.map((row, rowIdx) => (
                   <tr
                     key={row.key}
                     onClick={() => !readOnly && selectionMode ? handleToggleStudentSelection(row.selectableSubjects) : setSelectedStudentKey(row.key)}
@@ -3848,7 +3977,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       </td>
                     )}
                     <td className="tp-cell-nowrap tp-cell-center" style={{ padding: '12px 10px', color: '#64748b', fontSize: '12.5px', fontWeight: '700' }}>
-                      {String(rowIdx + 1).padStart(2, '0')}
+                      {String((isPrintingTabulation || pageSize <= 0 ? 0 : (currentPage - 1) * pageSize) + rowIdx + 1).padStart(2, '0')}
                     </td>
                     <td className="tp-cell-nowrap tp-student-cell" style={{ padding: '12px 18px', color: '#1a2e4a', fontSize: '13.5px', fontWeight: '700' }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
@@ -4008,9 +4137,12 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           boxShadow: '0 2px 8px rgba(15,23,42,0.04)',
         }}>
           <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px', fontWeight: '700', color: '#1e293b' }}>
-            <span>📊 Total Students: <strong style={{ color: '#1e3a8a' }}>{totalStudentsCount}</strong></span>
+            <span>📊 Exam Participants: <strong style={{ color: '#1e3a8a' }}>{totalStudentsCount}</strong></span>
+            <span>📝 Entered: <strong style={{ color: '#0369a1' }}>{listStats.resultsEntered}</strong></span>
             <span>✅ Passed: <strong style={{ color: '#15803d' }}>{passedStudentsCount}</strong></span>
             <span>❌ Failed: <strong style={{ color: '#b91c1c' }}>{failedStudentsCount}</strong></span>
+            <span>⏳ Pending: <strong style={{ color: '#b45309' }}>{pendingStudentsCount}</strong></span>
+            {absentStudentsCount > 0 && <span>🚫 Absent: <strong style={{ color: '#7f1d1d' }}>{absentStudentsCount}</strong></span>}
             <span>📈 Pass Rate: <strong style={{ color: '#2563eb' }}>{passRatePercentage}%</strong></span>
             <span>⭐ GPA 5.00: <strong style={{ color: '#d97706' }}>{gpa5Count}</strong></span>
             <span>🏆 Highest Marks: <strong style={{ color: '#7c3aed' }}>{classHighestTotalMarks || '—'}</strong></span>
@@ -4019,6 +4151,45 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             ScholasticBase • Academic Evaluation Ledger
           </div>
         </div>
+
+        {/* Pagination Bar (Screen Only) */}
+        {pageSize > 0 && totalPages > 1 && (
+          <div className="mark-sheet-no-print" style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            padding: '12px 18px',
+            marginTop: '12px',
+            background: '#ffffff',
+            border: '1px solid #e2e8f0',
+            borderRadius: '12px',
+            fontSize: '13px',
+            fontWeight: '700',
+            color: '#334155',
+          }}>
+            <span>
+              Page {currentPage} of {totalPages} ({overviewRows.length} participants)
+            </span>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                style={{ padding: '6px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', background: currentPage <= 1 ? '#f8fafc' : '#fff', cursor: currentPage <= 1 ? 'not-allowed' : 'pointer', fontWeight: '700' }}
+              >
+                ← Prev
+              </button>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                style={{ padding: '6px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', background: currentPage >= totalPages ? '#f8fafc' : '#fff', cursor: currentPage >= totalPages ? 'not-allowed' : 'pointer', fontWeight: '700' }}
+              >
+                Next →
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* ── Official Institutional Signatures Area (Printed on Tabulation Sheet) ── */}
         <div className="tabulation-signatures-area" style={{
@@ -4188,30 +4359,20 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
           });
         }
       });
-    }
-
-    (selectedStudent.subjects || []).forEach((sub) => {
-      if (sub?.subject) {
-        const key = String(sub.subject).trim().toLowerCase();
-        if (!processedSubjectKeys.has(key)) {
-          processedSubjectKeys.add(key);
-          reportCardSubjectList.push({
-            ...sub,
-            isPending: false,
-          });
+    } else {
+      (selectedStudent.subjects || []).forEach((sub) => {
+        if (sub?.subject) {
+          const key = String(sub.subject).trim().toLowerCase();
+          if (!processedSubjectKeys.has(key)) {
+            processedSubjectKeys.add(key);
+            reportCardSubjectList.push({
+              ...sub,
+              isPending: false,
+            });
+          }
         }
-      }
-    });
-
-    const studentClassObj = (classes || []).find((c) => c && c.className === selectedStudent.class);
-    const orderedReportCardSubjectList = sortSubjectsByOrder(reportCardSubjectList, {
-      classData: studentClassObj,
-      groupName: selectedStudent.group,
-      examSession: selectedExamSession,
-      groupSubjectsDocs,
-    });
-    reportCardSubjectList.length = 0;
-    reportCardSubjectList.push(...orderedReportCardSubjectList);
+      });
+    }
 
     const subjectCount = reportCardSubjectList.length;
 
@@ -4987,7 +5148,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       TOTAL STUDENTS
                     </div>
                     <div className="transcript-summary-value" style={{ fontSize: dynamicConfig.summaryValueFont, color: '#0f172a', fontWeight: '800', fontFamily: "'Times New Roman', Georgia, serif" }}>
-                      {rankedFilteredResults.length || '—'}
+                      {allEvaluatedParticipants.length || rankedFilteredResults.length || '—'}
                     </div>
                   </div>
                 </div>
@@ -5045,25 +5206,28 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   const renderConfigureExamModal = () => {
     if (!showConfigModal) return null;
     const editExamId = editingExam ? (editingExam.examId || editingExam.id || editingExam.key) : null;
-    const editHasResults = editingExam
-      ? allResults.some((r) => {
+    const editExamResults = editingExam
+      ? allResults.filter((r) => {
           const rExam = String(r?.examId || r?.term || 'current').trim().toLowerCase();
           const tExam = String(editExamId || '').trim().toLowerCase();
           const rClass = String(r?.class || '').trim().toLowerCase();
           const tClass = String(editingExam?.targetClass || '').trim().toLowerCase();
           return rExam === tExam && (!tClass || rClass === tClass);
         })
-      : false;
+      : [];
+    const editHasResults = editExamResults.length > 0;
 
     return (
-      <ConfigureExamModal
+      <ExamConfigModal
         classes={classes}
-        optionalConfig={optionalConfig}
         groupSubjectsDocs={groupSubjectsDocs}
-        existingResults={allResults}
+        optionalConfig={optionalConfig}
         initialExam={editingExam}
+        existingResultsForExam={editExamResults}
         hasEnteredResults={editHasResults}
-        actorName={user?.name || user?.userId || 'Admin'}
+        schoolId={activeSchoolId || 'PROGGA_DEFAULT'}
+        actorId={user?.userId || user?.id || 'admin'}
+        actorName={user?.name || user?.userId || 'Administrator'}
         onClose={() => {
           setShowConfigModal(false);
           setEditingExam(null);
@@ -5071,61 +5235,86 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
         onSave={async (savedExam, meta = {}) => {
           const isEdit = meta?.mode === 'edit' && Boolean(editingExam);
           const resolvedId = isEdit ? (editingExam.examId || editingExam.id || editingExam.key) : savedExam.examId;
-          const classClean = sanitizeExamAgainstClassSubjects({
+          const participantsToEnroll = Array.isArray(meta?.participants) ? meta.participants : [];
+          const candidateExam = {
             ...(isEdit ? editingExam : {}),
             ...savedExam,
             examId: resolvedId,
             id: resolvedId,
             key: resolvedId,
-          }, classes);
-          const editResultsForExam = (allResults || []).filter((r) => {
-            if (!r) return false;
-            const rEx = String(r.examId || r.term || 'current').trim().toLowerCase();
-            return rEx === String(resolvedId || '').trim().toLowerCase();
-          });
-          const finalExam = sanitizeExamAgainstOptionalConfig(
-            classClean,
-            optionalConfig,
-            classes,
-            groupSubjectsDocs,
-            editResultsForExam
-          ).exam;
+            schoolId: activeSchoolId || savedExam.schoolId || 'PROGGA_DEFAULT',
+            ...(participantsToEnroll.length > 0 || !isEdit
+              ? { participantCount: participantsToEnroll.length, participantsInitialized: true }
+              : {}),
+          };
 
+          let persistedExam = candidateExam;
           try {
             await ensureFirebaseAuth();
-            await saveExamSession(finalExam, activeSchoolId);
+            const res = await saveDynamicExamChanges({
+              schoolId: activeSchoolId || 'PROGGA_DEFAULT',
+              existingExam: isEdit ? editingExam : null,
+              updatedExam: candidateExam,
+              classes,
+              groupSubjectsDocs,
+              optionalConfig,
+              removedSubjects: meta?.removedSubjects || [],
+              addedSubjects: meta?.addedSubjects || [],
+              participants: participantsToEnroll,
+              actorId: meta?.actorId || user?.userId || 'admin',
+              actorName: meta?.actorName || user?.name || user?.userId || 'Administrator',
+            });
+            persistedExam = res.exam || candidateExam;
+            if (!isEdit || !editHasResults) {
+              setExamParticipants(participantsToEnroll);
+            }
           } catch (err) {
-            console.warn('Firestore write warning (exam saved locally):', err?.message || err);
+            showAlert(
+              err?.message || 'Could not save examination changes to Firebase. Please verify permissions and network.',
+              'Exam Save Error',
+              'error'
+            );
+            return;
           }
 
-          const nextExamSessions = isEdit
-            ? (() => {
-                let replaced = false;
-                const mapped = (examSessions || []).map((e) => {
-                  if ((e.examId || e.id || e.key) === resolvedId) {
-                    replaced = true;
-                    return finalExam;
-                  }
-                  return e;
-                });
-                return replaced ? mapped : [...mapped, finalExam];
-              })()
-            : [...(examSessions || []).filter((e) => (e.examId || e.id || e.key) !== resolvedId), finalExam];
-
-          setExamSessions(nextExamSessions);
-          saveStoredExamSessions(nextExamSessions, activeSchoolId);
-          saveTeacherPanelData({ examSessions: nextExamSessions }, activeSchoolId).catch(() => { });
-
-          if (selectedExamSession && (selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key) === resolvedId) {
-            setSelectedExamSession(finalExam);
+          const removedSlugs = new Set((meta?.removedSubjects || []).map((s) => cleanSlug(s, '')));
+          if (isEdit && removedSlugs.size > 0) {
+            const keepResult = (r) => {
+              if (!r) return false;
+              const rExam = String(r.examId || r.term || 'current').trim().toLowerCase();
+              if (rExam !== String(resolvedId).trim().toLowerCase()) return true;
+              return !removedSlugs.has(cleanSlug(r.subjectId || r.subject, ''));
+            };
+            setEnteredResults((prev) => prev.filter(keepResult));
+            setFirestoreResults((prev) => prev.filter(keepResult));
+            setExamScopedResults((prev) => prev.filter(keepResult));
           }
+
+          setExamSessions((prev) => {
+            let next;
+            if (isEdit) {
+              let replaced = false;
+              next = prev.map((e) => {
+                if ((e.examId || e.id || e.key) === resolvedId) {
+                  replaced = true;
+                  return persistedExam;
+                }
+                return e;
+              });
+              if (!replaced) next = [...prev, persistedExam];
+            } else {
+              next = [...prev.filter((e) => (e.examId || e.id || e.key) !== resolvedId), persistedExam];
+            }
+            saveStoredExamSessions(next, activeSchoolId);
+            return next;
+          });
 
           if (!isEdit) {
             setDeletedExamKeys((prev) => {
               const next = prev.filter((k) =>
-                k !== finalExam.examId &&
-                k !== `${finalExam.examId}::${finalExam.targetClass}` &&
-                k !== `${finalExam.name}::${finalExam.targetClass}`
+                k !== persistedExam.examId &&
+                k !== `${persistedExam.examId}::${persistedExam.targetClass}` &&
+                k !== `${persistedExam.name}::${persistedExam.targetClass}`
               );
               if (typeof window !== 'undefined' && window.localStorage) {
                 const storageKey = activeSchoolId ? `progga_deleted_exams_${activeSchoolId}` : 'progga_deleted_exams';
@@ -5133,13 +5322,10 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               }
               return next;
             });
-            openExamInView(finalExam, { replace: true });
+            setSelectedExamSession(persistedExam);
             showAlert('Exam Session configured successfully!', 'Success', 'success');
           } else {
-            if (selectedExamSession && (selectedExamSession.examId || selectedExamSession.id || selectedExamSession.key) === resolvedId) {
-              setSelectedExamSession(finalExam);
-            }
-            showAlert(`Examination "${finalExam.name}" updated successfully!`, 'Examination Updated', 'success');
+            showAlert(`Examination "${persistedExam.name}" updated successfully!`, 'Examination Updated', 'success');
           }
 
           setShowConfigModal(false);
@@ -5162,7 +5348,10 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
   const handleCreateQuickPreset = async () => {
     const targetClass = classOptions[0] || (classes && classes[0]?.className) || 'Class 10';
-    const branchKey = getBranchKeyByClass(targetClass) || 'high-school';
+    const classObj = resolveClassRecord(classes, targetClass);
+    const classGroups = getClassGroupsWithIds(classObj);
+    const firstGroup = classGroups[0] || null;
+    const branchId = getBranchKeyByClass(targetClass) || 'secondary';
     const examName = 'Annual Examination 2026';
     const activeRules = {
       'Bangla': { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true },
@@ -5170,20 +5359,26 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       'Mathematics': { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true },
       'Science': { cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true },
     };
-    const examId = `annual-exam-${branchKey}-${String(targetClass).toLowerCase().replace(/[\s_]+/g, '-')}`;
-    const newExam = {
-      examId,
-      key: examId,
-      branchKey,
-      name: examName,
+
+    const newExam = buildExamDocument({
+      examName,
+      branchId,
+      classObj,
       targetClass,
-      targetGroup: 'General',
+      examScope: firstGroup ? EXAM_SCOPES.GROUP : EXAM_SCOPES.CLASS,
+      groupInput: firstGroup ? firstGroup.groupName : null,
+      explicitGroupId: firstGroup ? firstGroup.groupId : null,
       subjectRules: activeRules,
-    };
+      schoolId: activeSchoolId || 'PROGGA_DEFAULT',
+      actorName: user?.name || user?.userId || 'Admin',
+    });
+    const participants = selectEligibleParticipantsForExam({ exam: newExam, classObj, schoolId: activeSchoolId });
+    newExam.participantCount = participants.length;
 
     try {
       await ensureFirebaseAuth();
       await saveExamSession(newExam, activeSchoolId);
+      await enrollExamParticipants(newExam, participants, activeSchoolId);
     } catch (err) {
       console.warn('Firestore write warning:', err);
     }
@@ -5195,16 +5390,18 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
       return next;
     });
 
-    openExamInView(newExam);
-    showAlert(`Standard exam configuration "${examName}" created for ${targetClass}!`, 'Exam Configured', 'success');
+    setExamParticipants(participants);
+    setSelectedExamSession(newExam);
+    showAlert(`Standard exam configuration "${examName}" created for ${targetClass}${firstGroup ? ` (${firstGroup.groupName})` : ''}!`, 'Exam Configured', 'success');
   };
 
   const renderExamDirectory = () => {
     const totalExamsCount = examsWithResults.length;
     const allEnrolledStudentsWithResults = new Set();
-    examsWithResults.forEach((exam) => {
-      const summary = getExamEvaluationSummary(exam, allResults, safeClasses);
-      summary.evaluatedStudentKeys.forEach((k) => allEnrolledStudentsWithResults.add(k));
+    allResults.forEach((r) => {
+      if (r && r.roll && r.name) {
+        allEnrolledStudentsWithResults.add(`${r.class}-${r.roll}-${r.name}`);
+      }
     });
 
     const activeBranchKeys = getActiveBranchKeys(schoolProfile);
@@ -5420,8 +5617,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
               const branchStudentSet = new Set();
               branchExams.forEach((exam) => {
-                const summary = getExamEvaluationSummary(exam, allResults, safeClasses);
-                summary.evaluatedStudentKeys.forEach((k) => branchStudentSet.add(k));
+                const enrolledRes = getEnrolledResultsForExamCard(exam, exam.targetClass);
+                enrolledRes.forEach((r) => branchStudentSet.add(`${r.class}-${r.roll}-${r.name || r.studentName}`));
               });
 
               return (
@@ -5460,20 +5657,30 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                   ) : (
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: '18px' }}>
                       {branchExams.map((exam) => {
-                        const evalSummary = getExamEvaluationSummary(exam, allResults, safeClasses);
-                        const {
-                          groupScope,
-                          eligibleResults: resultsForExam,
-                          evaluatedCount,
-                          totalEligible: enrolledTotal,
-                          evalPercent,
-                        } = evalSummary;
-                        const evaluatedSubjects = getExamActiveSubjects(exam, resultsForExam, safeClasses, optionalConfig, groupSubjectsDocs);
+                        const cardScope = resolveExamScope(exam, classes);
+                        const resultsForExam = getEnrolledResultsForExamCard(exam, exam.targetClass);
+                        const uniqueStudents = new Set(resultsForExam.map((r) => r.studentId || `${r.class}-${r.roll}-${r.name || r.studentName}`));
+                        const evaluatedSubjects = [...new Set(resultsForExam.map((r) => r.subject))];
+
+                        const classData = resolveClassRecord(classes, exam.classId || exam.targetClass);
+                        const cachedParticipants = getStoredExamParticipantsFromLocal(exam.examId, activeSchoolId);
+                        const eligibleCount = cachedParticipants.length > 0
+                          ? cachedParticipants.length
+                          : (Number.isFinite(Number(exam.participantCount)) && Number(exam.participantCount) > 0 && exam.participantsInitialized
+                            ? Number(exam.participantCount)
+                            : (cardScope.isValid ? selectEligibleParticipantsForExam({ exam, classObj: classData, schoolId: activeSchoolId }).length : uniqueStudents.size));
+                        const enrolledTotal = eligibleCount || uniqueStudents.size || 0;
+                        const evalPercent = enrolledTotal > 0 ? Math.min(100, Math.round((uniqueStudents.size / enrolledTotal) * 100)) : 0;
+                        const groupBadgeText = cardScope.examScope === EXAM_SCOPES.CLASS
+                          ? 'All Groups'
+                          : cardScope.examScope === EXAM_SCOPES.LEGACY_AMBIGUOUS
+                            ? 'Review Scope'
+                            : (cardScope.groupName || exam.targetGroup || 'Group');
 
                         return (
                           <div
-                            key={`${exam.examId}-${exam.targetClass}-${groupScope.displayLabel || 'all'}`}
-                            onClick={() => openExamInView(exam)}
+                            key={`${exam.examId}-${exam.targetClass}-${cardScope.groupId || cardScope.examScope}`}
+                            onClick={() => setSelectedExamSession(exam)}
                             className="erv-exam-card"
                           >
                             <div>
@@ -5486,19 +5693,17 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                                   }}>
                                     {exam.targetClass}
                                   </span>
-                                  {groupScope.isGroupScoped && (
-                                    <span style={{
-                                      fontSize: '11px',
-                                      fontWeight: '700',
-                                      padding: '3px 8px',
-                                      borderRadius: '6px',
-                                      background: '#eef2ff',
-                                      color: '#4338ca',
-                                      border: '1px solid #c7d2fe',
-                                    }}>
-                                      {groupScope.displayLabel}
-                                    </span>
-                                  )}
+                                  <span style={{
+                                    fontSize: '11px',
+                                    fontWeight: '700',
+                                    padding: '3px 8px',
+                                    borderRadius: '6px',
+                                    background: cardScope.requiresReview ? '#fef3c7' : '#eff6ff',
+                                    color: cardScope.requiresReview ? '#92400e' : '#1d4ed8',
+                                    border: `1px solid ${cardScope.requiresReview ? '#fcd34d' : '#bfdbfe'}`,
+                                  }}>
+                                    {groupBadgeText}
+                                  </span>
                                 </div>
 
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -5564,7 +5769,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                               <div className="erv-metrics-box">
                                 <div className="erv-metric-item">
                                   <span>Students Evaluated:</span>
-                                  <strong>{evaluatedCount} {enrolledTotal > 0 || groupScope.isGroupScoped ? `of ${enrolledTotal}` : ''}</strong>
+                                  <strong>{uniqueStudents.size} {enrolledTotal > 0 ? `of ${enrolledTotal}` : ''}</strong>
                                 </div>
                                 {enrolledTotal > 0 && (
                                   <div className="erv-progress-bar">
@@ -5641,28 +5846,28 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                   <thead>
                     <tr style={{ background: '#f8fafc', borderBottom: '1.5px solid #e2e8f0' }}>
                       <th style={{ padding: '12px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '.05em' }}>Exam Name</th>
-                      <th style={{ padding: '12px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '.05em' }}>Target Class</th>
+                      <th style={{ padding: '12px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '.05em' }}>Target Class &amp; Group</th>
                       <th style={{ padding: '12px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '.05em' }}>Configured Subject Rules</th>
                       <th style={{ padding: '12px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '.05em' }}>Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {examSessions.map((exam) => (
+                    {examSessions.map((exam) => {
+                      const rowScope = resolveExamScope(exam, classes);
+                      const rowGroupLabel = rowScope.examScope === EXAM_SCOPES.CLASS
+                        ? 'All Groups'
+                        : (rowScope.groupName || exam.targetGroup || 'Group');
+                      return (
                       <tr key={exam.examId || exam.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
                         <td style={{ padding: '12px 16px', fontSize: '13.5px', fontWeight: '700', color: '#1e293b' }}>{exam.name}</td>
                         <td style={{ padding: '12px 16px', fontSize: '13px', fontWeight: '600', color: '#475569' }}>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                             <span style={{ background: '#f1f5f9', padding: '3px 8px', borderRadius: '6px', fontWeight: '700' }}>
                               {exam.targetClass}
                             </span>
-                            {(() => {
-                              const scope = getExamGroupScope(exam, findClassForExam(exam, safeClasses));
-                              return scope.isGroupScoped ? (
-                                <span style={{ background: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', padding: '2px 7px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>
-                                  {scope.displayLabel}
-                                </span>
-                              ) : null;
-                            })()}
+                            <span style={{ background: rowScope.requiresReview ? '#fef3c7' : '#eff6ff', color: rowScope.requiresReview ? '#92400e' : '#1d4ed8', padding: '3px 8px', borderRadius: '6px', fontSize: '11.5px', fontWeight: '700' }}>
+                              {rowGroupLabel}
+                            </span>
                           </div>
                         </td>
                         <td style={{ padding: '12px 16px', fontSize: '12px', color: '#64748b' }}>
@@ -5730,7 +5935,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -5969,7 +6175,8 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 className="erv-btn-primary mark-sheet-no-print"
                 onClick={() => {
                   if (!selectedExamSession && examsWithResults.length > 0) {
-                    openExamInView(examsWithResults[0]);
+                    setSelectedExamSession(examsWithResults[0], { openEntryForm: true });
+                    return;
                   }
                   setShowEntryForm(true);
                 }}
@@ -5991,7 +6198,80 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             <button
               type="button"
               className="erv-btn-secondary mark-sheet-no-print"
-              onClick={handleDownloadPdf}
+              onClick={() => {
+                if (selectedStudent) {
+                  handleDownloadPdf();
+                  return;
+                }
+                if (!selectedExamSession) {
+                  showAlert('Please open an examination first to generate marksheet PDFs for its participants.', 'Select Examination', 'info');
+                  return;
+                }
+                if (!overviewRows || overviewRows.length === 0) {
+                  showAlert('No enrolled participants available in this examination.', 'No Participants', 'warning');
+                  return;
+                }
+                if (typeof window === 'undefined') return;
+                const examTitle = selectedExamSession.name || selectedExamSession.examName || 'Examination';
+                const scopeGroup = activeExamScope?.examScope === EXAM_SCOPES.CLASS ? 'All Groups' : (activeExamScope?.groupName || selectedExamSession.targetGroup || '');
+                const instName = resolveMarksheetInstitutionName(selectedExamSession.targetClass, selectedExamSession, schoolProfile);
+                const escapeHtml = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                const pagesHtml = overviewRows.map((stu) => {
+                  const summary = calculateResultSummary(stu.subjects, stu.isComplete, stu);
+                  const expectedSubs = getExpectedSubjects(stu);
+                  const subMap = stu.subjectMap || {};
+                  const subList = expectedSubs.length > 0
+                    ? expectedSubs.map((sName) => subMap[sName] || { subject: sName, marks: '—', grade: 'Pending', status: 'Pending', isPending: true })
+                    : (stu.subjects || []);
+                  const rowsHtml = subList.map((s) => `
+                    <tr>
+                      <td style="padding:6px 10px;border:1px solid #cbd5e1;font-weight:700;">${escapeHtml(s.subject)}</td>
+                      <td style="padding:6px 10px;border:1px solid #cbd5e1;text-align:center;">${s.isPending ? 'Pending' : escapeHtml(s.marks)}</td>
+                      <td style="padding:6px 10px;border:1px solid #cbd5e1;text-align:center;font-weight:700;">${escapeHtml(s.grade || '—')}</td>
+                      <td style="padding:6px 10px;border:1px solid #cbd5e1;text-align:center;">${escapeHtml(s.status || 'Pending')}</td>
+                    </tr>
+                  `).join('');
+                  return `
+                    <div class="batch-marksheet-page" style="page-break-after:always;padding:24px;border:3px double #1e3a8a;border-radius:12px;margin-bottom:20px;background:#fff;">
+                      <div style="text-align:center;border-bottom:2px solid #1e3a8a;padding-bottom:10px;margin-bottom:14px;">
+                        <h1 style="margin:0;font-size:20px;color:#1e3a8a;">${escapeHtml(instName)}</h1>
+                        <div style="font-size:14px;font-weight:800;margin-top:4px;">${escapeHtml(examTitle)} — Academic Marksheet</div>
+                        <div style="font-size:12px;color:#475569;">Class: ${escapeHtml(stu.class)} | Group: ${escapeHtml(stu.group)}</div>
+                      </div>
+                      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;font-size:13px;">
+                        <div><strong>Student Name:</strong> ${escapeHtml(stu.name)}</div>
+                        <div><strong>Roll Number:</strong> ${escapeHtml(stu.roll)}</div>
+                        <div><strong>Student ID:</strong> ${escapeHtml(stu.studentId)}</div>
+                        <div><strong>Group:</strong> ${escapeHtml(stu.group)}</div>
+                        <div><strong>Father's Name:</strong> ${escapeHtml(stu.fatherName)}</div>
+                        <div><strong>Mother's Name:</strong> ${escapeHtml(stu.motherName)}</div>
+                      </div>
+                      <table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-bottom:14px;">
+                        <thead>
+                          <tr style="background:#1e3a8a;color:#fff;">
+                            <th style="padding:7px 10px;text-align:left;border:1px solid #1e3a8a;">Subject</th>
+                            <th style="padding:7px 10px;text-align:center;border:1px solid #1e3a8a;">Marks</th>
+                            <th style="padding:7px 10px;text-align:center;border:1px solid #1e3a8a;">Grade</th>
+                            <th style="padding:7px 10px;text-align:center;border:1px solid #1e3a8a;">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>${rowsHtml}</tbody>
+                      </table>
+                      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;font-size:12px;background:#f8fafc;padding:10px;border:1px solid #cbd5e1;border-radius:8px;text-align:center;">
+                        <div><strong>Total Marks</strong><div>${escapeHtml(summary.totalMarks)} / ${escapeHtml(summary.maxMarks)}</div></div>
+                        <div><strong>GPA (Grade)</strong><div>${stu.isComplete ? `${Number(summary.gradePoint || 0).toFixed(2)} (${escapeHtml(summary.averageGrade)})` : 'Pending'}</div></div>
+                        <div><strong>Rank</strong><div>${stu.position ? `#${stu.position}` : 'N/A'}</div></div>
+                        <div><strong>Participants</strong><div>${allEvaluatedParticipants.length}</div></div>
+                      </div>
+                    </div>
+                  `;
+                }).join('');
+                const win = window.open('', '_blank');
+                if (win) {
+                  win.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(examTitle)} - ${escapeHtml(scopeGroup)} Marksheets</title><style>@page{size:A4 portrait;margin:10mm;}body{font-family:'Times New Roman',Georgia,serif;margin:0;padding:12px;}.batch-marksheet-page:last-child{page-break-after:auto;}@media print{.no-print{display:none!important;}body{padding:0;}}</style></head><body><div class="no-print" style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;margin-bottom:16px;font-family:system-ui,sans-serif;"><strong>${escapeHtml(examTitle)} (${escapeHtml(selectedExamSession.targetClass)} · ${escapeHtml(scopeGroup)}) — ${overviewRows.length} Marksheets</strong><button onclick="window.print()" style="background:#1d4ed8;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;">🖨️ Print / Save PDF</button></div>${pagesHtml}</body></html>`);
+                  win.document.close();
+                }
+              }}
             >
               <span>📄</span> Marksheets PDF
             </button>
@@ -6001,16 +6281,90 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
 
       {renderConfigureExamModal()}
 
-      {!selectedExamSession ? (
-        renderExamDirectory()
-      ) : (
+      {examRouteStatus === 'directory' && renderExamDirectory()}
+
+      {examRouteStatus === 'loading' && (
+        <div className="erv-animate-fade-in" style={{ padding: '12px 0' }}>
+          <div style={{ marginBottom: 16 }}>
+            <button
+              type="button"
+              onClick={() => setSelectedExamSession(null)}
+              style={{
+                background: '#1d4ed8',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '10px',
+                padding: '8px 16px',
+                cursor: 'pointer',
+                fontWeight: '700',
+                fontSize: '13px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              ← Back to Exam Directory
+            </button>
+          </div>
+          <ExamDirectorySkeleton />
+        </div>
+      )}
+
+      {(examRouteStatus === 'not_found' || examRouteStatus === 'forbidden') && (
+        <div
+          className="erv-animate-fade-in"
+          role="alert"
+          style={{
+            background: '#ffffff',
+            borderRadius: '16px',
+            border: `1.5px solid ${examRouteStatus === 'forbidden' ? '#fca5a5' : '#e2e8f0'}`,
+            padding: '40px 24px',
+            textAlign: 'center',
+            boxShadow: '0 4px 16px rgba(15, 23, 42, 0.06)',
+          }}
+        >
+          <div style={{ fontSize: '40px', marginBottom: '10px' }}>
+            {examRouteStatus === 'forbidden' ? '🔒' : '📭'}
+          </div>
+          <h3 style={{ margin: '0 0 8px', fontSize: '18px', fontWeight: 800, color: '#0f172a' }}>
+            {examRouteStatus === 'forbidden'
+              ? 'Access Denied to Examination'
+              : 'Examination Not Found or Unavailable'}
+          </h3>
+          <p style={{ margin: '0 0 20px', fontSize: '14px', color: '#64748b', maxWidth: '480px', marginInline: 'auto' }}>
+            {examRouteStatus === 'forbidden'
+              ? 'You do not have permission to view this examination or its student results.'
+              : 'This examination may have been deleted or the URL is invalid.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => setSelectedExamSession(null)}
+            style={{
+              background: '#1d4ed8',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: '10px',
+              padding: '10px 20px',
+              cursor: 'pointer',
+              fontWeight: '700',
+              fontSize: '13.5px',
+            }}
+          >
+            ← Back to Exam Directory
+          </button>
+        </div>
+      )}
+
+      {examRouteStatus === 'ready' && selectedExamSession && (
         <div className="erv-animate-fade-in">
           {/* Active Exam Breadcrumbs / Navigation Ribbon */}
           <div className="erv-tabulation-bar mark-sheet-no-print">
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
               <button
                 type="button"
-                onClick={() => handleBackToDirectory()}
+                onClick={() => {
+                  setSelectedExamSession(null);
+                }}
                 style={{
                   background: '#1d4ed8',
                   color: '#ffffff',
@@ -6029,7 +6383,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 onMouseEnter={(e) => (e.currentTarget.style.background = '#1e40af')}
                 onMouseLeave={(e) => (e.currentTarget.style.background = '#1d4ed8')}
               >
-                ← Back to Directory
+                ← Back to Exam Directory
               </button>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -6047,33 +6401,44 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                 }}>
                   {selectedExamSession.targetClass}
                 </span>
-                {selectedExamGroupScope.isGroupScoped && (
-                  <span style={{
-                    background: '#eef2ff',
-                    color: '#4338ca',
-                    border: '1px solid #c7d2fe',
-                    fontSize: '12px',
-                    fontWeight: '800',
-                    padding: '3px 10px',
-                    borderRadius: '20px',
-                  }}>
-                    {selectedExamGroupScope.displayLabel}
-                  </span>
-                )}
+                <span style={{
+                  background: activeExamScope?.requiresReview ? '#fef3c7' : '#dbeafe',
+                  color: activeExamScope?.requiresReview ? '#92400e' : '#1e3a8a',
+                  border: `1px solid ${activeExamScope?.requiresReview ? '#fcd34d' : '#93c5fd'}`,
+                  fontSize: '12px',
+                  fontWeight: '800',
+                  padding: '3px 10px',
+                  borderRadius: '20px',
+                }}>
+                  {activeExamScope?.examScope === EXAM_SCOPES.CLASS
+                    ? 'All Groups'
+                    : (activeExamScope?.groupName || selectedExamSession.targetGroup || 'Group')}
+                </span>
               </div>
             </div>
 
             {/* Quick KPI summary chips + Result Preview & Publishing */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <div style={{ background: '#ffffff', border: '1px solid #bfdbfe', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#1e3a8a' }}>
-                👥 {rankedFilteredResults.length} Students
+                👥 {examStats.examParticipants} Students
+              </div>
+              <div style={{ background: '#ffffff', border: '1px solid #bae6fd', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#0369a1' }}>
+                📝 {examStats.resultsEntered} Entered
               </div>
               <div style={{ background: '#ffffff', border: '1px solid #bbf7d0', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#15803d' }}>
-                ✅ {rankedFilteredResults.filter((s) => s.status === 'Pass').length} Passed
+                ✅ {examStats.passed} Passed
+              </div>
+              <div style={{ background: '#ffffff', border: '1px solid #fecaca', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#b91c1c' }}>
+                ❌ {examStats.failed} Failed
               </div>
               <div style={{ background: '#ffffff', border: '1px solid #fde68a', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#b45309' }}>
-                ⏳ {rankedFilteredResults.filter((s) => !s.isComplete).length} Pending
+                ⏳ {examStats.pending} Pending
               </div>
+              {examStats.absent > 0 && (
+                <div style={{ background: '#ffffff', border: '1px solid #fca5a5', padding: '5px 12px', borderRadius: '8px', fontSize: '12.5px', fontWeight: '700', color: '#991b1b' }}>
+                  🚫 {examStats.absent} Absent
+                </div>
+              )}
               {selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled && (
                 <div style={{ background: '#eef2ff', border: '1px solid #c7d2fe', padding: '5px 12px', borderRadius: '8px', fontSize: '12px', fontWeight: '700', color: '#3730a3' }}>
                   🎯 {selectedExamSession.optionalSnapshot.calculationSnapshot?.name || 'Optional Engine'}
@@ -6081,17 +6446,109 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
               )}
               {selectedExamSession?.isPublished && (
                 <span style={{ background: '#dcfce7', color: '#166534', border: '1px solid #86efac', fontSize: '12px', fontWeight: '800', padding: '5px 12px', borderRadius: '8px' }}>
-                  🔒 Published
+                  🔒 Published (v{selectedExamSession.marksheetVersion || 1})
                 </span>
+              )}
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={(e) => handleEditExamSessionCard(e, selectedExamSession)}
+                  style={{
+                    background: '#eff6ff',
+                    border: '1.5px solid #93c5fd',
+                    color: '#1d4ed8',
+                    padding: '5px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                  }}
+                >
+                  ✏️ Edit Subjects / Exam
+                </button>
+              )}
+              {!readOnly && activeExamScope?.isValid && !selectedExamSession?.isPublished && (
+                <button
+                  type="button"
+                  disabled={isSyncingParticipants}
+                  onClick={async () => {
+                    const clsObj = resolveClassRecord(classes, selectedExamSession.classId || selectedExamSession.targetClass);
+                    if (!clsObj) return;
+                    setIsSyncingParticipants(true);
+                    try {
+                      let syncRes = await syncExamParticipants({
+                        exam: selectedExamSession,
+                        classObj: clsObj,
+                        existingParticipants: examParticipants,
+                        examResults: mergedResultsForActiveExam,
+                        schoolId: activeSchoolId,
+                        forceConfirm: false,
+                      });
+                      if (syncRes.requiresConfirmation) {
+                        const proceed = await confirm({
+                          title: 'Confirm Participant List Sync',
+                          message: `Marks already exist (${syncRes.diff.existingMarksCount} entries). Syncing will add ${syncRes.diff.toAdd.length} student(s) and mark ${syncRes.diff.toRemove.length} removed student(s) as withdrawn while preserving historical marks. Continue?`,
+                          confirmText: 'Sync Participants',
+                          cancelText: 'Cancel',
+                        });
+                        if (!proceed) return;
+                        syncRes = await syncExamParticipants({
+                          exam: selectedExamSession,
+                          classObj: clsObj,
+                          existingParticipants: examParticipants,
+                          examResults: mergedResultsForActiveExam,
+                          schoolId: activeSchoolId,
+                          forceConfirm: true,
+                        });
+                      }
+                      setExamParticipants(syncRes.participants);
+                      const updatedExam = {
+                        ...selectedExamSession,
+                        participantCount: syncRes.participants.length,
+                        participantsInitialized: true,
+                        updatedAt: new Date().toISOString(),
+                      };
+                      await saveExamSession(updatedExam, activeSchoolId).catch(() => {});
+                      setExamSessions((prev) => {
+                        const next = prev.map((ex) => ((ex.examId || ex.id) === (updatedExam.examId || updatedExam.id) ? updatedExam : ex));
+                        saveStoredExamSessions(next, activeSchoolId);
+                        return next;
+                      });
+                      showAlert(
+                        `Participants synced: ${syncRes.participants.length} enrolled (${syncRes.diff.toAdd.length} added, ${syncRes.diff.toRemove.length} withdrawn).`,
+                        'Participants Synced',
+                        'success'
+                      );
+                    } catch (err) {
+                      showAlert(err?.message || 'Could not sync exam participants.', 'Sync Error', 'error');
+                    } finally {
+                      setIsSyncingParticipants(false);
+                    }
+                  }}
+                  style={{
+                    background: '#ffffff',
+                    border: '1.5px solid #0284c7',
+                    color: '#0369a1',
+                    padding: '5px 12px',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                    cursor: isSyncingParticipants ? 'wait' : 'pointer',
+                  }}
+                >
+                  {isSyncingParticipants ? '⏳ Syncing...' : '🔄 Sync Participants'}
+                </button>
               )}
               {!readOnly && selectedExamSession?.optionalSnapshot?.optionalSubjectEnabled && !selectedExamSession?.isPublished && (
                 <button
                   type="button"
                   onClick={async () => {
-                    const clsObj = findClassForExam(selectedExamSession, safeClasses);
-                    const scope = getExamGroupScope(selectedExamSession, clsObj);
-                    const grp = scope.isGroupScoped ? scope.groupName : (selectedExamSession.targetGroup || 'General');
-                    const grpStudents = getEligibleStudentsForExam(selectedExamSession, safeClasses);
+                    const clsObj = (classes || []).find((c) => c.className === selectedExamSession.targetClass);
+                    const grp = selectedExamSession.targetGroup || 'General';
+                    const grpStudents = (clsObj?.students || []).filter((s) => {
+                      const sg = extractGroupLabel(s.group || s.section);
+                      return !grp || grp === 'All' || sg.toLowerCase() === grp.toLowerCase();
+                    });
                     const ok = await confirm({
                       title: 'Refresh Assignment Snapshot?',
                       message: 'This will update the exam snapshot with the latest group optional subject assignments before publishing.',
@@ -6099,19 +6556,13 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       cancelText: 'Cancel',
                     });
                     if (!ok) return;
-                    const liveCompulsorySubs = getValidClassGroupSubjects(
-                      clsObj,
-                      scope.isGroupScoped ? scope.groupName : 'All',
-                      groupSubjectsDocs,
-                      { classes: safeClasses }
-                    );
                     const refreshed = buildExamOptionalSnapshot({
                       config: optionalConfig,
-                      branchKey: normalizeBranchKey(selectedExamSession.branchKey, selectedExamSession.targetClass),
+                      branchKey: selectedExamSession.branchKey || getBranchKeyByClass(selectedExamSession.targetClass) || 'secondary',
                       classKey: clsObj?.classId || clsObj?.className || selectedExamSession.targetClass,
                       groupName: grp,
                       sessionId: selectedExamSession.optionalSnapshot.sessionId,
-                      compulsorySubjects: liveCompulsorySubs,
+                      compulsorySubjects: selectedExamSession.optionalSnapshot.compulsorySubjects || [],
                       groupStudents: grpStudents,
                     });
                     refreshed.snapshotVersion = (selectedExamSession.optionalSnapshot.snapshotVersion || 1) + 1;
@@ -6119,16 +6570,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                       { action: 'snapshot_refreshed', timestamp: new Date().toISOString(), details: 'Admin refreshed assignment snapshot.' },
                       ...(selectedExamSession.optionalSnapshot.auditHistory || []),
                     ];
-                    const allowedRefreshKeys = new Set([
-                      ...liveCompulsorySubs.map(normalizeSubjectKey),
-                      ...(refreshed.optionalSubjects || []).map((o) => normalizeSubjectKey(o.subjectName)),
-                    ]);
-                    const nextRules = {};
-                    Object.entries(selectedExamSession.subjectRules || {}).forEach(([subName, rule]) => {
-                      if (allowedRefreshKeys.has(normalizeSubjectKey(subName))) {
-                        nextRules[subName] = rule;
-                      }
-                    });
+                    const nextRules = { ...(selectedExamSession.subjectRules || {}) };
                     (refreshed.optionalSubjects || []).forEach((opt) => {
                       if (!nextRules[opt.subjectName]) {
                         nextRules[opt.subjectName] = {
@@ -6140,13 +6582,7 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                         };
                       }
                     });
-                    const rawUpdated = { ...selectedExamSession, subjectRules: nextRules, optionalSnapshot: refreshed };
-                    const updatedExam = sanitizeExamAgainstOptionalConfig(
-                      rawUpdated,
-                      optionalConfig,
-                      safeClasses,
-                      groupSubjectsDocs
-                    ).exam;
+                    const updatedExam = { ...selectedExamSession, subjectRules: nextRules, optionalSnapshot: refreshed };
                     await saveExamSession(updatedExam, activeSchoolId).catch(() => {});
                     setExamSessions((prev) => {
                       const next = prev.map((ex) => ((ex.examId || ex.id) === (updatedExam.examId || updatedExam.id) ? updatedExam : ex));
@@ -6187,8 +6623,18 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
                     const updatedExam = {
                       ...selectedExamSession,
                       isPublished: nextPublished,
+                      status: nextPublished ? 'published' : 'active',
                       publishedAt: nextPublished ? new Date().toISOString() : selectedExamSession.publishedAt,
                       publishedBy: nextPublished ? (user?.name || user?.userId || 'Admin') : selectedExamSession.publishedBy,
+                      ...(nextPublished ? {
+                        publishedSummary: {
+                          ...examStats,
+                          examScope: activeExamScope?.examScope || EXAM_SCOPES.GROUP,
+                          groupId: activeExamScope?.groupId || null,
+                          groupName: activeExamScope?.groupName || selectedExamSession.targetGroup || '',
+                          publishedAt: new Date().toISOString(),
+                        },
+                      } : {}),
                     };
                     await saveExamSession(updatedExam, activeSchoolId).catch(() => {});
                     setExamSessions((prev) => {
@@ -6219,6 +6665,85 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
             </div>
           </div>
 
+          {isLoadingExamData && (
+            <div className="mark-sheet-no-print" style={{
+              marginBottom: '12px',
+              padding: '10px 14px',
+              borderRadius: '10px',
+              background: '#eff6ff',
+              border: '1px solid #bfdbfe',
+              color: '#1e40af',
+              fontSize: '13px',
+              fontWeight: 600,
+            }}>
+              ⏳ Synchronizing live examination records from Firestore...
+            </div>
+          )}
+
+          {examDataError && (
+            <div className="mark-sheet-no-print" role="alert" style={{
+              marginBottom: '12px',
+              padding: '10px 14px',
+              borderRadius: '10px',
+              background: '#fef2f2',
+              border: '1px solid #fca5a5',
+              color: '#991b1b',
+              fontSize: '13px',
+              fontWeight: 600,
+            }}>
+              ⚠️ {examDataError}
+            </div>
+          )}
+
+          {/* Configuration Error / Legacy Scope Review Banner */}
+          {activeExamScope && !activeExamScope.isValid && (
+            <div className="mark-sheet-no-print" style={{
+              marginBottom: '16px',
+              padding: '14px 18px',
+              borderRadius: '14px',
+              background: activeExamScope.examScope === EXAM_SCOPES.LEGACY_AMBIGUOUS ? '#fffbeb' : '#fef2f2',
+              border: `1.5px solid ${activeExamScope.examScope === EXAM_SCOPES.LEGACY_AMBIGUOUS ? '#fcd34d' : '#fca5a5'}`,
+              color: activeExamScope.examScope === EXAM_SCOPES.LEGACY_AMBIGUOUS ? '#92400e' : '#991b1b',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '12px',
+            }}>
+              <div>
+                <div style={{ fontWeight: '800', fontSize: '14px', marginBottom: '3px' }}>
+                  {activeExamScope.examScope === EXAM_SCOPES.LEGACY_AMBIGUOUS
+                    ? '⚠️ Legacy Examination Requires Scope Review'
+                    : '🚫 Invalid or Missing Group Configuration'}
+                </div>
+                <div style={{ fontSize: '13px', fontWeight: '600' }}>
+                  {activeExamScope.configErrorMessage}
+                </div>
+              </div>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingExam(selectedExamSession);
+                    setShowConfigModal(true);
+                  }}
+                  style={{
+                    padding: '8px 14px',
+                    borderRadius: '8px',
+                    border: 'none',
+                    background: '#1d4ed8',
+                    color: '#fff',
+                    fontWeight: '700',
+                    fontSize: '12.5px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  ⚙️ Assign Exam Scope
+                </button>
+              )}
+            </div>
+          )}
+
           {!readOnly && showEntryForm && renderEntrySection()}
           {renderSearchPanel()}
 
@@ -6235,907 +6760,3 @@ export default function ExamResultView({ classes = [], defaultToEntry = false, r
   );
 }
 
-/* ─────────────────────────────────────────────────────────────
-   ConfigureExamModal Component
-   ───────────────────────────────────────────────────────────── */
-function ConfigureExamModal({
-  classes = [],
-  optionalConfig = null,
-  groupSubjectsDocs = [],
-  existingResults = [],
-  initialExam = null,
-  hasEnteredResults = false,
-  actorName = 'Administrator',
-  onClose,
-  onSave,
-}) {
-  const { showAlert } = useAlert();
-  const confirm = useConfirm();
-  const isEditMode = Boolean(initialExam);
-  const isPublished = Boolean(initialExam?.isPublished);
-  const lockStructuralScope = isEditMode && (hasEnteredResults || isPublished);
-  const lockSubjectRules = isEditMode && isPublished;
-
-  const initialBranch = initialExam
-    ? normalizeBranchKey(initialExam.branchKey, initialExam.targetClass)
-    : 'primary';
-
-  const initialExamResults = useMemo(() => {
-    if (!initialExam) return [];
-    const eId = String(initialExam.examId || initialExam.id || initialExam.key || '').trim().toLowerCase();
-    const eClass = String(initialExam.targetClass || '').trim().toLowerCase();
-    return (existingResults || []).filter((r) => {
-      if (!r) return false;
-      const rId = String(r.examId || r.term || 'current').trim().toLowerCase();
-      const rClass = String(r.class || r.targetClass || '').trim().toLowerCase();
-      return rId === eId && (!eClass || !rClass || rClass === eClass);
-    });
-  }, [initialExam, existingResults]);
-
-  const sanitizedInitialExam = useMemo(() => {
-    if (!initialExam) return null;
-    const classClean = sanitizeExamAgainstClassSubjects(initialExam, classes);
-    return sanitizeExamAgainstOptionalConfig(
-      classClean,
-      optionalConfig,
-      classes,
-      groupSubjectsDocs,
-      initialExamResults
-    ).exam;
-  }, [initialExam, classes, optionalConfig, groupSubjectsDocs, initialExamResults]);
-
-  const [selectedBranch, setSelectedBranch] = useState(initialBranch);
-  const [name, setName] = useState(initialExam?.name || initialExam?.title || '');
-  const [targetGroup, setTargetGroup] = useState(initialExam?.targetGroup || 'All');
-  const [customSubjects, setCustomSubjects] = useState(() => {
-    if (!isEditMode || !initialExam) return [];
-    const classClean = sanitizeExamAgainstClassSubjects(initialExam, classes);
-    const eId = String(initialExam.examId || initialExam.id || initialExam.key || '').trim().toLowerCase();
-    const eClass = String(initialExam.targetClass || '').trim().toLowerCase();
-    const enteredKeys = new Set(
-      (existingResults || [])
-        .filter((r) => {
-          if (!r) return false;
-          const rId = String(r.examId || r.term || 'current').trim().toLowerCase();
-          const rClass = String(r.class || r.targetClass || '').trim().toLowerCase();
-          return rId === eId && (!eClass || !rClass || rClass === eClass);
-        })
-        .map((r) => normalizeSubjectKey(r.subject))
-        .filter(Boolean)
-    );
-    const optClean = sanitizeExamAgainstOptionalConfig(
-      classClean,
-      optionalConfig,
-      classes,
-      groupSubjectsDocs,
-      Array.from(enteredKeys).map((s) => ({ subject: s }))
-    ).exam;
-    if (!optClean?.subjectRules) return [];
-    return Object.keys(optClean.subjectRules).filter((sub) => enteredKeys.has(normalizeSubjectKey(sub)));
-  });
-  const [newSubjectInput, setNewSubjectInput] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-
-  // Filter classOptions dynamically based on selectedBranch
-  const filteredClassOptions = useMemo(() => {
-    const list = classes
-      .map(c => c.className)
-      .filter(Boolean)
-      .filter(className => getBranchKeyByClass(className) === selectedBranch);
-    if (isEditMode && initialExam?.targetClass && !list.includes(initialExam.targetClass) && selectedBranch === initialBranch) {
-      return [initialExam.targetClass, ...list];
-    }
-    return list;
-  }, [classes, selectedBranch, isEditMode, initialExam, initialBranch]);
-
-  const [targetClass, setTargetClass] = useState(initialExam?.targetClass || '');
-
-  // Automatically select the first available class when filteredClassOptions changes (skip overwriting prefilled edit class)
-  useEffect(() => {
-    if (isEditMode && targetClass && filteredClassOptions.includes(targetClass)) {
-      return;
-    }
-    if (filteredClassOptions.length > 0) {
-      setTargetClass(filteredClassOptions[0]);
-    } else if (!isEditMode) {
-      setTargetClass('');
-    }
-  }, [filteredClassOptions, isEditMode, targetClass]);
-
-  const classObj = useMemo(() => {
-    return (classes || []).find(c => c.className === targetClass) || null;
-  }, [classes, targetClass]);
-
-  const availableGroups = useMemo(() => {
-    if (!classObj) return [];
-    const grpSet = new Set();
-    if (Array.isArray(classObj.groups) && classObj.groups.length > 0) {
-      classObj.groups.forEach(g => {
-        const label = extractGroupLabel(g);
-        if (label) grpSet.add(label);
-      });
-    }
-    if (classObj.groupSubjects) {
-      Object.keys(classObj.groupSubjects).forEach(g => g && grpSet.add(String(g).trim()));
-    }
-    return Array.from(grpSet);
-  }, [classObj]);
-
-  useEffect(() => {
-    if (isEditMode && targetGroup) {
-      return;
-    }
-    if (availableGroups.length > 0) {
-      if (!targetGroup || (targetGroup !== 'All' && !availableGroups.includes(targetGroup))) {
-        setTargetGroup(availableGroups[0]);
-      }
-    } else {
-      setTargetGroup('General');
-    }
-    setCustomSubjects([]);
-  }, [targetClass, availableGroups, isEditMode, targetGroup]);
-
-  // Extract actual currently valid assigned subjects for targetClass & targetGroup
-  const assignedSubjects = useMemo(() => {
-    if (!targetClass || !classObj) return [];
-    const uniqueAssigned = getValidClassGroupSubjects(
-      classObj,
-      targetGroup || 'All',
-      groupSubjectsDocs,
-      { classes }
-    );
-    return sortSubjectsByOrder(uniqueAssigned, {
-      classData: classObj,
-      groupName: targetGroup,
-      examSession: initialExam,
-      groupSubjectsDocs,
-    });
-  }, [targetClass, targetGroup, classObj, classes, initialExam, groupSubjectsDocs]);
-
-  const classKeyForOpt = classObj?.classId || classObj?.className || targetClass;
-  const classOptSettings = useMemo(() => {
-    if (!optionalConfig || !targetClass) return { optionalSubjectEnabled: false };
-    return getClassOptionalSettings(optionalConfig, {
-      branchKey: selectedBranch,
-      classKey: classKeyForOpt,
-      sessionId: optionalConfig?.activeSession,
-    });
-  }, [optionalConfig, selectedBranch, classKeyForOpt, targetClass]);
-
-  const groupOptSubjects = useMemo(() => {
-    if (!classOptSettings.optionalSubjectEnabled || !targetGroup) return [];
-    return getGroupOptionalSubjects(optionalConfig, {
-      branchKey: selectedBranch,
-      classKey: classKeyForOpt,
-      groupName: extractGroupLabel(targetGroup) || 'General',
-      sessionId: optionalConfig?.activeSession,
-    }).filter((s) => s.status !== 'Inactive');
-  }, [classOptSettings.optionalSubjectEnabled, optionalConfig, selectedBranch, classKeyForOpt, targetGroup]);
-
-  const resolvedTargetGroup = useMemo(
-    () => resolveClassGroupEntry(classObj, targetGroup),
-    [classObj, targetGroup]
-  );
-
-  const groupStudentsForOpt = useMemo(() => {
-    if (!classObj) return [];
-    const examLike = {
-      targetClass: classObj.className || targetClass,
-      targetClassId: classObj.classId || '',
-      targetGroup: extractGroupLabel(targetGroup) || 'General',
-      targetGroupId: resolvedTargetGroup.id || '',
-    };
-    return getEligibleStudentsForExam(examLike, [classObj]);
-  }, [classObj, targetClass, targetGroup, resolvedTargetGroup]);
-
-  const optPreviewStats = useMemo(() => {
-    if (!classOptSettings.optionalSubjectEnabled) return null;
-    return buildExamOptionalSnapshot({
-      config: optionalConfig,
-      branchKey: selectedBranch,
-      classKey: classKeyForOpt,
-      groupName: extractGroupLabel(targetGroup) || 'General',
-      sessionId: optionalConfig?.activeSession,
-      compulsorySubjects: assignedSubjects,
-      groupStudents: groupStudentsForOpt,
-    });
-  }, [classOptSettings.optionalSubjectEnabled, optionalConfig, selectedBranch, classKeyForOpt, targetGroup, assignedSubjects, groupStudentsForOpt]);
-
-  const modalSubjects = useMemo(() => {
-    const optNames = groupOptSubjects.map((o) => o.subjectName);
-    return Array.from(new Set([...assignedSubjects, ...optNames, ...customSubjects]));
-  }, [assignedSubjects, groupOptSubjects, customSubjects]);
-
-  const buildInitialRulesMap = () => {
-    const sourceRules = sanitizedInitialExam?.subjectRules;
-    if (!sourceRules) return {};
-    const map = {};
-    Object.entries(sourceRules).forEach(([sub, r]) => {
-      if (!sub || !r) return;
-      const isCqMcq = r.cqTotal != null;
-      map[sub] = {
-        included: true,
-        cqTotal: isCqMcq ? Number(r.cqTotal ?? 70) : Number(r.totalMarks ?? 100),
-        cqPass: isCqMcq ? Number(r.cqPass ?? 23) : Number(r.passMarks ?? 33),
-        mcqTotal: isCqMcq ? Number(r.mcqTotal ?? 30) : 0,
-        mcqPass: isCqMcq ? Number(r.mcqPass ?? 10) : 0,
-        hasMcq: isCqMcq ? r.hasMcq !== false : false,
-      };
-    });
-    return map;
-  };
-
-  const [rules, setRules] = useState(buildInitialRulesMap);
-
-  useEffect(() => {
-    setRules(prev => {
-      const updated = {};
-      const existingRuleKeys = sanitizedInitialExam?.subjectRules ? Object.keys(sanitizedInitialExam.subjectRules) : null;
-      (modalSubjects || []).forEach(sub => {
-        if (sub) {
-          if (prev[sub]) {
-            updated[sub] = prev[sub];
-          } else if (isEditMode && existingRuleKeys) {
-            // In edit mode, subjects not saved in initialExam.subjectRules start unchecked
-            updated[sub] = {
-              included: existingRuleKeys.includes(sub),
-              cqTotal: 70,
-              cqPass: 23,
-              mcqTotal: 30,
-              mcqPass: 10,
-              hasMcq: true,
-            };
-          } else {
-            updated[sub] = {
-              included: true,
-              cqTotal: 70,
-              cqPass: 23,
-              mcqTotal: 30,
-              mcqPass: 10,
-              hasMcq: true,
-            };
-          }
-        }
-      });
-      return updated;
-    });
-  }, [modalSubjects, isEditMode, initialExam]);
-
-  const isDirty = useMemo(() => {
-    if (!isEditMode) {
-      return Boolean(name.trim() || customSubjects.length > 0);
-    }
-    const origName = String(initialExam?.name || initialExam?.title || '').trim();
-    if (name.trim() !== origName) return true;
-    if (selectedBranch !== initialBranch) return true;
-    if (targetClass !== (initialExam?.targetClass || '')) return true;
-    if ((extractGroupLabel(targetGroup) || 'General') !== (extractGroupLabel(initialExam?.targetGroup) || 'General')) return true;
-
-    const origRules = buildInitialRulesMap();
-    const currentActiveKeys = Object.keys(rules).filter((k) => rules[k]?.included !== false);
-    const origKeys = Object.keys(origRules);
-    if (currentActiveKeys.length !== origKeys.length) return true;
-    for (const k of currentActiveKeys) {
-      const a = rules[k];
-      const b = origRules[k];
-      if (!b) return true;
-      if (
-        Number(a.cqTotal) !== Number(b.cqTotal) ||
-        Number(a.cqPass) !== Number(b.cqPass) ||
-        Boolean(a.hasMcq) !== Boolean(b.hasMcq) ||
-        Number(a.mcqTotal) !== Number(b.mcqTotal) ||
-        Number(a.mcqPass) !== Number(b.mcqPass)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }, [isEditMode, initialExam, name, selectedBranch, initialBranch, targetClass, targetGroup, rules, customSubjects]);
-
-  const handleRequestClose = async () => {
-    if (isSubmitting) return;
-    if (isDirty) {
-      const discard = await confirm({
-        title: 'Discard Unsaved Changes?',
-        message: 'You have unsaved changes. Are you sure you want to close without saving?',
-        confirmText: 'Discard Changes',
-        cancelText: 'Keep Editing',
-      });
-      if (!discard) return;
-    }
-    onClose();
-  };
-
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') handleRequestClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  });
-
-  const handleRuleChange = (subject, field, value) => {
-    const coerced = field === 'hasMcq' || field === 'included'
-      ? value === '1' || value === true
-      : (parseInt(value, 10) || 0);
-
-    setRules(prev => ({
-      ...prev,
-      [subject]: {
-        ...(prev[subject] || { included: true, cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true }),
-        [field]: coerced,
-      },
-    }));
-  };
-
-  const handleAddCustomSubject = (e) => {
-    e.preventDefault();
-    const trimmed = newSubjectInput.trim();
-    if (!trimmed) return;
-    if (modalSubjects.map(s => s.toLowerCase()).includes(trimmed.toLowerCase())) {
-      showAlert(`Subject "${trimmed}" is already in the list.`, 'Duplicate Subject', 'warning');
-      return;
-    }
-    setCustomSubjects(prev => [...prev, trimmed]);
-    setRules(prev => ({
-      ...prev,
-      [trimmed]: { included: true, cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true },
-    }));
-    setNewSubjectInput('');
-  };
-
-  const handleRemoveCustomSubject = (sub) => {
-    setCustomSubjects(prev => prev.filter(s => s !== sub));
-    setRules(prev => {
-      const next = { ...prev };
-      delete next[sub];
-      return next;
-    });
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (isSubmitting) return;
-
-    if (isEditMode && !isDirty) {
-      onClose();
-      return;
-    }
-
-    if (!name.trim()) {
-      showAlert('Please enter an exam name.', 'Validation Error', 'warning');
-      return;
-    }
-    if (!targetClass) {
-      showAlert('Please select a target class.', 'Validation Error', 'warning');
-      return;
-    }
-
-    const isPrimaryBranch = selectedBranch === 'primary';
-    const activeRules = {};
-
-    if (lockSubjectRules && sanitizedInitialExam?.subjectRules) {
-      Object.assign(activeRules, sanitizedInitialExam.subjectRules);
-    } else {
-      for (const [sub, rule] of Object.entries(rules)) {
-        if (rule && rule.included !== false) {
-          if (Number(rule.cqPass) > Number(rule.cqTotal)) {
-            showAlert(`"${sub}": CQ Pass marks (${rule.cqPass}) cannot exceed CQ Total (${rule.cqTotal}).`, 'Validation Error', 'warning');
-            return;
-          }
-          if (rule.hasMcq && Number(rule.mcqPass) > Number(rule.mcqTotal)) {
-            showAlert(`"${sub}": ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Pass marks (${rule.mcqPass}) cannot exceed ${isPrimaryBranch ? 'Tutorial' : 'MCQ'} Total (${rule.mcqTotal}).`, 'Validation Error', 'warning');
-            return;
-          }
-          activeRules[sub] = {
-            cqTotal: Number(rule.cqTotal) || 0,
-            cqPass: Number(rule.cqPass) || 0,
-            mcqTotal: rule.hasMcq ? (Number(rule.mcqTotal) || 0) : 0,
-            mcqPass: rule.hasMcq ? (Number(rule.mcqPass) || 0) : 0,
-            hasMcq: rule.hasMcq !== false,
-          };
-        }
-      }
-    }
-
-    if (Object.keys(activeRules).length === 0) {
-      showAlert('Please select or add at least one active subject for this exam.', 'Validation Error', 'warning');
-      return;
-    }
-
-    // Validate subject eligibility against current Class/Group & Optional Subject configuration
-    if (!lockSubjectRules) {
-      const validEligibilitySet = new Set([
-        ...assignedSubjects.map((s) => normalizeSubjectKey(s)),
-        ...groupOptSubjects.map((o) => normalizeSubjectKey(o.subjectName)),
-        ...customSubjects.map((s) => normalizeSubjectKey(s)),
-      ]);
-      if (validEligibilitySet.size > 0) {
-        const invalidSubs = Object.keys(activeRules).filter(
-          (subName) => !validEligibilitySet.has(normalizeSubjectKey(subName))
-        );
-        if (invalidSubs.length > 0) {
-          showAlert(
-            `The following subject(s) are not assigned to "${targetClass}" (${targetGroup}): ${invalidSubs.join(', ')}.`,
-            'Invalid Exam Subject',
-            'warning'
-          );
-          return;
-        }
-      }
-    }
-
-    if (isEditMode && hasEnteredResults && !isPublished) {
-      const origRulesJson = JSON.stringify(initialExam?.subjectRules || {});
-      const nextRulesJson = JSON.stringify(activeRules);
-      if (origRulesJson !== nextRulesJson) {
-        const proceedRisky = await confirm({
-          title: 'Confirm Subject Rule Update',
-          message: 'Student marks have already been entered for this examination. Updating subject marks or pass thresholds will affect how results are graded. Continue?',
-          confirmText: 'Save Changes',
-          cancelText: 'Cancel',
-        });
-        if (!proceedRisky) return;
-      }
-    }
-
-    const sanitizeForId = (str) => {
-      return String(str || '')
-        .toLowerCase()
-        .replace(/[^\w\s\u0980-\u09FF-]/g, '')
-        .replace(/[\s_]+/g, '-')
-        .replace(/-+/g, '-')
-        .replace(/^-+|-+$/g, '');
-    };
-
-    const examId = isEditMode
-      ? (initialExam.examId || initialExam.id || initialExam.key)
-      : `${sanitizeForId(name)}-${selectedBranch}-${sanitizeForId(targetClass)}${targetGroup ? `-${sanitizeForId(targetGroup)}` : ''}`;
-
-    const optNamesSet = new Set(groupOptSubjects.map((o) => o.subjectName.toLowerCase()));
-    const compulsoryForSnap = Object.keys(activeRules).filter((s) => !optNamesSet.has(s.toLowerCase()));
-
-    let optionalSnapshot = sanitizedInitialExam?.optionalSnapshot || { optionalSubjectEnabled: false };
-    if (!isEditMode || (!hasEnteredResults && !isPublished)) {
-      if (classOptSettings.optionalSubjectEnabled) {
-        if (optPreviewStats?.unassignedCount > 0 && classOptSettings.allocationPolicy?.allowUnassignedExamCreation === false) {
-          showAlert(
-            `${optPreviewStats.unassignedCount} student(s) in ${targetGroup} have no optional subject assigned. Assign optional subjects before saving this exam.`,
-            'Incomplete Optional Allocation',
-            'warning'
-          );
-          return;
-        }
-        optionalSnapshot = buildExamOptionalSnapshot({
-          config: optionalConfig,
-          branchKey: selectedBranch,
-          classKey: classKeyForOpt,
-          groupName: extractGroupLabel(targetGroup) || 'General',
-          sessionId: optionalConfig?.activeSession,
-          compulsorySubjects: compulsoryForSnap,
-          groupStudents: groupStudentsForOpt,
-        });
-      } else if (!isEditMode) {
-        optionalSnapshot = { optionalSubjectEnabled: false };
-      }
-    }
-
-    const now = new Date().toISOString();
-    const auditEntry = isEditMode
-      ? {
-          action: 'exam_updated',
-          timestamp: now,
-          updatedBy: actorName,
-          previousName: initialExam?.name || '',
-          newName: name.trim(),
-        }
-      : {
-          action: 'exam_created',
-          timestamp: now,
-          createdBy: actorName,
-          name: name.trim(),
-        };
-
-    const orderedActiveSubjects = sortSubjectsByOrder(Object.keys(activeRules), {
-      classData: classObj,
-      groupName: targetGroup,
-      examSession: initialExam,
-    });
-
-    setIsSubmitting(true);
-    try {
-      await onSave(
-        {
-          examId,
-          branchKey: selectedBranch,
-          name: name.trim(),
-          targetClass,
-          ...(classObj?.classId ? { targetClassId: classObj.classId } : {}),
-          targetGroup: resolvedTargetGroup.name || extractGroupLabel(targetGroup) || 'General',
-          ...(resolvedTargetGroup.id ? { targetGroupId: resolvedTargetGroup.id } : {}),
-          subjectRules: activeRules,
-          subjectOrder: orderedActiveSubjects,
-          optionalSnapshot,
-          updatedAt: now,
-          updatedBy: actorName,
-          auditHistory: [auditEntry, ...(Array.isArray(initialExam?.auditHistory) ? initialExam.auditHistory : [])].slice(0, 50),
-        },
-        { mode: isEditMode ? 'edit' : 'create' }
-      );
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  return (
-    <div className="tp-modal-overlay" onClick={handleRequestClose}>
-      <div className="tp-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '780px' }}>
-        <div className="tp-modal-header" style={{ borderBottomColor: isEditMode ? '#2563eb' : '#8b5cf6' }}>
-          <h3 className="tp-modal-title">{isEditMode ? '✏️ Edit Examination' : '⚙️ Configure New Exam Session'}</h3>
-          <button type="button" className="tp-modal-close" onClick={handleRequestClose}>✕</button>
-        </div>
-        <form className="tp-modal-body" onSubmit={handleSubmit}>
-          {isEditMode && (isPublished || hasEnteredResults) && (
-            <div
-              style={{
-                marginBottom: 14,
-                padding: '10px 14px',
-                borderRadius: 10,
-                background: isPublished ? '#f0fdf4' : '#fffbeb',
-                border: isPublished ? '1px solid #86efac' : '1px solid #fde68a',
-                color: isPublished ? '#166534' : '#92400e',
-                fontSize: 12.5,
-                fontWeight: 600,
-              }}
-            >
-              {isPublished
-                ? '🔒 Published Examination: Structural scope and subject marks rules are locked to protect published results. You can safely update the Examination Name.'
-                : '⚠️ Results Already Entered: Branch, Class, and Group are locked to protect existing student marks. Editing subject rules will require confirmation.'}
-            </div>
-          )}
-
-          <div className="tp-form-group" style={{ marginBottom: '16px' }}>
-            <label className="tp-form-label">Institution Branch / Track *</label>
-            <select
-              className="tp-form-input"
-              value={selectedBranch}
-              disabled={lockStructuralScope}
-              onChange={e => setSelectedBranch(e.target.value)}
-              style={{ width: '100%', opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
-            >
-              {Object.keys(SCHOOL_BRANCHES || {}).map(key => (
-                <option key={key} value={key}>
-                  {SCHOOL_BRANCHES[key]?.emoji || '🏫'} {SCHOOL_BRANCHES[key]?.name || key}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="tp-form-grid" style={{ gap: '16px' }}>
-            <div className="tp-form-group">
-              <label className="tp-form-label">Exam Name *</label>
-              <input
-                className="tp-form-input"
-                type="text"
-                placeholder="e.g., 1st Term Exam"
-                value={name}
-                onChange={e => setName(e.target.value)}
-                required
-              />
-            </div>
-            <div className="tp-form-group">
-              <label className="tp-form-label">Target Class *</label>
-              <select
-                className="tp-form-input"
-                value={targetClass}
-                disabled={lockStructuralScope}
-                onChange={e => setTargetClass(e.target.value)}
-                required
-                style={{ opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
-              >
-                {filteredClassOptions.length > 0 ? (
-                  filteredClassOptions.map(cls => (
-                    <option key={cls} value={cls}>{cls}</option>
-                  ))
-                ) : (
-                  <option value="" disabled>No classes configured in this branch</option>
-                )}
-              </select>
-            </div>
-          </div>
-
-          {/* Group / Track Selection */}
-          <div className="tp-form-group" style={{ marginTop: '16px' }}>
-            <label className="tp-form-label">Target Group / Section *</label>
-            <select
-              className="tp-form-input"
-              value={targetGroup}
-              disabled={lockStructuralScope}
-              onChange={e => setTargetGroup(e.target.value)}
-              style={{ width: '100%', opacity: lockStructuralScope ? 0.65 : 1, cursor: lockStructuralScope ? 'not-allowed' : 'pointer' }}
-            >
-              {availableGroups.length > 0 ? (
-                <>
-                  <option value="All">All Groups (Combined)</option>
-                  {availableGroups.map(grp => (
-                    <option key={grp} value={grp}>{grp}</option>
-                  ))}
-                </>
-              ) : (
-                <option value="General">General</option>
-              )}
-            </select>
-          </div>
-
-          {/* Optional Subject Snapshot Preview (only when enabled for this class) */}
-          {classOptSettings.optionalSubjectEnabled && optPreviewStats && (
-            <div style={{
-              marginTop: 16,
-              padding: '12px 14px',
-              borderRadius: 12,
-              background: '#eef2ff',
-              border: '1.5px solid #a5b4fc',
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-                <strong style={{ fontSize: 13, color: '#312e81' }}>
-                  🎯 Optional Subject Snapshot Active ({optPreviewStats.calculationSnapshot?.name})
-                </strong>
-                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#4338ca' }}>
-                  {groupStudentsForOpt.length} Students in {targetGroup}
-                </span>
-              </div>
-              {groupOptSubjects.length > 0 ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
-                  {groupOptSubjects.map((opt) => (
-                    <span
-                      key={opt.subjectId}
-                      style={{
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        padding: '3px 9px',
-                        borderRadius: 999,
-                        background: '#ffffff',
-                        border: '1px solid #c7d2fe',
-                        color: '#3730a3',
-                      }}
-                    >
-                      {opt.subjectName} — {optPreviewStats.subjectCounts?.[opt.subjectName] || 0} applicable student{(optPreviewStats.subjectCounts?.[opt.subjectName] || 0) !== 1 ? 's' : ''}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: 12, color: '#475569' }}>
-                  No active optional subjects configured in {targetGroup}.
-                </div>
-              )}
-              {optPreviewStats.unassignedCount > 0 && (
-                <div style={{
-                  marginTop: 6,
-                  padding: '6px 10px',
-                  borderRadius: 8,
-                  background: '#fef3c7',
-                  border: '1px solid #fcd34d',
-                  color: '#92400e',
-                  fontSize: 12,
-                  fontWeight: 700,
-                }}>
-                  ⚠️ {optPreviewStats.unassignedCount} student(s) in {targetGroup} have no optional subject assigned.
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* ── Assigned Class Subjects Grid ───────────────────────────── */}
-          <div style={{ marginTop: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 10 }}>
-              <div>
-                <h4 style={{ margin: '0 0 4px', fontSize: '14px', color: '#1a2e4a', fontWeight: '800' }}>
-                  📚 Class Assigned Subjects ({assignedSubjects.length} Found)
-                </h4>
-                <p style={{ margin: 0, fontSize: '12px', color: '#64748b' }}>
-                  Showing assigned subjects for <strong>{targetClass || 'Selected Class'}</strong> {targetGroup && targetGroup !== 'All' ? `(${targetGroup})` : ''}.
-                </p>
-              </div>
-              <div style={{ fontSize: 11, color: '#64748b', textAlign: 'right', lineHeight: 1.6 }}>
-                <div><span style={{ color: '#2563eb', fontWeight: 700 }}>CQ</span> = Creative Questions</div>
-                <div><span style={{ color: '#7c3aed', fontWeight: 700 }}>{selectedBranch === 'primary' ? 'Tutorial' : 'MCQ'}</span> = {selectedBranch === 'primary' ? 'Tutorial Marks' : 'Multiple Choice Qs'}</div>
-              </div>
-            </div>
-
-            {/* If no assigned subjects found for this class/group */}
-            {assignedSubjects.length === 0 && (
-              <div style={{
-                background: '#fffbebf0',
-                border: '1.5px dashed #fcd34d',
-                borderRadius: '10px',
-                padding: '14px 16px',
-                marginBottom: '14px',
-                fontSize: '13px',
-                color: '#92400e',
-              }}>
-                <strong>⚠️ No subjects assigned to {targetClass || 'this class'} ({targetGroup || 'General'}) yet.</strong>
-                <p style={{ margin: '4px 0 0', fontSize: '12px', color: '#b45309' }}>
-                  Please assign subjects for this class/group in <strong>Class / Subject Management</strong>, or add subjects manually using the input below.
-                </p>
-              </div>
-            )}
-
-            {/* Quick Add Custom Subject input */}
-            {!lockSubjectRules && (
-            <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
-              <input
-                type="text"
-                className="tp-form-input"
-                placeholder="+ Add extra subject name (e.g. Higher Math)"
-                value={newSubjectInput}
-                onChange={e => setNewSubjectInput(e.target.value)}
-                style={{ flex: 1, fontSize: '13px' }}
-              />
-              <button
-                type="button"
-                onClick={handleAddCustomSubject}
-                style={{
-                  padding: '8px 16px',
-                  borderRadius: '8px',
-                  border: 'none',
-                  background: '#2563eb',
-                  color: '#fff',
-                  fontWeight: '700',
-                  fontSize: '13px',
-                  cursor: 'pointer',
-                }}
-              >
-                Add Subject
-              </button>
-            </div>
-            )}
-
-            {/* Subject Grid Table */}
-            <div style={{ maxHeight: '300px', overflowY: 'auto', overflowX: 'auto', WebkitOverflowScrolling: 'touch', border: '1px solid #e2e8f0', borderRadius: '10px', background: '#f8fafc', pointerEvents: lockSubjectRules ? 'none' : 'auto', opacity: lockSubjectRules ? 0.65 : 1 }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                <thead>
-                  <tr style={{ background: '#eff6ff', borderBottom: '1.5px solid #bfdbfe' }}>
-                    <th style={{ padding: '10px 10px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#1d4ed8', width: 45 }}>Use</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#1d4ed8', textTransform: 'uppercase', minWidth: 120 }}>Subject Name</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#2563eb', textTransform: 'uppercase', width: 90 }}>CQ Total</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#2563eb', textTransform: 'uppercase', width: 90 }}>CQ Pass</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#7c3aed', textTransform: 'uppercase', width: 80 }}>{selectedBranch === 'primary' ? 'Tutorial?' : 'MCQ?'}</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#7c3aed', textTransform: 'uppercase', width: 90 }}>{selectedBranch === 'primary' ? 'Tutorial Total' : 'MCQ Total'}</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#7c3aed', textTransform: 'uppercase', width: 90 }}>{selectedBranch === 'primary' ? 'Tutorial Pass' : 'MCQ Pass'}</th>
-                    <th style={{ padding: '10px 8px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', width: 75 }}>Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {modalSubjects.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} style={{ padding: '30px 14px', textAlign: 'center', color: '#94a3b8', fontSize: '13px', fontWeight: '600' }}>
-                        No subjects available for this class. Add a subject above to proceed.
-                      </td>
-                    </tr>
-                  ) : (
-                    modalSubjects.map(sub => {
-                      const rule = rules[sub] || { included: true, cqTotal: 70, cqPass: 23, mcqTotal: 30, mcqPass: 10, hasMcq: true };
-                      const isIncluded = rule.included !== false;
-                      const hasMcq = rule.hasMcq !== false;
-                      const combined = Number(rule.cqTotal || 0) + (hasMcq ? Number(rule.mcqTotal || 0) : 0);
-                      const isCustom = customSubjects.includes(sub);
-                      const inputStyle = { width: '70px', padding: '5px 6px', borderRadius: '6px', border: '1px solid #cbd5e1', textAlign: 'center', fontWeight: '700', fontSize: 13 };
-
-                      return (
-                        <tr key={sub} style={{ borderBottom: '1px solid #e2e8f0', opacity: isIncluded ? 1 : 0.45, background: isIncluded ? '#fff' : '#f1f5f9' }}>
-                          {/* Include Checkbox */}
-                          <td style={{ padding: '8px 10px', textAlign: 'center' }}>
-                            <input
-                              type="checkbox"
-                              checked={isIncluded}
-                              onChange={e => handleRuleChange(sub, 'included', e.target.checked)}
-                              style={{ width: 17, height: 17, cursor: 'pointer', accentColor: '#1d4ed8' }}
-                            />
-                          </td>
-
-                          {/* Subject Name */}
-                          <td style={{ padding: '10px 14px', fontWeight: '600', color: '#1e293b' }}>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                              {sub}
-                              {isCustom && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveCustomSubject(sub)}
-                                  style={{ border: 'none', background: '#fee2e2', color: '#dc2626', borderRadius: '50%', width: 18, height: 18, fontSize: 11, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}
-                                  title="Remove Subject"
-                                >
-                                  ✕
-                                </button>
-                              )}
-                            </span>
-                          </td>
-
-                          {/* CQ Total */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <input
-                              type="number" min="1" max="500"
-                              disabled={!isIncluded}
-                              style={inputStyle}
-                              value={rule.cqTotal ?? 70}
-                              onChange={e => handleRuleChange(sub, 'cqTotal', e.target.value)}
-                              required={isIncluded}
-                            />
-                          </td>
-
-                          {/* CQ Pass */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <input
-                              type="number" min="0" max={rule.cqTotal ?? 70}
-                              disabled={!isIncluded}
-                              style={{ ...inputStyle, borderColor: isIncluded && Number(rule.cqPass) > Number(rule.cqTotal) ? '#fca5a5' : '#cbd5e1' }}
-                              value={rule.cqPass ?? 23}
-                              onChange={e => handleRuleChange(sub, 'cqPass', e.target.value)}
-                              required={isIncluded}
-                            />
-                          </td>
-
-                          {/* MCQ toggle */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: isIncluded ? 'pointer' : 'not-allowed' }}>
-                              <input
-                                type="checkbox"
-                                disabled={!isIncluded}
-                                checked={hasMcq}
-                                onChange={e => handleRuleChange(sub, 'hasMcq', e.target.checked ? '1' : '0')}
-                                style={{ width: 16, height: 16, accentColor: '#7c3aed', cursor: isIncluded ? 'pointer' : 'not-allowed' }}
-                              />
-                              <span style={{ fontSize: 11, color: hasMcq && isIncluded ? '#7c3aed' : '#94a3b8', fontWeight: 700 }}>{hasMcq ? 'ON' : 'OFF'}</span>
-                            </label>
-                          </td>
-
-                          {/* MCQ Total */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <input
-                              type="number" min="0" max="500"
-                              disabled={!isIncluded || !hasMcq}
-                              style={{ ...inputStyle, opacity: isIncluded && hasMcq ? 1 : 0.35, cursor: isIncluded && hasMcq ? 'auto' : 'not-allowed' }}
-                              value={rule.mcqTotal ?? 30}
-                              onChange={e => handleRuleChange(sub, 'mcqTotal', e.target.value)}
-                            />
-                          </td>
-
-                          {/* MCQ Pass */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <input
-                              type="number" min="0" max={rule.mcqTotal ?? 30}
-                              disabled={!isIncluded || !hasMcq}
-                              style={{ ...inputStyle, opacity: isIncluded && hasMcq ? 1 : 0.35, cursor: isIncluded && hasMcq ? 'auto' : 'not-allowed', borderColor: isIncluded && hasMcq && Number(rule.mcqPass) > Number(rule.mcqTotal) ? '#fca5a5' : '#cbd5e1' }}
-                              value={rule.mcqPass ?? 10}
-                              onChange={e => handleRuleChange(sub, 'mcqPass', e.target.value)}
-                            />
-                          </td>
-
-                          {/* Combined (read-only) */}
-                          <td style={{ padding: '8px 8px', textAlign: 'center' }}>
-                            <span style={{ fontWeight: 800, color: '#1a2e4a', fontSize: 14 }}>{combined}</span>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="tp-modal-footer" style={{ marginTop: '24px' }}>
-            <button type="button" className="tp-modal-cancel-btn" onClick={handleRequestClose} disabled={isSubmitting}>Cancel</button>
-            <button
-              type="submit"
-              className="tp-modal-submit-btn"
-              disabled={isSubmitting}
-              style={{ background: isEditMode ? '#2563eb' : '#8b5cf6', opacity: isSubmitting ? 0.7 : 1 }}
-            >
-              {isSubmitting ? 'Saving...' : (isEditMode ? 'Save Changes' : 'Create Exam Session')}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}

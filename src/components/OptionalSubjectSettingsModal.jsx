@@ -137,7 +137,6 @@ export default function OptionalSubjectSettingsModal({
         schoolId
       );
 
-      await saveOptionalConfig(nextConfig, schoolId);
       onConfigUpdated?.(nextConfig);
       showAlert(
         `Optional Subject settings saved for ${className} (Session ${sessionId}).`,
@@ -146,7 +145,8 @@ export default function OptionalSubjectSettingsModal({
       );
       onClose();
     } catch (err) {
-      showAlert(err?.message || 'Failed to save Optional Subject settings.', 'Error', 'error');
+      const codePrefix = err?.code ? `[${err.code}] ` : '';
+      showAlert(`${codePrefix}${err?.message || 'Failed to save Optional Subject settings.'}`, 'Sync Error', 'error');
     } finally {
       setSaving(false);
     }

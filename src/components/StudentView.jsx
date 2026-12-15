@@ -1,8 +1,7 @@
 import React, { useEffect, useState, useMemo, Component } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { parseStudentRoute, buildStudentPath } from '../utils/routePersistence.js';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
-import { getResultsForStudent, subscribeToResults, subscribeToTeacherPanelData } from '../api/dataSchema.js';
+import { getResultsForStudent, subscribeToStudentResults, subscribeToTeacherPanelData } from '../api/dataSchema.js';
 import { getLocalResults, saveLocalResults } from '../api/localPersistence.js';
 import { getBangladeshGradeInfo } from '../utils/bangladeshGrading.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
@@ -998,6 +997,35 @@ function DetailContent({
 /* ═════════════════════════════════════════════════════════════
    Main StudentView Component
    ═════════════════════════════════════════════════════════════ */
+const STUDENT_SECTION_ROUTES = {
+  home: '/student',
+  student_info: '/student/student-info',
+  teachers_directory: '/student/teachers',
+  exam_result: '/student/results',
+  class_routine: '/student/class-routine',
+  fee_management: '/student/fees',
+  notice: '/student/notices',
+  calendar: '/student/calendar',
+  messages: '/student/messages',
+  profile: '/student/profile',
+};
+
+function resolveStudentRouteState(pathname = '/student') {
+  const normalized = String(pathname || '/student').replace(/\/+$/, '');
+  const subPath = normalized === '/student' ? '' : normalized.replace(/^\/student\//, '');
+  if (subPath === '' || subPath === '/student') return { activeTab: 'home', activeSection: null, matched: true };
+  if (subPath === 'student-info') return { activeTab: 'home', activeSection: 'student_info', matched: true };
+  if (subPath === 'teachers') return { activeTab: 'home', activeSection: 'teachers_directory', matched: true };
+  if (subPath === 'results') return { activeTab: 'home', activeSection: 'exam_result', matched: true };
+  if (subPath === 'class-routine') return { activeTab: 'home', activeSection: 'class_routine', matched: true };
+  if (subPath === 'fees') return { activeTab: 'home', activeSection: 'fee_management', matched: true };
+  if (subPath === 'notices') return { activeTab: 'notice', activeSection: null, matched: true };
+  if (subPath === 'calendar') return { activeTab: 'calendar', activeSection: null, matched: true };
+  if (subPath === 'messages') return { activeTab: 'messages', activeSection: null, matched: true };
+  if (subPath === 'profile') return { activeTab: 'profile', activeSection: null, matched: true };
+  return { activeTab: 'home', activeSection: null, matched: false };
+}
+
 function StudentViewContent() {
   const { user, signOut } = useAuth();
   const { lang, setLanguage, t } = useLanguage();
@@ -1005,6 +1033,11 @@ function StudentViewContent() {
   const activeUser = effectiveUser || user;
   const { schoolProfile } = useSchoolProfile();
   const { students: liveStudents, teachers: liveTeachers } = useLiveSchoolData();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const routeState = useMemo(() => resolveStudentRouteState(location.pathname), [location.pathname]);
+  const activeTab = routeState.activeTab;
+  const activeSection = routeState.activeSection;
 
   // Safe Fallback School Profile Object
   const profile = schoolProfile || {
@@ -1013,12 +1046,7 @@ function StudentViewContent() {
     adminEmail: 'admin@scholasticbase.edu',
   };
 
-  const location = useLocation();
-  const navigate = useNavigate();
-  const routeStudentState = useMemo(() => parseStudentRoute(location.pathname), [location.pathname]);
   const [studentProfile, setStudentProfile] = useState(null);
-  const activeTab = routeStudentState.tab;
-  const activeSection = routeStudentState.section;
   const [menuOpen, setMenuOpen] = useState(false);
 
   const activeSchoolId = profile?.schoolId || 'PROGGA_DEFAULT';
@@ -1028,13 +1056,18 @@ function StudentViewContent() {
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
 
   useEffect(() => {
+    let active = true;
     const syncNotices = () => {
+      if (!active) return;
       const all = getNotices(activeSchoolId);
       setNotices(all.filter(n => canUserAccessNotice(n, 'student')));
     };
     syncNotices();
     const unsub = subscribeToNoticeUpdates(syncNotices, activeSchoolId);
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [activeSchoolId]);
 
   // Results state
@@ -1084,9 +1117,10 @@ function StudentViewContent() {
 
   // Live sync school classes, students & teachers from Firestore to keep StudentView current across devices
   useEffect(() => {
+    let active = true;
     const unsub = subscribeToTeacherPanelData(
       (docSnap) => {
-        if (!docSnap || !docSnap.exists()) return;
+        if (!active || !docSnap || !docSnap.exists()) return;
         const remoteData = docSnap.data();
         if (Array.isArray(remoteData?.classes)) {
           writeStorage('teacherPanelClasses', remoteData.classes, activeSchoolId);
@@ -1110,9 +1144,20 @@ function StudentViewContent() {
       activeSchoolId
     );
     return () => {
+      active = false;
       if (typeof unsub === 'function') unsub();
     };
   }, [activeSchoolId]);
+
+  // Reset results immediately when student user switches (e.g. impersonation)
+  useEffect(() => {
+    try {
+      const cached = getLocalResults();
+      setResults((activeUser?.userId && cached[activeUser.userId]) ? cached[activeUser.userId] : []);
+    } catch {
+      setResults([]);
+    }
+  }, [activeUser?.userId, activeSchoolId]);
 
   // Fetch and subscribe to live results when section === 'exam_result'
   useEffect(() => {
@@ -1138,13 +1183,14 @@ function StudentViewContent() {
       };
       fetchResults();
 
-      const unsubResults = subscribeToResults(
+      const unsubResults = subscribeToStudentResults(
+        activeUser.userId,
         (snapshot) => {
           if (!active || !snapshot?.docs) return;
-          const uid = String(activeUser.userId).trim();
+          const uid = String(activeUser.userId).trim().toLowerCase();
           const marks = snapshot.docs
             .map((d) => d.data())
-            .filter((r) => String(r?.studentId || '').trim() === uid);
+            .filter((r) => String(r?.studentId || '').trim().toLowerCase() === uid);
           setResults(marks);
           const stored = getLocalResults() || {};
           saveLocalResults({ ...stored, [activeUser.userId]: marks });
@@ -1162,38 +1208,29 @@ function StudentViewContent() {
 
   const isHome = activeTab === 'home';
 
-  const navigateToStudentRoute = (nextTab, nextSection) => {
-    const nextPath = buildStudentPath(nextTab, nextSection);
-    if (location.pathname !== nextPath || location.search) {
-      navigate(nextPath);
-    }
-  };
-
   const handleTabChange = (tab) => {
-    navigateToStudentRoute(tab, null);
     setMenuOpen(false);
+    navigate(STUDENT_SECTION_ROUTES[tab] || '/student');
   };
 
   const handleCardClick = (id) => {
-    navigateToStudentRoute('home', id);
+    setMenuOpen(false);
+    navigate(STUDENT_SECTION_ROUTES[id] || '/student');
   };
 
   const handleSidebarClick = (id) => {
-    const isMenu = menuItems.some((m) => m.id === id);
-    if (id === 'home') {
-      navigateToStudentRoute('home', null);
-    } else if (isMenu) {
-      navigateToStudentRoute('home', id);
-    } else {
-      handleTabChange(id);
-    }
     setMenuOpen(false);
+    navigate(STUDENT_SECTION_ROUTES[id] || '/student');
   };
 
   const activeSidebarId = activeSection ?? (activeTab !== 'home' ? activeTab : 'home');
   const sectionMeta = menuItems.find((m) => m.id === activeSection);
 
   const displayUser = studentProfile || activeUser || {};
+
+  if (!routeState.matched) {
+    return <Navigate to="/student" replace />;
+  }
 
   return (
     <div className="tp-shell">
@@ -1353,7 +1390,7 @@ function StudentViewContent() {
               userId={activeUser?.userId || 'student'}
               activeSchoolId={activeSchoolId}
               onSelectNotice={(noticeId) => {
-                handleTabChange('notice');
+                navigate('/student/notices');
                 setHighlightedNoticeId(noticeId);
                 setTimeout(() => {
                   const el = document.getElementById(`notice-${noticeId}`);
@@ -1371,7 +1408,7 @@ function StudentViewContent() {
               <div className="tp-section-header">
                 <button
                   className="tp-back-btn"
-                  onClick={() => navigateToStudentRoute('home', null)}
+                  onClick={() => navigate('/student')}
                   title="Back to Overview"
                   aria-label="Back to Overview"
                 >
@@ -1379,7 +1416,7 @@ function StudentViewContent() {
                 </button>
                 <div className="tp-section-header-info">
                   <div className="tp-breadcrumbs" aria-label="Breadcrumb">
-                    <button type="button" className="tp-crumb-link" onClick={() => navigateToStudentRoute('home', null)}>Home</button>
+                    <button type="button" className="tp-crumb-link" onClick={() => navigate('/student')}>Home</button>
                     <span className="tp-crumb-separator">/</span>
                     <span className="tp-crumb-current">{sectionMeta?.title || 'Student Info'}</span>
                   </div>
@@ -1397,7 +1434,7 @@ function StudentViewContent() {
                   liveStudents={liveStudents}
                   studentProfile={studentProfile}
                   onNavigateSection={(secId) => {
-                    handleCardClick(secId);
+                    navigate(STUDENT_SECTION_ROUTES[secId] || '/student');
                   }}
                 />
               </SectionErrorBoundary>

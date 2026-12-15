@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
-import { parsePrincipalRoute, buildPrincipalPath } from '../utils/routePersistence.js';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { SCHOOL_BRANCHES, filterClassesByBranch, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
@@ -300,6 +299,27 @@ function Breadcrumb({ items }) {
 /* ═════════════════════════════════════════════════════════════
    Main PrincipalDashboard Component
    ═════════════════════════════════════════════════════════════ */
+const PRINCIPAL_SECTION_ROUTES = {
+  directories: '/principal/directories',
+  result_entry: '/principal/result-entry',
+  transcripts: '/principal/results',
+  notices: '/principal/notices',
+  fee_approvals: '/principal/fee-approvals',
+  user_management: '/principal/user-management',
+};
+
+function resolvePrincipalRouteState(pathname = '/principal') {
+  const normalized = String(pathname || '/principal').replace(/\/+$/, '');
+  const subPath = normalized === '/principal' ? '' : normalized.replace(/^\/principal\//, '');
+  if (subPath === '' || subPath === '/principal' || subPath === 'directories') return { activeSection: 'directories', matched: true };
+  if (subPath === 'result-entry') return { activeSection: 'result_entry', matched: true };
+  if (subPath === 'results' || subPath.startsWith('results/')) return { activeSection: 'transcripts', matched: true };
+  if (subPath === 'notices') return { activeSection: 'notices', matched: true };
+  if (subPath === 'fee-approvals') return { activeSection: 'fee_approvals', matched: true };
+  if (subPath === 'user-management') return { activeSection: 'user_management', matched: true };
+  return { activeSection: 'directories', matched: false };
+}
+
 export default function PrincipalDashboard() {
   const { user, signOut, createUser, deleteUser } = useAuth();
   const viewerUid = String(user?.userId || '').trim().toLowerCase();
@@ -308,32 +328,34 @@ export default function PrincipalDashboard() {
   const { schoolProfile: rawSchoolProfile } = useSchoolProfile();
   const schoolProfile = rawSchoolProfile || { schoolName: 'ScholasticBase', logo: '', adminEmail: 'admin@scholasticbase.edu' };
 
-  const location = useLocation();
   const navigate = useNavigate();
-  const activeSection = useMemo(() => parsePrincipalRoute(location.pathname), [location.pathname]);
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const routeState = useMemo(() => resolvePrincipalRouteState(location.pathname), [location.pathname]);
+  const activeSection = routeState.activeSection;
+
+  // Redirect legacy ?section=...&examId=... bookmarks once to canonical routes
+  useEffect(() => {
+    const normalized = String(location.pathname || '').replace(/\/+$/, '');
+    if (normalized !== '/principal') return;
+    const legacySection = searchParams.get('section');
+    if (!legacySection) return;
+    const legacyExamId = searchParams.get('examId');
+    if (legacySection === 'transcripts' && legacyExamId) {
+      navigate(`/principal/results/${encodeURIComponent(legacyExamId)}`, { replace: true });
+      return;
+    }
+    const target = PRINCIPAL_SECTION_ROUTES[legacySection] || '/principal/directories';
+    navigate(target, { replace: true });
+  }, [location.pathname, searchParams, navigate]);
+
   const [menuOpen, setMenuOpen] = useState(false);
-  const [selectedBranchKey, setSelectedBranchKey] = useState(() => {
-    const p = new URLSearchParams(location.search);
-    return p.get('branch') || null;
-  });
+  const [selectedBranchKey, setSelectedBranchKey] = useState(null);
   const [selectedClassIdx, setSelectedClassIdx] = useState(null);
 
-  // Real-time observers (initialized from local cache immediately to prevent empty flash)
-  const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || 'PROGGA_DEFAULT';
-  const [classes, setClasses] = useState(() => {
-    const cached = readStorage('teacherPanelClasses', null, activeSchoolId);
-    return Array.isArray(cached) ? cached : [];
-  });
-  const [teachers, setTeachers] = useState(() => {
-    const cached = readStorage('teacherPanelTeachers', null, activeSchoolId);
-    return Array.isArray(cached) ? cached : [];
-  });
-  const [hasLoadedClasses, setHasLoadedClasses] = useState(() => {
-    const cached = readStorage('teacherPanelClasses', null, activeSchoolId);
-    return Array.isArray(cached) && cached.length > 0;
-  });
-  const [classesLoadError, setClassesLoadError] = useState(null);
-  const [syncNonce, setSyncNonce] = useState(0);
+  // Real-time observers
+  const [classes, setClasses] = useState([]);
+  const [teachers, setTeachers] = useState([]);
 
   // User Management
   const [accountForm, setAccountForm] = useState({ userId: '', name: '', password: '', role: 'student', classTeacherKey: '', classTeacherClassIdxList: [] });
@@ -431,22 +453,31 @@ export default function PrincipalDashboard() {
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(new Set());
 
+  const activeSchoolId = schoolProfile?.schoolId || schoolProfile?.schoolCode || schoolProfile?.eiinNumber || 'PROGGA_DEFAULT';
   const [notices, setNotices] = useState(() => getNotices(activeSchoolId));
   const [highlightedNoticeId, setHighlightedNoticeId] = useState(null);
   const [showAddNotice, setShowAddNotice] = useState(false);
 
   useEffect(() => {
+    setSelectedBranchKey(null);
+    setSelectedClassIdx(null);
+  }, [activeSchoolId]);
+
+  useEffect(() => {
+    let active = true;
     setNotices(getNotices(activeSchoolId));
     const unsub = subscribeToNoticeUpdates((updatedNotices) => {
-      setNotices(updatedNotices);
+      if (active) setNotices(updatedNotices);
     }, activeSchoolId);
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [activeSchoolId]);
 
   // Dynamic Class Synchronization
   useEffect(() => {
     let active = true;
-    setClassesLoadError(null);
 
     const cachedClasses = readStorage('teacherPanelClasses', null, activeSchoolId);
     const cachedTeachers = readStorage('teacherPanelTeachers', null, activeSchoolId);
@@ -455,7 +486,6 @@ export default function PrincipalDashboard() {
 
     const unsubscribe = subscribeToTeacherPanelData((docSnap) => {
       if (!active) return;
-      setClassesLoadError(null);
       if (docSnap && docSnap.exists()) {
         const remoteData = docSnap.data();
         if (Array.isArray(remoteData.classes)) {
@@ -467,16 +497,8 @@ export default function PrincipalDashboard() {
           writeStorage('teacherPanelTeachers', remoteData.teachers, activeSchoolId);
         }
       }
-      setHasLoadedClasses(true);
     }, (err) => {
       console.warn('PrincipalDashboard Firestore listener failed:', err);
-      const code = String(err?.code || '').toLowerCase();
-      const msg = String(err?.message || '').toLowerCase();
-      setClassesLoadError({
-        isPermissionError: code.includes('permission-denied') || code.includes('unauthenticated') || msg.includes('permission'),
-        message: err?.message || 'Unable to connect to Firebase Firestore.',
-      });
-      setHasLoadedClasses(true);
       try {
         const raw = readStorage('teacherPanelClasses', null, activeSchoolId);
         const rawTeachers = readStorage('teacherPanelTeachers', null, activeSchoolId);
@@ -489,7 +511,7 @@ export default function PrincipalDashboard() {
       active = false;
       unsubscribe();
     };
-  }, [activeSchoolId, syncNonce]);
+  }, [activeSchoolId]);
 
   const loadAccounts = () => {
     try {
@@ -725,16 +747,15 @@ export default function PrincipalDashboard() {
   }, {});
 
   const handleSectionChange = (section) => {
-    const targetPath = buildPrincipalPath(section);
-    if (location.pathname !== targetPath || location.search) {
-      navigate(targetPath);
+    if (section === 'directories' && activeSection === 'directories') {
+      setSelectedBranchKey(null);
+      setSelectedClassIdx(null);
     }
-    setSelectedBranchKey(null);
-    setSelectedClassIdx(null);
     setMenuOpen(false);
     setDeleteMode(false);
     setSelectedIds(new Set());
     setShowAddNotice(false);
+    navigate(PRINCIPAL_SECTION_ROUTES[section] || '/principal/directories');
   };
 
   const branchClasses = selectedBranchKey ? branchMetrics[selectedBranchKey]?.classes || [] : [];
@@ -754,13 +775,21 @@ export default function PrincipalDashboard() {
   const [pendingTxCount, setPendingTxCount] = useState(0);
 
   useEffect(() => {
+    let active = true;
     const updateCount = () => {
-      setPendingTxCount(getPendingTransactions().length);
+      if (active) setPendingTxCount(getPendingTransactions().length);
     };
     updateCount();
     const unsub = subscribeToFeeUpdatesUtils(updateCount);
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
+
+  if (!routeState.matched) {
+    return <Navigate to="/principal/directories" replace />;
+  }
 
   const navItems = [
     { id: 'directories', label: 'Student Directories', Icon: DirectoryIcon },
@@ -1037,9 +1066,6 @@ export default function PrincipalDashboard() {
               currentTeacherProfile={null}
               currentTeacherAssignments={[]}
               readOnly={false}
-              isLoadingClasses={!hasLoadedClasses}
-              classLoadError={classesLoadError}
-              onRetryLoad={() => setSyncNonce((n) => n + 1)}
             />
           </div>
         )}
@@ -1053,11 +1079,30 @@ export default function PrincipalDashboard() {
                 <p>Browse and manage exam result archives across all three institutional branches.</p>
               </div>
             </div>
-            <ExamResultView
-              classes={classes}
-              defaultToEntry={false}
-              readOnly={false}
-            />
+            <Routes>
+              <Route
+                path="results"
+                element={
+                  <ExamResultView
+                    basePath="/principal/results"
+                    classes={classes}
+                    defaultToEntry={false}
+                    readOnly={false}
+                  />
+                }
+              />
+              <Route
+                path="results/:examId"
+                element={
+                  <ExamResultView
+                    basePath="/principal/results"
+                    classes={classes}
+                    defaultToEntry={false}
+                    readOnly={false}
+                  />
+                }
+              />
+            </Routes>
           </div>
         )}
 
