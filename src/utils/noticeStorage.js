@@ -163,47 +163,83 @@ export function deleteNotices(idsToDelete, schoolId = 'SCHOLASTICBASE_DEFAULT') 
   return updatedNotices;
 }
 
+const sharedNoticeChannels = new Map();
+
 /**
- * Subscribe to notice updates across components, tabs, and Firestore live snapshots
+ * Subscribe to notice updates across components, tabs, and Firestore live snapshots.
+ * Reference-counted per schoolId so NotificationBell and dashboard panels share one listener.
  */
 export function subscribeToNoticeUpdates(callback, schoolId = 'SCHOLASTICBASE_DEFAULT') {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof window === 'undefined' || typeof callback !== 'function') return () => {};
+  const channelKey = String(schoolId || 'SCHOLASTICBASE_DEFAULT').trim() || 'SCHOLASTICBASE_DEFAULT';
 
-  // 1. Same-tab and cross-tab local updates
-  const handleCustomEvent = (event) => {
-    if (!event.detail || !event.detail.schoolId || event.detail.schoolId === schoolId || schoolId === 'SCHOLASTICBASE_DEFAULT' || schoolId === 'PROGGA_DEFAULT') {
-      callback(getNotices(schoolId));
-    }
-  };
+  let channel = sharedNoticeChannels.get(channelKey);
+  if (!channel) {
+    const callbacks = new Set();
+    const notifyAll = (noticesPayload = null) => {
+      const next = Array.isArray(noticesPayload) ? noticesPayload : getNotices(schoolId);
+      callbacks.forEach((cb) => {
+        try {
+          cb(next);
+        } catch (err) {
+          console.warn('[Notice subscriber error]:', err);
+        }
+      });
+    };
 
-  const handleStorageEvent = (event) => {
-    if (event.key === NOTICE_STORAGE_KEY || (event.key && event.key.startsWith(NOTICE_STORAGE_KEY))) {
-      callback(getNotices(schoolId));
-    }
-  };
-
-  window.addEventListener(NOTICE_EVENT_NAME, handleCustomEvent);
-  window.addEventListener('storage', handleStorageEvent);
-
-  // 2. Real-time Firestore onSnapshot listener for live multi-device sync & data validation
-  let unsubFirestore = () => {};
-  try {
-    unsubFirestore = subscribeToNoticesFromFirestore((remoteNotices) => {
-      if (Array.isArray(remoteNotices)) {
-        const dataStr = JSON.stringify(remoteNotices);
-        window.localStorage.setItem(NOTICE_STORAGE_KEY, dataStr);
-        callback(remoteNotices);
+    const handleCustomEvent = (event) => {
+      if (!event.detail || !event.detail.schoolId || event.detail.schoolId === schoolId || schoolId === 'SCHOLASTICBASE_DEFAULT' || schoolId === 'PROGGA_DEFAULT') {
+        notifyAll(null);
       }
-    }, schoolId);
-  } catch (e) {
-    console.warn('[Notice onSnapshot init warning]:', e);
+    };
+
+    const handleStorageEvent = (event) => {
+      if (event.key === NOTICE_STORAGE_KEY || (event.key && event.key.startsWith(NOTICE_STORAGE_KEY))) {
+        notifyAll(null);
+      }
+    };
+
+    window.addEventListener(NOTICE_EVENT_NAME, handleCustomEvent);
+    window.addEventListener('storage', handleStorageEvent);
+
+    let unsubFirestore = () => {};
+    try {
+      unsubFirestore = subscribeToNoticesFromFirestore((remoteNotices) => {
+        if (Array.isArray(remoteNotices)) {
+          try {
+            window.localStorage.setItem(NOTICE_STORAGE_KEY, JSON.stringify(remoteNotices));
+          } catch {}
+          notifyAll(remoteNotices);
+        }
+      }, schoolId);
+    } catch (e) {
+      console.warn('[Notice onSnapshot init warning]:', e);
+    }
+
+    channel = {
+      callbacks,
+      teardown: () => {
+        window.removeEventListener(NOTICE_EVENT_NAME, handleCustomEvent);
+        window.removeEventListener('storage', handleStorageEvent);
+        if (typeof unsubFirestore === 'function') {
+          unsubFirestore();
+        }
+      },
+    };
+    sharedNoticeChannels.set(channelKey, channel);
   }
 
+  channel.callbacks.add(callback);
+
   return () => {
-    window.removeEventListener(NOTICE_EVENT_NAME, handleCustomEvent);
-    window.removeEventListener('storage', handleStorageEvent);
-    if (typeof unsubFirestore === 'function') {
-      unsubFirestore();
+    const entry = sharedNoticeChannels.get(channelKey);
+    if (!entry) return;
+    entry.callbacks.delete(callback);
+    if (entry.callbacks.size === 0) {
+      try {
+        entry.teardown();
+      } catch {}
+      sharedNoticeChannels.delete(channelKey);
     }
   };
 }

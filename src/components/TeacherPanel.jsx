@@ -1,13 +1,14 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { resolveGroupInfo, resolveClassId } from '../utils/examScope.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useLanguage } from '../context/LanguageContext.jsx';
 import schoolSilhouette from '../school_silhouette.webp';
-import ExamResultView from './ExamResultView.jsx';
-import ResultEntry from './ResultEntry.jsx';
 import SchoolRoutineManager, { TeacherRoutineReadOnly } from './RoutineView.jsx';
+import { PortalSkeleton } from './SkeletonLoader.jsx';
+const ExamResultView = lazy(() => import('./ExamResultView.jsx'));
+const ResultEntry = lazy(() => import('./ResultEntry.jsx'));
 import { getTeacherPanelData, saveTeacherPanelData, subscribeToTeacherPanelData, saveClassRecord, purgeResultsForStudents, saveStudentProfile } from '../api/dataSchema.js';
 import { extractFirebaseErrorDetails } from '../api/firebaseDb.js';
 import { loadGroupSubjectsFromFirestore, saveGroupSubjectsToFirestore, subscribeToGroupSubjects, extractActiveSubjectsFromGroupDoc } from '../api/groupSubjects.js';
@@ -1266,6 +1267,7 @@ function StudentRoster({
   const [activeMenuId, setActiveMenuId] = useState(null);
   const [editingStudent, setEditingStudent] = useState(null);
   const [editDraft, setEditDraft] = useState({ name: '', roll: '' });
+  const [rosterLimit, setRosterLimit] = useState(60);
 
   const classColor = CLASS_COLORS[(classData.classNum - 1) % CLASS_COLORS.length];
   const canManage = Boolean(canModifyClass);
@@ -1790,8 +1792,9 @@ function StudentRoster({
             )}
           </div>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 14 }}>
-            {students.map((student, index) => {
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 14 }}>
+            {students.slice(0, rosterLimit).map((student, index) => {
               const isMenuOpen = activeMenuId === String(student.id);
               const isSelected = selectedIds.has(student.id);
 
@@ -1836,7 +1839,7 @@ function StudentRoster({
 
                   {/* Profile Avatar */}
                   {student.profilePic ? (
-                    <img src={student.profilePic} alt={student.name} style={{ width: 44, height: 44, borderRadius: 12, objectFit: 'cover', border: '1.5px solid #e2e8f0', flexShrink: 0 }} />
+                    <img src={student.profilePic} alt={student.name} loading="lazy" decoding="async" style={{ width: 44, height: 44, borderRadius: 12, objectFit: 'cover', border: '1.5px solid #e2e8f0', flexShrink: 0 }} />
                   ) : (
                     <div style={{ width: 44, height: 44, borderRadius: 12, background: `linear-gradient(135deg, ${classColor || '#4f46e5'} 0%, #3b82f6 100%)`, color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, fontWeight: 800, flexShrink: 0, boxShadow: '0 4px 6px -1px rgba(0,0,0,0.1)' }}>
                       {(student.name || 'S').charAt(0).toUpperCase()}
@@ -1891,7 +1894,19 @@ function StudentRoster({
                 </div>
               );
             })}
-          </div>
+            </div>
+            {students.length > rosterLimit && (
+              <div style={{ textAlign: 'center', marginTop: 16 }}>
+                <button
+                  type="button"
+                  onClick={() => setRosterLimit((prev) => prev + 60)}
+                  style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '8px 18px', borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: 'pointer' }}
+                >
+                  Show More Students ({students.length - rosterLimit} remaining)
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
 
@@ -3316,36 +3331,40 @@ function DetailContent({
 
   if (section === 'exam') return (
     <SectionErrorBoundary sectionName="Exam Results">
-      <Routes>
-        <Route
-          path="results"
-          element={
-            <ExamResultView
-              basePath="/teacher/results"
-              classes={visibleClassEntries}
-              currentTeacherAssignments={isTeacherRole ? teacherAssignments : []}
-              readOnly={isReadOnly}
-            />
-          }
-        />
-        <Route
-          path="results/:examId"
-          element={
-            <ExamResultView
-              basePath="/teacher/results"
-              classes={visibleClassEntries}
-              currentTeacherAssignments={isTeacherRole ? teacherAssignments : []}
-              readOnly={isReadOnly}
-            />
-          }
-        />
-      </Routes>
+      <Suspense fallback={<PortalSkeleton message="Loading results..." />}>
+        <Routes>
+          <Route
+            path="results"
+            element={
+              <ExamResultView
+                basePath="/teacher/results"
+                classes={visibleClassEntries}
+                currentTeacherAssignments={isTeacherRole ? teacherAssignments : []}
+                readOnly={isReadOnly}
+              />
+            }
+          />
+          <Route
+            path="results/:examId"
+            element={
+              <ExamResultView
+                basePath="/teacher/results"
+                classes={visibleClassEntries}
+                currentTeacherAssignments={isTeacherRole ? teacherAssignments : []}
+                readOnly={isReadOnly}
+              />
+            }
+          />
+        </Routes>
+      </Suspense>
     </SectionErrorBoundary>
   );
 
   if (section === 'result-entry') return (
     <SectionErrorBoundary sectionName="Result Entry">
-      <ResultEntry classes={visibleClassEntries} currentTeacherProfile={currentTeacherProfile} currentTeacherAssignments={teacherAssignments} readOnly={isReadOnly} />
+      <Suspense fallback={<PortalSkeleton message="Loading result entry..." />}>
+        <ResultEntry classes={visibleClassEntries} currentTeacherProfile={currentTeacherProfile} currentTeacherAssignments={teacherAssignments} readOnly={isReadOnly} />
+      </Suspense>
     </SectionErrorBoundary>
   );
 

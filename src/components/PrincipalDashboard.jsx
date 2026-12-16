@@ -1,12 +1,13 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSchoolProfile } from '../context/SchoolProfileContext.jsx';
 import { useRealtimeSyncContext } from '../context/RealtimeSyncContext.jsx';
 import { SCHOOL_BRANCHES, filterClassesByBranch, sortClasses, getActiveBranchKeys } from '../utils/schoolResolver.js';
-import ResultEntry from './ResultEntry.jsx';
-import ExamResultView from './ExamResultView.jsx';
 import PrincipalFeeApprovals from './PrincipalFeeApprovals.jsx';
+import { PortalSkeleton } from './SkeletonLoader.jsx';
+const ResultEntry = lazy(() => import('./ResultEntry.jsx'));
+const ExamResultView = lazy(() => import('./ExamResultView.jsx'));
 import { getPendingTransactions, subscribeToFeeUpdates as subscribeToFeeUpdatesUtils } from '../utils/feeResolver.js';
 import { subscribeToTeacherPanelData, getUserAccountFresh } from '../api/dataSchema.js';
 import { getNotices, addNotice, deleteNotices as deleteNoticesStorage, subscribeToNoticeUpdates, normalizeRoles } from '../utils/noticeStorage.js';
@@ -1061,12 +1062,14 @@ export default function PrincipalDashboard() {
                 <p>Enter and manage academic results across all branches. Full read/write access enabled.</p>
               </div>
             </div>
-            <ResultEntry
-              classes={classes}
-              currentTeacherProfile={null}
-              currentTeacherAssignments={[]}
-              readOnly={false}
-            />
+            <Suspense fallback={<PortalSkeleton message="Loading result entry..." />}>
+              <ResultEntry
+                classes={classes}
+                currentTeacherProfile={null}
+                currentTeacherAssignments={[]}
+                readOnly={false}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -1079,30 +1082,32 @@ export default function PrincipalDashboard() {
                 <p>Browse and manage exam result archives across all three institutional branches.</p>
               </div>
             </div>
-            <Routes>
-              <Route
-                path="results"
-                element={
-                  <ExamResultView
-                    basePath="/principal/results"
-                    classes={classes}
-                    defaultToEntry={false}
-                    readOnly={false}
-                  />
-                }
-              />
-              <Route
-                path="results/:examId"
-                element={
-                  <ExamResultView
-                    basePath="/principal/results"
-                    classes={classes}
-                    defaultToEntry={false}
-                    readOnly={false}
-                  />
-                }
-              />
-            </Routes>
+            <Suspense fallback={<PortalSkeleton message="Loading results..." />}>
+              <Routes>
+                <Route
+                  path="results"
+                  element={
+                    <ExamResultView
+                      basePath="/principal/results"
+                      classes={classes}
+                      defaultToEntry={false}
+                      readOnly={false}
+                    />
+                  }
+                />
+                <Route
+                  path="results/:examId"
+                  element={
+                    <ExamResultView
+                      basePath="/principal/results"
+                      classes={classes}
+                      defaultToEntry={false}
+                      readOnly={false}
+                    />
+                  }
+                />
+              </Routes>
+            </Suspense>
           </div>
         )}
 

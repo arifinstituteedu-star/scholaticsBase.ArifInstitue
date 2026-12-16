@@ -223,18 +223,105 @@ export const isStudentActive = (student) => {
   return !['inactive', 'deleted', 'archived', 'disabled', 'suspended', 'tc', 'left', 'withdrawn'].includes(status);
 };
 
+export const extractDocumentId = (value) => {
+  if (value == null) return '';
+  if (typeof value === 'string' || typeof value === 'number') {
+    return String(value).trim();
+  }
+  if (typeof value === 'object') {
+    if (value.examId) return String(value.examId).trim();
+    if (value.id) return String(value.id).trim();
+    if (value.key) return String(value.key).trim();
+    if (typeof value.path === 'string' && value.path.trim()) {
+      const parts = value.path.trim().split('/').filter(Boolean);
+      return parts[parts.length - 1] || '';
+    }
+  }
+  return '';
+};
+
+export const extractResultExamId = (result) => {
+  if (!result || typeof result !== 'object') return 'current';
+  const candidates = [
+    result.examId,
+    result.examinationId,
+    result.exam_id,
+    result.examRef,
+    result.exam,
+    result.term,
+  ];
+  for (const cand of candidates) {
+    const extracted = extractDocumentId(cand);
+    if (extracted) return extracted;
+  }
+  if (result.examName) return String(result.examName).trim();
+  return 'current';
+};
+
+export const doesExamIdMatch = (resultOrId, examOrScope) => {
+  const rawResId = typeof resultOrId === 'object' && resultOrId !== null
+    ? extractResultExamId(resultOrId)
+    : extractDocumentId(resultOrId);
+  const resId = String(rawResId || 'current').trim();
+  const resLower = resId.toLowerCase();
+  const resSlug = cleanSlug(resId, '');
+
+  const targetIds = new Set();
+  const addTarget = (val) => {
+    const id = extractDocumentId(val);
+    if (id) targetIds.add(id);
+  };
+
+  if (typeof examOrScope === 'object' && examOrScope !== null) {
+    addTarget(examOrScope.examId);
+    addTarget(examOrScope.id);
+    addTarget(examOrScope.key);
+    if (Array.isArray(examOrScope.altExamIds)) {
+      examOrScope.altExamIds.forEach(addTarget);
+    }
+  } else {
+    addTarget(examOrScope);
+  }
+
+  if (targetIds.size === 0) targetIds.add('current');
+
+  for (const tid of targetIds) {
+    const tLower = tid.toLowerCase();
+    if (resLower === tLower) return true;
+    const tSlug = cleanSlug(tid, '');
+    if (resSlug && tSlug && resSlug === tSlug) return true;
+  }
+
+  // Legacy fallback: old results sometimes stored exam title/name as examId or term
+  // when the exam doc ID was auto-generated or slugified; only match when result
+  // matches the exam's explicit name/title directly (exact or slug).
+  if (typeof examOrScope === 'object' && examOrScope !== null) {
+    const nameCandidates = [examOrScope.examName, examOrScope.name, examOrScope.title]
+      .map((n) => String(n || '').trim())
+      .filter(Boolean);
+    for (const nm of nameCandidates) {
+      if (resLower === nm.toLowerCase()) return true;
+      if (resSlug && resSlug === cleanSlug(nm, '')) return true;
+    }
+  }
+
+  return false;
+};
+
 export const buildExamParticipantDocId = (examId, studentId) => (
   `${cleanSlug(examId, 'exam')}__${cleanSlug(studentId, 'student')}`
 );
 
 export const matchesSchoolId = (recordSchoolId, activeSchoolId) => {
-  if (!activeSchoolId || activeSchoolId === 'PROGGA_DEFAULT' || activeSchoolId === 'SCHOLASTICBASE_DEFAULT') {
+  const rec = String(recordSchoolId || '').trim();
+  const act = String(activeSchoolId || '').trim();
+  if (!act || act === 'PROGGA_DEFAULT' || act === 'SCHOLASTICBASE_DEFAULT') {
     return true;
   }
-  if (!recordSchoolId || recordSchoolId === 'PROGGA_DEFAULT' || recordSchoolId === 'SCHOLASTICBASE_DEFAULT') {
+  if (!rec || rec === 'PROGGA_DEFAULT' || rec === 'SCHOLASTICBASE_DEFAULT') {
     return true;
   }
-  return String(recordSchoolId).trim() === String(activeSchoolId).trim();
+  return rec.toLowerCase() === act.toLowerCase();
 };
 
 /**
@@ -260,8 +347,14 @@ export const resolveExamScope = (exam, classes = []) => {
     };
   }
 
-  const examId = String(exam.examId || exam.id || exam.key || '').trim();
+  const examId = String(extractDocumentId(exam.examId) || extractDocumentId(exam.id) || extractDocumentId(exam.key) || '').trim();
   const examName = String(exam.examName || exam.name || exam.title || 'Examination').trim();
+  const altExamIds = [...new Set([
+    extractDocumentId(exam.examId),
+    extractDocumentId(exam.id),
+    extractDocumentId(exam.key),
+  ].filter(Boolean))];
+  const participantsInitialized = Boolean(exam.participantsInitialized);
   const classObj = resolveClassRecord(classes, exam.classId || exam.targetClass);
   const className = String(exam.targetClass || classObj?.className || '').trim();
   const classId = String(exam.classId || resolveClassId(classObj || className, classes)).trim();
@@ -280,6 +373,8 @@ export const resolveExamScope = (exam, classes = []) => {
       configErrorMessage: null,
       examId,
       examName,
+      altExamIds,
+      participantsInitialized,
       branchId,
       classId,
       className,
@@ -303,6 +398,8 @@ export const resolveExamScope = (exam, classes = []) => {
         configErrorMessage: `Configuration error: "${examName}" is marked as a Group-specific exam but has no groupId.`,
         examId,
         examName,
+        altExamIds,
+        participantsInitialized,
         branchId,
         classId,
         className,
@@ -322,6 +419,8 @@ export const resolveExamScope = (exam, classes = []) => {
         configErrorMessage: `Configuration error: "${examName}" has an invalid or missing Group assignment.`,
         examId,
         examName,
+        altExamIds,
+        participantsInitialized,
         branchId,
         classId,
         className,
@@ -340,6 +439,8 @@ export const resolveExamScope = (exam, classes = []) => {
         configErrorMessage: `Configuration error: Group "${groupInfo.groupName}" (${groupInfo.groupId}) does not match any active group in ${className}.`,
         examId,
         examName,
+        altExamIds,
+        participantsInitialized,
         branchId,
         classId,
         className,
@@ -357,6 +458,8 @@ export const resolveExamScope = (exam, classes = []) => {
       configErrorMessage: null,
       examId,
       examName,
+      altExamIds,
+      participantsInitialized,
       branchId,
       classId,
       className,
@@ -380,6 +483,8 @@ export const resolveExamScope = (exam, classes = []) => {
       configErrorMessage: null,
       examId,
       examName,
+      altExamIds,
+      participantsInitialized,
       branchId,
       classId,
       className,
@@ -401,6 +506,8 @@ export const resolveExamScope = (exam, classes = []) => {
         configErrorMessage: null,
         examId,
         examName,
+        altExamIds,
+        participantsInitialized,
         branchId,
         classId,
         className,
@@ -423,6 +530,8 @@ export const resolveExamScope = (exam, classes = []) => {
         configErrorMessage: null,
         examId,
         examName,
+        altExamIds,
+        participantsInitialized,
         branchId,
         classId,
         className,
@@ -440,6 +549,8 @@ export const resolveExamScope = (exam, classes = []) => {
       configErrorMessage: null,
       examId,
       examName,
+      altExamIds,
+      participantsInitialized,
       branchId,
       classId,
       className,
@@ -459,6 +570,8 @@ export const resolveExamScope = (exam, classes = []) => {
     configErrorMessage: `Legacy exam "${examName}" for ${className || 'this class'} has no assigned Group scope. Existing historical results are preserved; please assign its intended Group or mark as Class-wide.`,
     examId,
     examName,
+    altExamIds,
+    participantsInitialized,
     branchId,
     classId,
     className,
@@ -652,21 +765,28 @@ export const buildExamDocument = ({
 /**
  * Checks whether a result entry belongs to the active exam & participant scope.
  */
-export const doesResultMatchExamScope = (result, scope, participantIdsSet = null, schoolId = '') => {
+export const doesResultMatchExamScope = (
+  result,
+  scope,
+  participantIdsSet = null,
+  schoolId = '',
+  participantMatchInfo = null
+) => {
   if (!result || !scope) return false;
   if (!matchesSchoolId(result.schoolId, schoolId)) return false;
 
-  const rExamId = String(result.examId || result.term || 'current').trim().toLowerCase();
-  if (rExamId !== String(scope.examId || 'current').trim().toLowerCase()) return false;
+  if (!doesExamIdMatch(result, scope)) return false;
 
   if (result.branchId && normalizeBranchId(result.branchId) !== scope.branchId) return false;
 
-  if (result.classId && scope.classId && cleanSlug(result.classId, '') !== cleanSlug(scope.classId, '')) {
-    return false;
-  }
-  const rClass = String(result.class || result.targetClass || '').trim();
+  const rClass = String(result.class || result.className || result.targetClass || '').trim();
   if (rClass && scope.className && !isSameClass(rClass, scope.className)) {
     return false;
+  }
+  if (!rClass && result.classId && scope.classId && cleanSlug(result.classId, '') !== cleanSlug(scope.classId, '')) {
+    if (!isSameClass(result.classId, scope.className)) {
+      return false;
+    }
   }
 
   // For ambiguous legacy exams, keep existing results for that examId + class
@@ -676,32 +796,59 @@ export const doesResultMatchExamScope = (result, scope, participantIdsSet = null
 
   if (!scope.isValid) return false;
 
+  const rGroupId = String(result.groupId || '').trim().toLowerCase();
+  const rGroupLabel = extractGroupLabel(result.group || result.section);
+  const rGroupLower = rGroupLabel.toLowerCase();
+  const isUnsetGroup = (val) => !val || val === 'n/a' || val === 'general' || isAllGroupsLabel(val);
+
+  const matchesExamGroupIfPresent = () => {
+    if (scope.examScope !== EXAM_SCOPES.GROUP) return true;
+    const sGrpId = String(scope.groupId || '').trim().toLowerCase();
+    const sGrpSlug = cleanSlug(scope.groupName, '');
+    if (rGroupId && !isUnsetGroup(rGroupId)) {
+      return rGroupId === sGrpId || cleanSlug(rGroupId, '') === sGrpSlug;
+    }
+    if (!isUnsetGroup(rGroupLower)) {
+      return rGroupLower === String(scope.groupName || '').trim().toLowerCase() || cleanSlug(rGroupLabel, '') === sGrpId;
+    }
+    return true;
+  };
+
   // Enforce participant membership if explicit participants exist
   if (participantIdsSet && participantIdsSet.size > 0) {
     const rSid = String(result.studentId || '').trim().toLowerCase();
-    if (rSid && participantIdsSet.has(rSid)) {
-      // Even if matched by studentId, verify groupId didn't leak from another group in a GROUP exam
-      if (scope.examScope === EXAM_SCOPES.GROUP && result.groupId) {
-        return String(result.groupId).trim().toLowerCase() === String(scope.groupId).trim().toLowerCase();
+    if (rSid && rSid !== 'n/a' && participantIdsSet.has(rSid)) {
+      return matchesExamGroupIfPresent();
+    }
+    // Backward-compatible identity fallback for legacy results saved before stable studentId
+    if (participantMatchInfo?.allowLegacyFallback) {
+      const rRoll = String(result.roll || '').trim().toLowerCase();
+      const rName = String(result.studentName || result.name || '').trim().toLowerCase();
+      if (rRoll && rName && participantMatchInfo.rollNameSet?.has(`${rRoll}::${rName}`)) {
+        return matchesExamGroupIfPresent();
       }
-      return true;
+      if (rRoll && participantMatchInfo.uniqueRollSet?.has(rRoll)) {
+        return matchesExamGroupIfPresent();
+      }
     }
     return false;
   }
 
   if (scope.examScope === EXAM_SCOPES.GROUP) {
-    if (result.groupId) {
+    if (!isUnsetGroup(rGroupId)) {
       return (
-        String(result.groupId).trim().toLowerCase() === String(scope.groupId).trim().toLowerCase() ||
-        cleanSlug(result.groupId, '') === cleanSlug(scope.groupName, '')
+        rGroupId === String(scope.groupId).trim().toLowerCase() ||
+        cleanSlug(rGroupId, '') === cleanSlug(scope.groupName, '')
       );
     }
-    const rGroup = extractGroupLabel(result.group || result.section);
-    if (!rGroup || rGroup === 'N/A' || isAllGroupsLabel(rGroup)) return false;
-    return (
-      rGroup.toLowerCase() === scope.groupName.toLowerCase() ||
-      cleanSlug(rGroup, '') === cleanSlug(scope.groupId, '')
-    );
+    if (!isUnsetGroup(rGroupLower)) {
+      return (
+        rGroupLower === scope.groupName.toLowerCase() ||
+        cleanSlug(rGroupLabel, '') === cleanSlug(scope.groupId, '')
+      );
+    }
+    // Legacy results saved without group/section on a legacy exam (no participantsInitialized)
+    return Boolean(scope.isLegacyResolved || !scope.participantsInitialized);
   }
 
   return true;
@@ -808,6 +955,7 @@ export const resolveScopedExamStudents = ({
 
   const students = [];
   const seenIds = new Set();
+  const seenRollNames = new Set();
 
   participantRecords.forEach((p) => {
     const sId = String(p.studentId || '').trim();
@@ -834,11 +982,15 @@ export const resolveScopedExamStudents = ({
         ? scope.groupId
         : (p.groupId || resolveGroupInfo(classObj, effectiveGroupName, profile?.groupId).groupId);
 
+    const rollVal = p.roll || profile?.roll || '00';
+    const nameVal = p.studentName || profile?.name || 'Student';
+    seenRollNames.add(`${String(rollVal).trim().toLowerCase()}::${String(nameVal).trim().toLowerCase()}`);
+
     students.push({
       studentId: sId,
       id: sId,
-      roll: p.roll || profile?.roll || '00',
-      name: p.studentName || profile?.name || 'Student',
+      roll: rollVal,
+      name: nameVal,
       fatherName: profile?.fatherName || 'N/A',
       motherName: profile?.motherName || 'N/A',
       profilePic: profile?.profilePic || '',
@@ -853,6 +1005,56 @@ export const resolveScopedExamStudents = ({
       rawStudent: profile || null,
     });
   });
+
+  // Backward compatibility: for legacy exams without explicit examParticipants records,
+  // ensure historical saved results for promoted/removed/missing-group students still load.
+  if (!usesExplicitParticipants && Array.isArray(examResults) && examResults.length > 0) {
+    examResults.forEach((r) => {
+      if (!doesResultMatchExamScope(r, scope, null, schoolId)) return;
+      const rSid = String(r.studentId || '').trim();
+      const rRoll = String(r.roll || '00').trim();
+      const rName = String(r.studentName || r.name || 'Student').trim();
+      const rnKey = `${rRoll.toLowerCase()}::${rName.toLowerCase()}`;
+      if ((rSid && rSid.toLowerCase() !== 'n/a' && seenIds.has(rSid.toLowerCase())) || seenRollNames.has(rnKey)) {
+        return;
+      }
+
+      const profile =
+        (rSid && rSid.toLowerCase() !== 'n/a' && classStudentById.get(rSid.toLowerCase())) ||
+        classStudentByRollName.get(rnKey) ||
+        null;
+
+      const effectiveSid = (rSid && rSid.toLowerCase() !== 'n/a')
+        ? rSid
+        : resolveStudentId(profile || r, scope.classId, scope.groupId || 'general');
+
+      if (effectiveSid) seenIds.add(effectiveSid.toLowerCase());
+      seenRollNames.add(rnKey);
+
+      students.push({
+        studentId: effectiveSid,
+        id: effectiveSid,
+        roll: profile?.roll || rRoll,
+        name: profile?.name || rName,
+        fatherName: profile?.fatherName || r.fatherName || 'N/A',
+        motherName: profile?.motherName || r.motherName || 'N/A',
+        profilePic: profile?.profilePic || r.profilePic || '',
+        class: scope.className || r.class || '',
+        classId: scope.classId,
+        group: scope.examScope === EXAM_SCOPES.GROUP
+          ? scope.groupName
+          : (extractGroupLabel(profile?.group || profile?.section || r.group || r.section) || 'General'),
+        groupId: scope.examScope === EXAM_SCOPES.GROUP
+          ? scope.groupId
+          : (profile?.groupId || r.groupId || ''),
+        branchId: scope.branchId,
+        schoolId: r.schoolId || schoolId || 'PROGGA_DEFAULT',
+        enrollmentStatus: PARTICIPANT_STATUS.ENROLLED,
+        isHistoricalResultStudent: true,
+        rawStudent: profile || null,
+      });
+    });
+  }
 
   // Sort by numeric roll ascending, then name
   students.sort((a, b) => {

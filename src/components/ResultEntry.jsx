@@ -696,7 +696,6 @@ const ResultEntry = ({ classes = [], currentTeacherProfile = null, currentTeache
             name: student.name,
             fatherName: student.fatherName || 'N/A',
             motherName: student.motherName || 'N/A',
-            profilePic: student.profilePic || '',
             roll: student.roll,
             class: selectedClass,
             classId: selectedExamScope?.classId || '',

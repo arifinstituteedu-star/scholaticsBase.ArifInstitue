@@ -1244,6 +1244,25 @@ export default function AdminDashboard() {
   // Branch & drilldown navigation
   const [selectedBranchKey, setSelectedBranchKey] = useState(null);
   const [selectedClassIdx, setSelectedClassIdx] = useState(null);
+  const [studentRosterLimit, setStudentRosterLimit] = useState(60);
+  const [showPrintableCredentials, setShowPrintableCredentials] = useState(false);
+
+  useEffect(() => {
+    setStudentRosterLimit(60);
+    setShowPrintableCredentials(false);
+  }, [selectedClassIdx]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onBeforePrint = () => setShowPrintableCredentials(true);
+    const onAfterPrint = () => setShowPrintableCredentials(false);
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+    };
+  }, []);
 
   // Delete Selection
   const [deleteMode, setDeleteMode] = useState(false);
@@ -3256,7 +3275,10 @@ export default function AdminDashboard() {
                       <button
                         className="tp-add-student-btn"
                         style={{ background: '#0284c7' }}
-                        onClick={() => window.print()}
+                        onClick={() => {
+                          setShowPrintableCredentials(true);
+                          setTimeout(() => window.print(), 60);
+                        }}
                         disabled={targetStudents.length === 0}
                       >
                         🖨️ Print Class ID & Passwords
@@ -3273,8 +3295,9 @@ export default function AdminDashboard() {
                       <p>No students in this class yet.</p>
                     </div>
                   ) : (
-                    <div className="tp-student-roster-grid" style={{ padding: 0 }}>
-                      {targetStudents.map((s, idx) => (
+                    <>
+                      <div className="tp-student-roster-grid" style={{ padding: 0 }}>
+                        {targetStudents.slice(0, studentRosterLimit).map((s, idx) => (
                         <div key={s?.id || idx} className={`tp-student-roster-card ${deleteMode && selectedIds.has(s?.id) ? 'tp-card-selected' : ''}`} onClick={deleteMode ? () => toggleSelect(s?.id) : undefined} style={{ cursor: deleteMode ? 'pointer' : 'default' }}>
                           {deleteMode && (
                             <div className={`tp-roster-checkbox ${selectedIds.has(s?.id) ? 'tp-cb-checked' : ''}`}>
@@ -3282,7 +3305,7 @@ export default function AdminDashboard() {
                             </div>
                           )}
                           {s?.profilePic ? (
-                            <img src={s.profilePic} alt={s.name} className="tp-roster-avatar-img" />
+                            <img src={s.profilePic} alt={s.name} loading="lazy" decoding="async" className="tp-roster-avatar-img" />
                           ) : (
                             <div className="tp-roster-avatar" style={{ background: CLASS_COLORS[selectedClassIdx % CLASS_COLORS.length] }}>{String(s?.name || 'S').charAt(0)}</div>
                           )}
@@ -3310,10 +3333,24 @@ export default function AdminDashboard() {
                           </div>
                         </div>
                       ))}
-                    </div>
+                      </div>
+                      {targetStudents.length > studentRosterLimit && (
+                        <div style={{ textAlign: 'center', marginTop: 14 }}>
+                          <button
+                            type="button"
+                            className="tp-add-student-btn"
+                            style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', boxShadow: 'none' }}
+                            onClick={() => setStudentRosterLimit((prev) => prev + 60)}
+                          >
+                            Show More Students ({targetStudents.length - studentRosterLimit} remaining)
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
 
-                  {/* Printable Credentials Roster wrapped in PrintContainer */}
+                  {/* Printable Credentials Roster mounted on demand to save mobile WebView DOM memory */}
+                  {showPrintableCredentials && (
                   <div className="printable-credentials-area printable-area" style={{ marginTop: 0 }}>
                     <PrintContainer
                       title="Student Credentials Roster"
@@ -3343,6 +3380,7 @@ export default function AdminDashboard() {
                       </div>
                     </PrintContainer>
                   </div>
+                  )}
 
                   <div className="tp-delete-section">
                     {!deleteMode ? (

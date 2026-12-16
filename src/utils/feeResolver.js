@@ -942,71 +942,88 @@ export function formatBDT(amount) {
   return `৳${num.toLocaleString('en-IN')}`;
 }
 
+const sharedFeeCallbacks = new Set();
+let sharedFeeTeardown = null;
+
+function applyRemoteFeePayload(data) {
+  if (!data || typeof data !== 'object') return false;
+  isRemoteFeeUpdate = true;
+  let changed = false;
+  if (data.feeData) {
+    writeStorage(FEE_STORAGE_KEYS.FEE_DATA, data.feeData);
+    changed = true;
+  }
+  if (data.templates) {
+    writeStorage(FEE_STORAGE_KEYS.FEE_TEMPLATES, data.templates);
+    changed = true;
+  }
+  if (data.classFees) {
+    writeStorage(FEE_STORAGE_KEYS.CLASS_FEES, data.classFees);
+    changed = true;
+  }
+  isRemoteFeeUpdate = false;
+  return changed;
+}
+
 /**
  * Helper hook subscription callback register for cross-tab & in-app live sync.
+ * Reference-counted so multiple mounted panels share a single Firestore onSnapshot listener.
  */
 export function subscribeToFeeUpdates(callback) {
-  if (typeof window === 'undefined') return () => {};
+  if (typeof window === 'undefined' || typeof callback !== 'function') return () => {};
 
-  const handler = () => {
-    callback({
-      feeData: getAllFeeRecords(),
-      transactions: getAllTransactions(),
-      templates: getFeeTemplates(),
-      classFees: getAllClassMonthlyFees(),
-    });
-  };
+  sharedFeeCallbacks.add(callback);
 
-  window.addEventListener('storage', handler);
-  window.addEventListener(CUSTOM_EVENT_NAME, handler);
+  if (!sharedFeeTeardown) {
+    const notifyAll = () => {
+      const snapshot = {
+        feeData: getAllFeeRecords(),
+        transactions: getAllTransactions(),
+        templates: getFeeTemplates(),
+        classFees: getAllClassMonthlyFees(),
+      };
+      sharedFeeCallbacks.forEach((cb) => {
+        try {
+          cb(snapshot);
+        } catch (err) {
+          console.warn('[Fee subscriber error]:', err);
+        }
+      });
+    };
 
-  // Initial fetch from Firebase Firestore
-  getDoc('schoolData', 'feeData').then(data => {
-    if (data && typeof data === 'object') {
-      isRemoteFeeUpdate = true;
-      let changed = false;
-      if (data.feeData) {
-        writeStorage(FEE_STORAGE_KEYS.FEE_DATA, data.feeData);
-        changed = true;
+    const storageHandler = (e) => {
+      if (!e || !e.key || e.key.startsWith('scholasticbase_fee') || e.key.startsWith('progga_')) {
+        notifyAll();
       }
-      if (data.templates) {
-        writeStorage(FEE_STORAGE_KEYS.FEE_TEMPLATES, data.templates);
-        changed = true;
-      }
-      if (data.classFees) {
-        writeStorage(FEE_STORAGE_KEYS.CLASS_FEES, data.classFees);
-        changed = true;
-      }
-      isRemoteFeeUpdate = false;
-      if (changed) handler();
-    }
-  }).catch(() => {});
+    };
 
-  // Live Firebase Firestore Realtime Subscription
-  const unsubRemote = subscribeToDoc('schoolData', 'feeData', (data) => {
-    if (data && typeof data === 'object') {
-      isRemoteFeeUpdate = true;
-      let changed = false;
-      if (data.feeData) {
-        writeStorage(FEE_STORAGE_KEYS.FEE_DATA, data.feeData);
-        changed = true;
-      }
-      if (data.templates) {
-        writeStorage(FEE_STORAGE_KEYS.FEE_TEMPLATES, data.templates);
-        changed = true;
-      }
-      if (data.classFees) {
-        writeStorage(FEE_STORAGE_KEYS.CLASS_FEES, data.classFees);
-        changed = true;
-      }
-      isRemoteFeeUpdate = false;
-      if (changed) handler();
-    }
-  }, (err) => console.warn('[Fee Realtime note]:', err), 3000);
+    window.addEventListener('storage', storageHandler);
+    window.addEventListener(CUSTOM_EVENT_NAME, notifyAll);
+
+    let active = true;
+    getDoc('schoolData', 'feeData').then((data) => {
+      if (active && applyRemoteFeePayload(data)) notifyAll();
+    }).catch(() => {});
+
+    const unsubRemote = subscribeToDoc('schoolData', 'feeData', (data) => {
+      if (active && applyRemoteFeePayload(data)) notifyAll();
+    }, (err) => console.warn('[Fee Realtime note]:', err), 3000);
+
+    sharedFeeTeardown = () => {
+      active = false;
+      window.removeEventListener('storage', storageHandler);
+      window.removeEventListener(CUSTOM_EVENT_NAME, notifyAll);
+      if (typeof unsubRemote === 'function') unsubRemote();
+    };
+  }
 
   return () => {
-    window.removeEventListener('storage', handler);
-    window.removeEventListener(CUSTOM_EVENT_NAME, handler);
-    if (typeof unsubRemote === 'function') unsubRemote();
+    sharedFeeCallbacks.delete(callback);
+    if (sharedFeeCallbacks.size === 0 && sharedFeeTeardown) {
+      try {
+        sharedFeeTeardown();
+      } catch {}
+      sharedFeeTeardown = null;
+    }
   };
 }

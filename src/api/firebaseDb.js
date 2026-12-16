@@ -47,17 +47,20 @@ function sanitizeForFirestore(value) {
   return clean;
 }
 
+const DEFAULT_SCHOOL_IDS = new Set(['progga_default', 'scholasticbase_default']);
+
 function matchesSchoolScope(collectionName, item, schoolId) {
   if (!item || typeof item !== 'object') return false;
+  const reqSchool = String(schoolId || '').trim().toLowerCase();
   if (
     GLOBAL_COLLECTIONS.has(collectionName) ||
-    !schoolId ||
-    schoolId === 'PROGGA_DEFAULT' ||
-    schoolId === 'SCHOLASTICBASE_DEFAULT'
+    !reqSchool ||
+    DEFAULT_SCHOOL_IDS.has(reqSchool)
   ) {
     return true;
   }
-  return !item.schoolId || item.schoolId === schoolId || item.schoolId === 'PROGGA_DEFAULT';
+  const itemSchool = String(item.schoolId || '').trim().toLowerCase();
+  return !itemSchool || DEFAULT_SCHOOL_IDS.has(itemSchool) || itemSchool === reqSchool;
 }
 
 // In-memory event bus + Cross-Tab BroadcastChannel + StorageSync for 0ms Realtime reactivity
@@ -174,23 +177,105 @@ function notifySubscribers(type, payload, shouldBroadcast = true) {
         } catch {}
       }
       try {
-        window.localStorage.setItem('__scholastic_realtime_ping__', JSON.stringify({ type, payload, t: Date.now() }));
+        // Keep cross-tab storage ping small to avoid multi-MB Base64 payloads exhausting WebView localStorage
+        const rawPing = JSON.stringify({ type, payload, t: Date.now() });
+        if (rawPing.length <= 65536) {
+          window.localStorage.setItem('__scholastic_realtime_ping__', rawPing);
+        } else {
+          window.localStorage.setItem(
+            '__scholastic_realtime_ping__',
+            JSON.stringify({
+              type,
+              payload: { collection: payload?.collection, docId: payload?.docId },
+              t: Date.now(),
+            })
+          );
+        }
       } catch {}
     }
   }
 }
 
-function canonicalSerialize(value) {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? 'null' : canonicalSerialize(item))).join(',')}]`;
-  }
-  const keys = Object.keys(value)
-    .filter((k) => value[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalSerialize(value[k])}`).join(',')}}`;
+/**
+ * Lightweight streaming 64-bit structural fingerprint (2x FNV-1a + count).
+ * Avoids retaining multi-megabyte serialized JSON strings per active listener
+ * and safely handles circular Firestore DocumentReference / Timestamp values.
+ */
+function computeValueFingerprint(docsArray) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  const visited = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+  const mixCode = (code) => {
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code + 0x9e3779b9) >>> 0;
+    h2 = Math.imul(h2, 0x01000193);
+  };
+
+  const mixStr = (str) => {
+    for (let i = 0; i < str.length; i++) {
+      mixCode(str.charCodeAt(i));
+    }
+    mixCode(0xff);
+  };
+
+  const walk = (val, depth = 0) => {
+    if (val === null || val === undefined) {
+      mixCode(val === null ? 1 : 2);
+      return;
+    }
+    const t = typeof val;
+    if (t !== 'object') {
+      mixStr(t === 'string' ? val : String(val));
+      return;
+    }
+    if (depth > 8) {
+      mixCode(3);
+      return;
+    }
+    if (visited) {
+      if (visited.has(val)) {
+        mixCode(4);
+        return;
+      }
+      visited.add(val);
+    }
+    if (typeof val.seconds === 'number' && typeof val.nanoseconds === 'number') {
+      mixStr(`ts:${val.seconds}:${val.nanoseconds}`);
+      return;
+    }
+    if (typeof val.path === 'string' && (val.firestore || typeof val.id === 'string')) {
+      mixStr(`ref:${val.path}`);
+      return;
+    }
+    if (val instanceof Date) {
+      mixStr(`date:${val.getTime()}`);
+      return;
+    }
+    if (Array.isArray(val)) {
+      mixCode(91);
+      mixCode(val.length);
+      for (let i = 0; i < val.length; i++) {
+        walk(val[i], depth + 1);
+      }
+      mixCode(93);
+      return;
+    }
+    const keys = Object.keys(val).filter((k) => val[k] !== undefined).sort();
+    mixCode(123);
+    mixCode(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      mixStr(k);
+      walk(val[k], depth + 1);
+    }
+    mixCode(125);
+  };
+
+  walk(docsArray, 0);
+  const len = Array.isArray(docsArray) ? docsArray.length : 1;
+  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 /**
@@ -367,13 +452,26 @@ export async function getDocFresh(collection, docId) {
   }
 }
 
+function extractConstraintComparableValue(val) {
+  if (val && typeof val === 'object') {
+    if (typeof val.id === 'string') return val.id;
+    if (typeof val.path === 'string') return val.path;
+  }
+  return val;
+}
+
 function matchesQueryConstraints(item, constraints = []) {
   if (!item || typeof item !== 'object') return false;
   return (constraints || []).every((c) => {
     if (!c || !c.field) return true;
-    const val = item[c.field];
-    if (c.op === '==' || !c.op) return val === c.value;
-    if (c.op === 'in' && Array.isArray(c.value)) return c.value.includes(val);
+    const rawVal = item[c.field];
+    const comparable = extractConstraintComparableValue(rawVal);
+    if (c.op === '==' || !c.op) {
+      return rawVal === c.value || comparable === c.value;
+    }
+    if (c.op === 'in' && Array.isArray(c.value)) {
+      return c.value.includes(rawVal) || c.value.includes(comparable);
+    }
     return true;
   });
 }
@@ -667,19 +765,19 @@ export async function uploadFile(file, folder = 'uploads') {
 export function subscribeToDoc(collection, docId, onNext, onError) {
   let isSubscribed = true;
   const safeDocId = String(docId);
-  let lastDataSerialized = null;
+  let lastDataSignature = null;
 
   const localListener = (type, payload) => {
     if (!isSubscribed) return;
     if (payload && payload.collection === collection && String(payload.docId) === safeDocId) {
       if (type === 'save' && payload.data) {
-        const serialized = canonicalSerialize(payload.data);
-        if (serialized !== lastDataSerialized) {
-          lastDataSerialized = serialized;
+        const signature = computeValueFingerprint(payload.data);
+        if (signature !== lastDataSignature) {
+          lastDataSignature = signature;
           onNext(payload.data);
         }
       } else if (type === 'delete') {
-        lastDataSerialized = null;
+        lastDataSignature = null;
         onNext(null);
       }
     }
@@ -711,9 +809,9 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
               return;
             }
             const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
-            const serialized = canonicalSerialize(data);
-            if (serialized !== lastDataSerialized) {
-              lastDataSerialized = serialized;
+            const signature = computeValueFingerprint(data);
+            if (signature !== lastDataSignature) {
+              lastDataSignature = signature;
               if (onNext) onNext(data);
             }
           },
@@ -741,13 +839,13 @@ export function subscribeToDoc(collection, docId, onNext, onError) {
  */
 export function subscribeToCollection(collection, onNext, onError, _intervalMs = 8000, schoolId = 'PROGGA_DEFAULT') {
   let isSubscribed = true;
-  let lastDocsSerialized = null;
+  let lastDocsSignature = null;
   const currentDocsMap = new Map();
 
   const emitIfChanged = (docsArray) => {
-    const serialized = canonicalSerialize(docsArray);
-    if (serialized !== lastDocsSerialized) {
-      lastDocsSerialized = serialized;
+    const signature = computeValueFingerprint(docsArray);
+    if (signature !== lastDocsSignature) {
+      lastDocsSignature = signature;
       if (onNext) onNext(docsArray);
     }
   };
@@ -849,13 +947,13 @@ export function subscribeToCollection(collection, onNext, onError, _intervalMs =
  */
 export function subscribeToQuery(collection, constraints = [], onNext, onError, schoolId = 'PROGGA_DEFAULT') {
   let isSubscribed = true;
-  let lastDocsSerialized = null;
+  let lastDocsSignature = null;
   const currentDocsMap = new Map();
 
   const emitIfChanged = (docsArray) => {
-    const serialized = canonicalSerialize(docsArray);
-    if (serialized !== lastDocsSerialized) {
-      lastDocsSerialized = serialized;
+    const signature = computeValueFingerprint(docsArray);
+    if (signature !== lastDocsSignature) {
+      lastDocsSignature = signature;
       if (onNext) onNext(docsArray);
     }
   };

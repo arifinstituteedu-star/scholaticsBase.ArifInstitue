@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   EXAM_SCOPES,
   buildExamDocument,
@@ -384,13 +384,16 @@ export default function ExamConfigModal({
     onClose();
   };
 
+  const handleRequestCloseRef = useRef(handleRequestClose);
+  handleRequestCloseRef.current = handleRequestClose;
+
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') handleRequestClose();
+      if (e.key === 'Escape') handleRequestCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const handleAddSubjectToExam = (subjectName) => {
     const cleanName = String(subjectName || '').trim();

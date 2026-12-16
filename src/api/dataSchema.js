@@ -24,6 +24,9 @@ import {
   matchesSchoolId,
   normalizeBranchId,
   cleanSlug,
+  extractDocumentId,
+  extractResultExamId,
+  doesExamIdMatch,
 } from '../utils/examScope.js';
 
 export const subscribeToDoc = dbSubscribeToDoc;
@@ -591,28 +594,165 @@ export const syncExamParticipants = async ({
   };
 };
 
-export const getResultsForExam = async (examId, schoolId) => {
-  const cleanExamId = String(examId || '').trim();
-  if (!cleanExamId) return [];
-  return dbQueryDocs(
-    COLLECTIONS.results,
-    [{ field: 'examId', op: '==', value: cleanExamId }],
-    schoolId
-  );
+export const getAllResults = async (schoolId) => {
+  return dbGetDocs(COLLECTIONS.results, schoolId);
 };
 
-export const subscribeToExamResults = (examId, onNext, onError, schoolId) => {
-  const cleanExamId = String(examId || '').trim();
-  if (!cleanExamId) return () => {};
-  return dbSubscribeToQuery(
+function mergeDocsById(lists = []) {
+  const map = new Map();
+  lists.flat().forEach((item) => {
+    if (!item || typeof item !== 'object') return;
+    const key = String(
+      item.id ||
+        item._docId ||
+        `${extractResultExamId(item)}_${item.studentId || ''}_${item.subjectId || item.subject || ''}_${item.roll || ''}`
+    ).trim();
+    if (!map.has(key)) {
+      map.set(key, item);
+    }
+  });
+  return Array.from(map.values());
+}
+
+function collectExamQueryCandidates(examIdOrObj) {
+  const isObj = examIdOrObj && typeof examIdOrObj === 'object';
+  const rawPrimary = isObj
+    ? examIdOrObj.id || examIdOrObj.examId || examIdOrObj.examKey || examIdOrObj.examinationId || examIdOrObj.exam_id || ''
+    : examIdOrObj;
+  const cleanPrimary = String(extractDocumentId(rawPrimary) || rawPrimary || '').trim();
+  const candidates = new Set();
+  const addCandidate = (v) => {
+    const s = String(v || '').trim();
+    if (s) candidates.add(s);
+  };
+  addCandidate(cleanPrimary);
+  addCandidate(cleanPrimary.toLowerCase());
+  if (isObj) {
+    addCandidate(examIdOrObj.id);
+    addCandidate(examIdOrObj.examId);
+    addCandidate(examIdOrObj.examKey);
+    addCandidate(examIdOrObj.examinationId);
+    addCandidate(examIdOrObj.exam_id);
+    if (examIdOrObj.name) {
+      addCandidate(examIdOrObj.name);
+      addCandidate(cleanId(examIdOrObj.name, ''));
+      addCandidate(cleanSlug(examIdOrObj.name));
+    }
+    if (examIdOrObj.title) {
+      addCandidate(examIdOrObj.title);
+      addCandidate(cleanId(examIdOrObj.title, ''));
+      addCandidate(cleanSlug(examIdOrObj.title));
+    }
+  }
+  return { cleanPrimary, candidates: Array.from(candidates) };
+}
+
+export const getResultsForExam = async (examIdOrObj, schoolId) => {
+  const { cleanPrimary, candidates } = collectExamQueryCandidates(examIdOrObj);
+  if (!cleanPrimary && candidates.length === 0) return [];
+
+  const primaryId = cleanPrimary || candidates[0];
+  const primaryResults = await dbQueryDocs(
     COLLECTIONS.results,
-    [{ field: 'examId', op: '==', value: cleanExamId }],
-    (results) => {
-      if (typeof onNext === 'function') onNext(createQuerySnapAdapter(results));
-    },
-    onError,
+    [{ field: 'examId', op: '==', value: primaryId }],
     schoolId
   );
+
+  const isLegacyCandidate =
+    Boolean(examIdOrObj && typeof examIdOrObj === 'object' && (examIdOrObj.isLegacy || examIdOrObj.participantsInitialized === false)) ||
+    primaryResults.length === 0;
+
+  if (!isLegacyCandidate) {
+    return primaryResults;
+  }
+
+  const altQueries = [];
+  candidates.forEach((cid) => {
+    if (cid !== primaryId) {
+      altQueries.push(
+        dbQueryDocs(COLLECTIONS.results, [{ field: 'examId', op: '==', value: cid }], schoolId).catch(() => [])
+      );
+    }
+  });
+  ['examinationId', 'exam_id', 'term'].forEach((legacyField) => {
+    altQueries.push(
+      dbQueryDocs(COLLECTIONS.results, [{ field: legacyField, op: '==', value: primaryId }], schoolId).catch(() => [])
+    );
+  });
+
+  const altLists = await Promise.all(altQueries);
+  const combined = mergeDocsById([primaryResults, ...altLists]);
+  if (combined.length > 0) {
+    return combined;
+  }
+
+  // Last-resort fallback for legacy records using nested exam.id, DocumentReference, or title strings
+  try {
+    const allDocs = await dbGetDocs(COLLECTIONS.results, schoolId);
+    const targetMatcher = typeof examIdOrObj === 'object' ? examIdOrObj : primaryId;
+    return allDocs.filter((doc) => doesExamIdMatch(doc, targetMatcher));
+  } catch {
+    return [];
+  }
+};
+
+export const subscribeToExamResults = (examIdOrObj, onNext, onError, schoolId) => {
+  const { cleanPrimary } = collectExamQueryCandidates(examIdOrObj);
+  if (!cleanPrimary) return () => {};
+
+  let isSubscribed = true;
+  let latestPrimaryResults = [];
+  let legacyFallbackResults = [];
+  let hasDeliveredSnapshot = false;
+
+  const emitCombined = () => {
+    if (!isSubscribed || typeof onNext !== 'function') return;
+    const merged = legacyFallbackResults.length > 0
+      ? mergeDocsById([latestPrimaryResults, legacyFallbackResults])
+      : latestPrimaryResults;
+    onNext(createQuerySnapAdapter(merged));
+  };
+
+  const unsubPrimary = dbSubscribeToQuery(
+    COLLECTIONS.results,
+    [{ field: 'examId', op: '==', value: cleanPrimary }],
+    (results) => {
+      latestPrimaryResults = Array.isArray(results) ? results : [];
+      hasDeliveredSnapshot = true;
+      emitCombined();
+    },
+    (err) => {
+      if (isSubscribed && typeof onError === 'function') onError(err);
+    },
+    schoolId
+  );
+
+  // One-time legacy compatibility supplement for records referencing examinationId/exam_id/term/exam.id/DocumentReference
+  getResultsForExam(examIdOrObj, schoolId)
+    .then((allMatched) => {
+      if (!isSubscribed || !Array.isArray(allMatched) || allMatched.length === 0) return;
+      const primaryIds = new Set(latestPrimaryResults.map((d) => String(d?.id || d?._docId || '')));
+      const extras = allMatched.filter((d) => {
+        const docKey = String(d?.id || d?._docId || '');
+        if (docKey && primaryIds.has(docKey)) return false;
+        const rExamId = extractResultExamId(d);
+        return !rExamId || rExamId !== cleanPrimary || String(d?.examId || '') !== cleanPrimary;
+      });
+      if (extras.length > 0) {
+        legacyFallbackResults = extras;
+        if (hasDeliveredSnapshot || latestPrimaryResults.length === 0) {
+          emitCombined();
+        }
+      }
+    })
+    .catch(() => {});
+
+  return () => {
+    isSubscribed = false;
+    try {
+      unsubPrimary();
+    } catch {}
+  };
 };
 
 export const validateAndSaveResultEntry = async ({
