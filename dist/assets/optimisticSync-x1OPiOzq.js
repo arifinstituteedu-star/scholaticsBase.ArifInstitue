@@ -1,0 +1,1 @@
+import{r as u}from"./vendor-react-Bv8eoH8S.js";function a(e,t=150){const[o,r]=u.useState(!1);return u.useEffect(()=>{if(!e){r(!1);return}const n=setTimeout(()=>{r(!0)},Math.max(0,Number(t)||0));return()=>clearTimeout(n)},[e,t]),e&&o}export{a as u};
