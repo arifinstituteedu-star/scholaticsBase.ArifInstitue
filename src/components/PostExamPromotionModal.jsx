@@ -10,6 +10,9 @@ import {
   buildClassPromotionPreview,
   buildProgressionKey,
   buildRollRearrangementPreview,
+  deriveClassPreviewStatus,
+  deriveRollPreviewStatus,
+  evaluateResultReadiness,
   getDestinationClassGroups,
   inferOperationType,
   normalizePostExamConfig,
@@ -105,6 +108,7 @@ export default function PostExamPromotionModal({
   const [studentGroupOverrides, setStudentGroupOverrides] = useState(() => postCfg.classPromotion.studentGroupOverrides || {});
 
   const [showMappingEditor, setShowMappingEditor] = useState(false);
+  const [showResultDiagnostics, setShowResultDiagnostics] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [activeAction, setActiveAction] = useState(null); // 'roll' | 'class' | null
 
@@ -113,17 +117,22 @@ export default function PostExamPromotionModal({
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [expandedHistoryId, setExpandedHistoryId] = useState(null);
 
-  // Sync toggles when exam changes
+  // Sync toggles when exam changes (prevent stale state across examinations)
   useEffect(() => {
     setRollEnabled(postCfg.rollRearrangement.enabled);
     setClassEnabled(postCfg.classPromotion.enabled);
     setRollPadWidth(postCfg.rollRearrangement.padWidth || 2);
+    setRollAutoResolve(Boolean(postCfg.rollRearrangement.autoResolveConflicts));
+    setRollConfirmChecked(false);
     setEligibilityMode(postCfg.classPromotion.eligibilityMode || PROMOTION_ELIGIBILITY_MODES.PASSED_ONLY);
     setRollStrategy(postCfg.classPromotion.rollStrategy || PROMOTION_ROLL_STRATEGIES.KEEP_EXISTING);
+    setClassAutoResolve(Boolean(postCfg.classPromotion.autoResolveConflicts));
+    setClassConfirmChecked(false);
     setGroupAssignmentMode(postCfg.classPromotion.groupAssignmentMode || GROUP_ASSIGNMENT_MODES.SINGLE);
     setTargetGroupId(postCfg.classPromotion.targetGroupId || '');
     setGroupMappings(postCfg.classPromotion.groupMappings || {});
     setStudentGroupOverrides(postCfg.classPromotion.studentGroupOverrides || {});
+    setShowResultDiagnostics(false);
   }, [exam?.examId, exam?.id]);
 
   useEffect(() => {
@@ -291,21 +300,22 @@ export default function PostExamPromotionModal({
     [classHistory]
   );
 
-  const rollStatus = completedRollOp
-    ? completedRollOp.status
-    : !rollEnabled
-      ? (postCfg.rollRearrangement.status === POST_EXAM_STATUSES.REVERSED ? POST_EXAM_STATUSES.REVERSED : POST_EXAM_STATUSES.NOT_CONFIGURED)
-      : rollPreview.isReadyToExecute
-        ? POST_EXAM_STATUSES.READY_FOR_REVIEW
-        : POST_EXAM_STATUSES.PENDING_RESULTS;
+  const resultReadiness = useMemo(
+    () => evaluateResultReadiness(evaluatedParticipants),
+    [evaluatedParticipants]
+  );
 
-  const classStatus = completedClassOp
-    ? completedClassOp.status
-    : !classEnabled
-      ? (postCfg.classPromotion.status === POST_EXAM_STATUSES.REVERSED ? POST_EXAM_STATUSES.REVERSED : POST_EXAM_STATUSES.NOT_CONFIGURED)
-      : classPreview.isReadyToExecute
-        ? POST_EXAM_STATUSES.READY_FOR_REVIEW
-        : POST_EXAM_STATUSES.PENDING_RESULTS;
+  const rollStatus = deriveRollPreviewStatus(rollPreview, {
+    enabled: rollEnabled,
+    completedOp: completedRollOp,
+    reversedStatus: postCfg.rollRearrangement.status,
+  });
+
+  const classStatus = deriveClassPreviewStatus(classPreview, {
+    enabled: classEnabled,
+    completedOp: completedClassOp,
+    reversedStatus: postCfg.classPromotion.status,
+  });
 
   const allClassOptions = useMemo(() => {
     const options = [];
@@ -782,7 +792,9 @@ export default function PostExamPromotionModal({
             </button>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5 }}>
-            <span style={{ color: '#475569', fontWeight: 700 }}>Roll:</span>
+            <span style={{ color: '#475569', fontWeight: 700 }}>Results:</span>
+            <StatusBadge status={resultReadiness.status} />
+            <span style={{ color: '#475569', fontWeight: 700, marginLeft: 4 }}>Roll:</span>
             <StatusBadge status={rollStatus} />
             <span style={{ color: '#475569', fontWeight: 700, marginLeft: 4 }}>Promotion:</span>
             <StatusBadge status={classStatus} />
@@ -793,6 +805,80 @@ export default function PostExamPromotionModal({
         <div className="tp-modal-body" style={{ overflowY: 'auto', flex: 1, padding: '16px 20px' }}>
           {activeTab === 'actions' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              {/* ── RESULT READINESS DIAGNOSTICS (FULL PARTICIPANT DATASET) ── */}
+              <div style={{
+                border: `1px solid ${resultReadiness.isFullyComplete ? '#86efac' : resultReadiness.isReady ? '#fcd34d' : '#fca5a5'}`,
+                borderRadius: 10,
+                background: resultReadiness.isFullyComplete ? '#f0fdf4' : resultReadiness.isReady ? '#fffbeb' : '#fef2f2',
+                padding: '10px 14px',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+                    <span style={{ fontWeight: 800, color: '#0f172a' }}>Result Readiness:</span>
+                    <StatusBadge status={resultReadiness.status} />
+                    <span style={{ color: '#334155', fontWeight: 600 }}>
+                      {resultReadiness.completedResults}/{resultReadiness.totalParticipants} complete · {resultReadiness.rankAvailable} ranked
+                      {resultReadiness.validFailed > 0 ? ` · ${resultReadiness.validFailed} failed` : ''}
+                      {resultReadiness.validAbsent > 0 ? ` · ${resultReadiness.validAbsent} absent` : ''}
+                      {resultReadiness.missingResults > 0 ? ` · ${resultReadiness.missingResults} incomplete` : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowResultDiagnostics((v) => !v)}
+                    style={{
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      color: '#334155',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {showResultDiagnostics ? 'Hide Details' : 'Result Details'}
+                  </button>
+                </div>
+
+                {showResultDiagnostics && (
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid rgba(15,23,42,0.1)' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))', gap: 8, marginBottom: resultReadiness.incompleteParticipants.length > 0 ? 10 : 0 }}>
+                      {[
+                        { label: 'Total Participants', val: resultReadiness.totalParticipants },
+                        { label: 'Completed Results', val: resultReadiness.completedResults },
+                        { label: 'Valid Passed', val: resultReadiness.validPassed },
+                        { label: 'Valid Failed', val: resultReadiness.validFailed },
+                        { label: 'Valid Absent', val: resultReadiness.validAbsent },
+                        { label: 'Missing Mandatory', val: resultReadiness.missingResults },
+                        { label: 'Rank-Eligible', val: resultReadiness.rankEligible },
+                        { label: 'Rank Available', val: resultReadiness.rankAvailable },
+                      ].map((item) => (
+                        <div key={item.label} style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 7, padding: '6px 9px' }}>
+                          <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>{item.label}</div>
+                          <div style={{ fontSize: 14, fontWeight: 800, color: '#0f172a' }}>{item.val}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {resultReadiness.incompleteParticipants.length > 0 && (
+                      <div style={{ background: '#ffffff', border: '1px solid #fde68a', borderRadius: 7, padding: '8px 10px', maxHeight: 150, overflowY: 'auto' }}>
+                        <div style={{ fontSize: 11, fontWeight: 800, color: '#92400e', marginBottom: 4 }}>
+                          Incomplete Mandatory Results ({resultReadiness.incompleteParticipants.length}):
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5, color: '#334155' }}>
+                          {resultReadiness.incompleteParticipants.map((ip) => (
+                            <div key={ip.studentId}>
+                              <strong>{ip.studentName}</strong> (Roll {ip.roll || '—'}, {ip.group}) — {ip.reason}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {bothPending && (
                 <div style={{
                   padding: '10px 14px', borderRadius: 10, background: '#eff6ff',

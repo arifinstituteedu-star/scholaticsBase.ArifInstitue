@@ -52,6 +52,11 @@ export function inferOperationType(operation) {
 export const POST_EXAM_STATUSES = Object.freeze({
   NOT_CONFIGURED: 'not_configured',
   PENDING_RESULTS: 'pending_results',
+  PARTIAL_RESULTS_PENDING: 'partial_results_pending',
+  RESULTS_READY: 'results_ready',
+  CONFLICTS_DETECTED: 'conflicts_detected',
+  MAPPING_REQUIRED: 'mapping_required',
+  GROUP_MAPPING_REQUIRED: 'group_mapping_required',
   READY_FOR_REVIEW: 'ready_for_review',
   AWAITING_CONFIRMATION: 'awaiting_confirmation',
   PROCESSING: 'processing',
@@ -64,6 +69,11 @@ export const POST_EXAM_STATUSES = Object.freeze({
 export const POST_EXAM_STATUS_META = Object.freeze({
   [POST_EXAM_STATUSES.NOT_CONFIGURED]: { label: 'Not Configured', bg: '#f1f5f9', color: '#475569', border: '#cbd5e1' },
   [POST_EXAM_STATUSES.PENDING_RESULTS]: { label: 'Pending Results', bg: '#fef3c7', color: '#92400e', border: '#fcd34d' },
+  [POST_EXAM_STATUSES.PARTIAL_RESULTS_PENDING]: { label: 'Partial Results Pending', bg: '#fef3c7', color: '#92400e', border: '#fcd34d' },
+  [POST_EXAM_STATUSES.RESULTS_READY]: { label: 'Final Results Ready', bg: '#dcfce7', color: '#166534', border: '#86efac' },
+  [POST_EXAM_STATUSES.CONFLICTS_DETECTED]: { label: 'Roll Conflicts Detected', bg: '#fff7ed', color: '#9a3412', border: '#fdba74' },
+  [POST_EXAM_STATUSES.MAPPING_REQUIRED]: { label: 'Configuration Required', bg: '#fef2f2', color: '#991b1b', border: '#fca5a5' },
+  [POST_EXAM_STATUSES.GROUP_MAPPING_REQUIRED]: { label: 'Group Mapping Required', bg: '#fef2f2', color: '#991b1b', border: '#fca5a5' },
   [POST_EXAM_STATUSES.READY_FOR_REVIEW]: { label: 'Ready for Review', bg: '#dbeafe', color: '#1e40af', border: '#93c5fd' },
   [POST_EXAM_STATUSES.AWAITING_CONFIRMATION]: { label: 'Awaiting Confirmation', bg: '#ede9fe', color: '#5b21b6', border: '#c4b5fd' },
   [POST_EXAM_STATUSES.PROCESSING]: { label: 'Processing', bg: '#e0f2fe', color: '#0369a1', border: '#7dd3fc' },
@@ -344,6 +354,99 @@ export function resolveEffectiveProgressionMap(classes = [], customMappings = {}
 }
 
 /**
+ * Evaluates authoritative examination result readiness across the FULL participant
+ * dataset (never paginated) using the same evaluated records displayed by the
+ * Tabulation Sheet.
+ *
+ * Clearly separates:
+ *  - Completed valid results (Pass / Fail / Absent-complete)
+ *  - Genuinely missing mandatory results
+ *  - Rank eligibility and rank availability
+ */
+export function evaluateResultReadiness(evaluatedParticipants = []) {
+  const list = Array.isArray(evaluatedParticipants) ? evaluatedParticipants : [];
+  const totalParticipants = list.length;
+
+  let completedResults = 0;
+  let validPassed = 0;
+  let validFailed = 0;
+  let validAbsent = 0;
+  let missingResults = 0;
+  let rankEligible = 0;
+  let rankAvailable = 0;
+  let withCalculatedGpa = 0;
+  const incompleteParticipants = [];
+
+  list.forEach((p) => {
+    if (!p) return;
+    const subjects = Array.isArray(p.subjects) ? p.subjects : [];
+    const hasAbsent = subjects.some(
+      (s) => Boolean(s?.isAbsent) || String(s?.resultStatus || s?.status || '').toLowerCase() === 'absent'
+    );
+    if (hasAbsent) validAbsent += 1;
+
+    if (p.isComplete) {
+      completedResults += 1;
+      if (Number.isFinite(Number(p.averageGpa))) withCalculatedGpa += 1;
+      if (p.status === 'Pass') {
+        validPassed += 1;
+        rankEligible += 1;
+        if (Number.isFinite(Number(p.position)) && Number(p.position) > 0) {
+          rankAvailable += 1;
+        }
+      } else {
+        validFailed += 1;
+      }
+    } else {
+      missingResults += 1;
+      const enteredCount = subjects.filter((s) => s && s.resultStatus !== 'Pending').length;
+      incompleteParticipants.push({
+        studentId: String(p.studentId || p.id || p.key || '').trim(),
+        studentName: String(p.name || p.studentName || 'Student').trim(),
+        roll: String(p.roll || '').trim(),
+        group: extractGroupLabel(p.group || p.section) || 'General',
+        enteredSubjects: enteredCount,
+        reason: hasAbsent
+          ? 'Absent / Incomplete subject entries'
+          : enteredCount === 0
+            ? 'No subject marks entered'
+            : 'Missing mandatory subject marks',
+      });
+    }
+  });
+
+  let status = POST_EXAM_STATUSES.RESULTS_READY;
+  let label = 'Final Results Ready';
+  if (totalParticipants === 0) {
+    status = POST_EXAM_STATUSES.PENDING_RESULTS;
+    label = 'No Participants';
+  } else if (completedResults === 0) {
+    status = POST_EXAM_STATUSES.PENDING_RESULTS;
+    label = 'Subject Entry Pending';
+  } else if (missingResults > 0) {
+    status = POST_EXAM_STATUSES.PARTIAL_RESULTS_PENDING;
+    label = `Partial Results (${completedResults}/${totalParticipants} Complete)`;
+  }
+
+  return {
+    status,
+    label,
+    isReady: totalParticipants > 0 && completedResults > 0,
+    isFullyComplete: totalParticipants > 0 && missingResults === 0,
+    totalParticipants,
+    completedResults,
+    validPassed,
+    validFailed,
+    validAbsent,
+    missingResults,
+    withCalculatedGpa,
+    rankEligible,
+    rankAvailable,
+    incompleteParticipants,
+  };
+}
+
+/**
  * Determines the authoritative post-exam display status for an examination.
  */
 export function derivePostExamStatus(exam, examStats = null) {
@@ -362,18 +465,20 @@ export function derivePostExamStatus(exam, examStats = null) {
   }
   const total = Number(examStats?.examParticipants || 0);
   const entered = Number(examStats?.resultsEntered || 0);
-  const pending = Number(examStats?.pending || 0);
-  if (total === 0 || entered === 0) {
+  const completed = Number(examStats?.passed || 0) + Number(examStats?.failed || 0);
+  if (total === 0 || (entered === 0 && completed === 0)) {
     return POST_EXAM_STATUSES.PENDING_RESULTS;
   }
-  if (pending > 0) {
+  if (completed === 0) {
     return POST_EXAM_STATUSES.PENDING_RESULTS;
   }
   return POST_EXAM_STATUSES.READY_FOR_REVIEW;
 }
 
 /**
- * Determines the independent status for a specific operation type.
+ * Determines the independent status for a specific operation type (header badges).
+ * Uses `passed + failed` (completed authoritative results) rather than treating
+ * every single pending/absent participant as blocking the entire exam.
  */
 export function deriveOperationStatus(exam, operationType, examStats = null) {
   const cfg = normalizePostExamConfig(exam);
@@ -398,11 +503,76 @@ export function deriveOperationStatus(exam, operationType, examStats = null) {
   }
   const total = Number(examStats?.examParticipants || 0);
   const entered = Number(examStats?.resultsEntered || 0);
-  const pending = Number(examStats?.pending || 0);
-  if (total === 0 || entered === 0 || pending > 0) {
+  const completed = Number(examStats?.passed || 0) + Number(examStats?.failed || 0);
+  if (total === 0 || (entered === 0 && completed === 0) || completed === 0) {
     return POST_EXAM_STATUSES.PENDING_RESULTS;
   }
   return POST_EXAM_STATUSES.READY_FOR_REVIEW;
+}
+
+/**
+ * Derives the accurate, non-misleading status badge for the Roll Rearrangement
+ * preview card. Strictly separates Roll Conflicts from Pending Results.
+ */
+export function deriveRollPreviewStatus(rollPreview, { enabled = false, completedOp = null, reversedStatus = null } = {}) {
+  if (completedOp) return completedOp.status;
+  if (!enabled) {
+    return reversedStatus === POST_EXAM_STATUSES.REVERSED
+      ? POST_EXAM_STATUSES.REVERSED
+      : POST_EXAM_STATUSES.NOT_CONFIGURED;
+  }
+  if (!rollPreview || Number(rollPreview?.summary?.totalParticipants || 0) === 0) {
+    return POST_EXAM_STATUSES.PENDING_RESULTS;
+  }
+  if (Array.isArray(rollPreview.conflicts) && rollPreview.conflicts.length > 0) {
+    return POST_EXAM_STATUSES.CONFLICTS_DETECTED;
+  }
+  if (rollPreview.isReadyToExecute) {
+    return POST_EXAM_STATUSES.READY_FOR_REVIEW;
+  }
+  if (Number(rollPreview.summary?.eligibleForRoll || 0) === 0) {
+    return POST_EXAM_STATUSES.PENDING_RESULTS;
+  }
+  return POST_EXAM_STATUSES.MAPPING_REQUIRED;
+}
+
+/**
+ * Derives the accurate, non-misleading status badge for the Class Promotion
+ * preview card. Strictly separates Destination Mapping, Group Mapping, and
+ * Roll Conflicts from Pending Results.
+ */
+export function deriveClassPreviewStatus(classPreview, { enabled = false, completedOp = null, reversedStatus = null } = {}) {
+  if (completedOp) return completedOp.status;
+  if (!enabled) {
+    return reversedStatus === POST_EXAM_STATUSES.REVERSED
+      ? POST_EXAM_STATUSES.REVERSED
+      : POST_EXAM_STATUSES.NOT_CONFIGURED;
+  }
+  if (!classPreview || Number(classPreview?.summary?.totalParticipants || 0) === 0) {
+    return POST_EXAM_STATUSES.PENDING_RESULTS;
+  }
+  const hasGroupIssue =
+    Number(classPreview.summary?.groupConflicts || 0) > 0 ||
+    (Array.isArray(classPreview.unresolvedGroupMappings) && classPreview.unresolvedGroupMappings.length > 0);
+  if (hasGroupIssue) {
+    return POST_EXAM_STATUSES.GROUP_MAPPING_REQUIRED;
+  }
+  const blockers = Array.isArray(classPreview.blockers) ? classPreview.blockers : [];
+  if (!classPreview.targetRule || blockers.some((b) => /progression|destination class|mapping/i.test(String(b || '')))) {
+    return POST_EXAM_STATUSES.MAPPING_REQUIRED;
+  }
+  if (Array.isArray(classPreview.conflicts) && classPreview.conflicts.length > 0) {
+    return POST_EXAM_STATUSES.CONFLICTS_DETECTED;
+  }
+  if (classPreview.isReadyToExecute) {
+    return POST_EXAM_STATUSES.READY_FOR_REVIEW;
+  }
+  const total = Number(classPreview.summary?.totalParticipants || 0);
+  const incomplete = Number(classPreview.summary?.incompleteResults || 0);
+  if (total > 0 && incomplete >= total) {
+    return POST_EXAM_STATUSES.PENDING_RESULTS;
+  }
+  return POST_EXAM_STATUSES.MAPPING_REQUIRED;
 }
 
 /**
