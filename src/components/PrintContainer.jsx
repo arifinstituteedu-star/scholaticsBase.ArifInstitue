@@ -83,11 +83,7 @@ export const PrintContainer = ({
       return;
     }
     if (typeof window !== 'undefined') {
-      if (window.electronAPI?.print) {
-        window.electronAPI.print({ printBackground: true });
-      } else {
-        window.print();
-      }
+      window.print();
     }
   };
 

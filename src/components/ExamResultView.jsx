@@ -52,6 +52,15 @@ import defaultLogo from '../greenfield_logo.webp';
 import './ExamResultView.css';
 import { calculateStudentResult } from '../utils/resultCalculationEngine.js';
 import ExamConfigModal from './ExamConfigModal.jsx';
+import PostExamPromotionModal from './PostExamPromotionModal.jsx';
+import {
+  POST_EXAM_OPERATION_TYPES,
+  POST_EXAM_STATUSES,
+  POST_EXAM_STATUS_META,
+  deriveOperationStatus,
+  derivePostExamStatus,
+  normalizePostExamConfig,
+} from '../utils/postExamPromotion.js';
 import { loadGroupSubjectsFromFirestore, subscribeToGroupSubjects } from '../api/groupSubjects.js';
 import { saveDynamicExamChanges, doesSubjectMatch, resolveSubjectId, getEligibleGroupSubjectsForExam } from '../api/subjectCascadeService.js';
 import {
@@ -405,9 +414,12 @@ export default function ExamResultView({
   const [examScopedResults, setExamScopedResults] = useState([]);
   const [isLoadingExamData, setIsLoadingExamData] = useState(false);
   const [examDataError, setExamDataError] = useState('');
+  const [examDataReloadTick, setExamDataReloadTick] = useState(0);
   const [isSyncingParticipants, setIsSyncingParticipants] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
+  const [showPromotionModal, setShowPromotionModal] = useState(false);
+  const [promotionModalTab, setPromotionModalTab] = useState('preview');
   const [tabulationPaperSize, setTabulationPaperSize] = useState('a4'); // 'a4' | 'a3'
   const [optionalConfig, setOptionalConfig] = useState(() => readOptionalConfigLocal(activeSchoolId));
   const [groupSubjectsDocs, setGroupSubjectsDocs] = useState([]);
@@ -700,7 +712,7 @@ export default function ExamResultView({
 
     // Replace permanent full-collection `results` onSnapshot with targeted one-time fetch on mount/directory
     // to prevent retaining all exams' documents & large Base64 strings permanently in mobile WebView heap.
-    Promise.resolve(getAllResults(activeSchoolId))
+    Promise.resolve(getAllResults(activeSchoolId, { throwOnError: true }))
       .then((docs) => {
         if (!active) return;
         setHasLoadedExamsRemote(true);
@@ -1114,7 +1126,7 @@ export default function ExamResultView({
     let participantsLoaded = !isFirebaseActive;
     let resultsLoaded = !isFirebaseActive;
     const maybeClearLoading = () => {
-      if (active && requestSeq === examDataRequestSeqRef.current && (participantsLoaded || resultsLoaded)) {
+      if (active && requestSeq === examDataRequestSeqRef.current && participantsLoaded && resultsLoaded) {
         setIsLoadingExamData(false);
       }
     };
@@ -1134,6 +1146,8 @@ export default function ExamResultView({
         const code = String(err?.code || '').toLowerCase();
         if (code.includes('permission')) {
           setExamDataError('Permission denied while loading exam participants.');
+        } else {
+          setExamDataError('Unable to load examination participants. Please try again.');
         }
         maybeClearLoading();
       },
@@ -1151,6 +1165,7 @@ export default function ExamResultView({
           return { key, id: key, resultId: key, ...data };
         });
         setExamScopedResults(docs);
+        setExamDataError('');
         maybeClearLoading();
       },
       (err) => {
@@ -1161,7 +1176,7 @@ export default function ExamResultView({
         if (code.includes('permission')) {
           setExamDataError('Permission denied while loading exam results.');
         } else {
-          setExamDataError('Unable to reach Firestore right now. Showing available cached data.');
+          setExamDataError('Unable to load examination results (Unable to reach Firestore right now). Please try again.');
         }
         maybeClearLoading();
       },
@@ -1173,7 +1188,7 @@ export default function ExamResultView({
       if (typeof unsubParticipants === 'function') unsubParticipants();
       if (typeof unsubExamRes === 'function') unsubExamRes();
     };
-  }, [activeExamId, activeSchoolId, examRouteStatus]);
+  }, [activeExamId, activeSchoolId, examRouteStatus, examDataReloadTick]);
 
   // Preset search class, locked group, and entry form meta when selecting exam session
   useEffect(() => {
@@ -1432,6 +1447,7 @@ export default function ExamResultView({
     if (firestoreKeys.length > 0) {
       const firestoreSet = new Set(firestoreKeys);
       setFirestoreResults(prev => prev.filter(r => !firestoreSet.has(r.key || r.id)));
+      setExamScopedResults(prev => prev.filter(r => !firestoreSet.has(r.key || r.id || r.resultId)));
     }
     if (generatedKeys.length > 0) {
       setDeletedResultKeys(prev => [...new Set([...prev, ...generatedKeys])]);
@@ -1473,6 +1489,7 @@ export default function ExamResultView({
 
     if (source === 'firestore') {
       setFirestoreResults(prev => prev.filter(r => (r.key || r.id) !== resultKey));
+      setExamScopedResults(prev => prev.filter(r => (r.key || r.id || r.resultId) !== resultKey));
       deleteResultEntry(resultKey, activeSchoolId).catch(err => {
         console.warn('Could not delete result from Firestore:', err);
       });
@@ -1559,10 +1576,29 @@ export default function ExamResultView({
         } else {
           await saveResultEntry(updatedResult, activeSchoolId);
         }
+        const savedTimestamp = new Date().toISOString();
+        const savedResult = {
+          ...updatedResult,
+          id: editingResultKey,
+          resultId: editingResultKey,
+          updatedAt: savedTimestamp,
+        };
         setEnteredResults(prev => prev.map(result => result.key === editingResultKey ? {
           ...result,
-          ...updatedResult,
+          ...savedResult,
         } : result));
+        setFirestoreResults(prev => {
+          const exists = prev.some(r => (r.key || r.id || r.resultId) === editingResultKey);
+          return exists
+            ? prev.map(r => (r.key || r.id || r.resultId) === editingResultKey ? { ...r, ...savedResult } : r)
+            : [savedResult, ...prev];
+        });
+        setExamScopedResults(prev => {
+          const exists = prev.some(r => (r.key || r.id || r.resultId) === editingResultKey);
+          return exists
+            ? prev.map(r => (r.key || r.id || r.resultId) === editingResultKey ? { ...r, ...savedResult } : r)
+            : [savedResult, ...prev];
+        });
       } else {
         const examIdToSave = selectedExamSession?.examId || selectedExamSession?.id || selectedExamSession?.key || 'current';
         const consistentStudentId = String(entryMeta.studentId || '').trim() || cleanSlug(`${entryMeta.class}-${entryMeta.roll}-${entryMeta.name}`, 'stu');
@@ -1624,7 +1660,27 @@ export default function ExamResultView({
               : saveResultEntry({ ...result, schoolId: activeSchoolId, key }, activeSchoolId)
           )
         );
-        const allUpdatedResults = [...(enteredResults || []), ...(firestoreResults || []), ...newRows];
+        const savedTimestamp = new Date().toISOString();
+        const normalizedNewRows = newRows.map((row) => ({
+          ...row,
+          id: row.key,
+          resultId: row.key,
+          updatedAt: savedTimestamp,
+        }));
+        const upsertRows = (prevList) => {
+          const map = new Map();
+          (Array.isArray(prevList) ? prevList : []).forEach((item) => {
+            if (!item) return;
+            const k = item.key || item.id || item.resultId;
+            if (k) map.set(k, item);
+          });
+          normalizedNewRows.forEach((row) => map.set(row.key, row));
+          return Array.from(map.values());
+        };
+        setEnteredResults(upsertRows);
+        setFirestoreResults(upsertRows);
+        setExamScopedResults(upsertRows);
+        const allUpdatedResults = [...(enteredResults || []), ...(firestoreResults || []), ...normalizedNewRows];
         saveTeacherPanelData({ storedResults: allUpdatedResults }, activeSchoolId).catch(() => { });
       }
     } catch (err) {
@@ -1651,16 +1707,21 @@ export default function ExamResultView({
     if (!activeExamId) return [];
     const examMatcher = selectedExamSession || activeExamId;
     const map = new Map();
-    (allResults || []).forEach((r) => {
+    const putRecord = (r) => {
       if (!r) return;
-      if (!doesExamIdMatch(r, examMatcher)) return;
       const k = r.key || r.id || r.resultId || `${r.studentId || r.roll || ''}-${r.subject || ''}`;
-      map.set(k, r);
+      const existing = map.get(k);
+      if (!existing || String(r.updatedAt || '') >= String(existing.updatedAt || '')) {
+        map.set(k, r);
+      }
+    };
+    (allResults || []).forEach((r) => {
+      if (!r || !doesExamIdMatch(r, examMatcher)) return;
+      putRecord(r);
     });
     (examScopedResults || []).forEach((r) => {
       if (!r) return;
-      const k = r.key || r.id || r.resultId || `${r.studentId || r.roll || ''}-${r.subject || ''}`;
-      map.set(k, r);
+      putRecord(r);
     });
     return Array.from(map.values());
   }, [activeExamId, selectedExamSession, allResults, examScopedResults]);
@@ -2569,7 +2630,9 @@ export default function ExamResultView({
     if (typeof window === 'undefined') return;
     const element = document.querySelector('.transcript-container');
     await ensureBengaliFontsLoaded();
-    if (!element || containsBengali(element.textContent || '')) {
+    // In Electron Desktop, always use the native vector print pipeline (supports Bengali ligatures,
+    // proper A4 portrait CSS, zero popup/blob-iframe bugs, and guaranteed afterprint cleanup).
+    if (window.electronAPI?.isElectron || !element || containsBengali(element.textContent || '')) {
       await _triggerMarksheetPrint();
       return;
     }
@@ -2742,6 +2805,82 @@ export default function ExamResultView({
     if (typeof window === 'undefined') return;
     const element = document.querySelector('.transcript-container');
     await ensureBengaliFontsLoaded();
+
+    // In Electron Desktop, use native vector printToPDF + Windows Save As dialog
+    // so Bengali fonts, borders, colors, and A4 portrait layout match print output crisply.
+    if (window.electronAPI?.savePDF) {
+      const studentName = (selectedStudent?.name || 'Student').replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
+      const className = (selectedStudent?.class || 'Class').replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
+      const rollNo = (selectedStudent?.roll || '0').toString().trim();
+      const filename = `${studentName}_Official_Marksheet_Class${className}_Roll${rollNo}.pdf`;
+
+      document.body.classList.remove('print-mode-tabulation');
+      document.body.classList.add('print-mode-transcript');
+      const styleEl = document.createElement('style');
+      styleEl.id = 'marksheet-portrait-override-pdf';
+      styleEl.textContent = `
+        @media print {
+          @page { size: A4 portrait !important; margin: 2mm !important; }
+          @page portrait-page { size: A4 portrait !important; margin: 2mm !important; }
+          body.print-mode-transcript .mark-sheet-no-print,
+          body.print-mode-transcript .mark-sheet-actions,
+          body.print-mode-transcript .mark-sheet-screen-only,
+          body.print-mode-transcript .print-trigger-bar {
+            display: none !important;
+            visibility: hidden !important;
+            height: 0 !important;
+          }
+          body.print-mode-transcript .mark-sheet-screen-hidden {
+            display: block !important;
+            visibility: visible !important;
+            width: 100% !important;
+          }
+          body.print-mode-transcript .transcript-container {
+            zoom: 1.0 !important;
+            transform: none !important;
+            width: 100% !important;
+            min-height: 291mm !important;
+            height: 291mm !important;
+            max-height: 291mm !important;
+            box-sizing: border-box !important;
+            margin: 0 auto !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+        }
+      `;
+      document.head.appendChild(styleEl);
+      try {
+        setIsPrintingPdf(true);
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const res = await window.electronAPI.savePDF({
+          filename,
+          dialogTitle: 'Save Student Marksheet as PDF',
+          pageSize: 'A4',
+          landscape: false,
+          printBackground: true,
+          preferCSSPageSize: true,
+          margins: { top: 0.08, bottom: 0.08, left: 0.08, right: 0.08 },
+        });
+        if (res?.cancelled) {
+          return;
+        }
+        if (res && !res.ok) {
+          console.error('[Electron PDF] Failed to save marksheet PDF:', res.reason);
+          showAlert(res.reason || 'Could not save the marksheet PDF. Please try again.', 'Save PDF Failed', 'error');
+        }
+      } catch (err) {
+        console.error('[Electron PDF] Unexpected error saving marksheet PDF:', err);
+        showAlert(err?.message || 'An unexpected error occurred while saving the marksheet PDF.', 'Save PDF Failed', 'error');
+      } finally {
+        document.body.classList.remove('print-mode-transcript');
+        const el = document.getElementById('marksheet-portrait-override-pdf');
+        if (el) el.remove();
+        setIsPrintingPdf(false);
+      }
+      return;
+    }
+
     if (!element || containsBengali(element.textContent || '')) {
       await _triggerMarksheetPrint();
       return;
@@ -2877,21 +3016,45 @@ export default function ExamResultView({
   };
 
   const [isPrintingTabulation, setIsPrintingTabulation] = useState(false);
+  const [isSavingTabulationPdf, setIsSavingTabulationPdf] = useState(false);
+  const [showSavePdfMenu, setShowSavePdfMenu] = useState(false);
+  const [tabulationPdfFeedback, setTabulationPdfFeedback] = useState(null);
+  const savePdfMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!showSavePdfMenu) return undefined;
+    const handleOutsideClick = (e) => {
+      if (savePdfMenuRef.current && !savePdfMenuRef.current.contains(e.target)) {
+        setShowSavePdfMenu(false);
+      }
+    };
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setShowSavePdfMenu(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [showSavePdfMenu]);
 
   /**
-   * handlePrintTabulation
-   * Hides all DOM siblings of the tabulation sheet's ancestor chain so only
-   * the sheet is in layout — allows multi-page pagination with position:static.
+   * prepareTabulationPrint
+   * Shared DOM preparation used by both Print Tabulation Sheet and Save PDF
+   * so both produce the exact same full printable document.
    */
-  const handlePrintTabulation = useCallback(async () => {
-    if (typeof window === 'undefined') return;
+  const prepareTabulationPrint = useCallback(async ({ includeNamedPageOverride = false } = {}) => {
+    if (typeof window === 'undefined') return null;
     setIsPrintingTabulation(true);
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 60));
     await ensureBengaliFontsLoaded();
     const sheet = tabulationRef.current;
-    if (!sheet) { window.print(); return; }
+    if (!sheet) {
+      return null;
+    }
 
-    // Ensure all images (institution logo) inside tabulation sheet are fully loaded before printing
+    // Ensure all images (institution logo) inside tabulation sheet are fully loaded before printing/PDF
     const imgs = Array.from(sheet.querySelectorAll('img'));
     if (imgs.length > 0) {
       await Promise.race([
@@ -2905,25 +3068,25 @@ export default function ExamResultView({
                 })
           )
         ),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
       ]);
     }
 
-    // Adjust colSpan on repeated header row to match ONLY visible print columns (ending at GPA)
+    // Adjust colSpan on repeated header row to match ONLY visible print columns (including RANK, excluding ACTION/select)
     const repeatHeaderTh = sheet.querySelector('.print-header-repeat-row th');
     const prevColSpan = repeatHeaderTh ? repeatHeaderTh.getAttribute('colspan') : null;
     const headRow = sheet.querySelector('.tabulation-table-head-row');
     if (repeatHeaderTh && headRow) {
       const visibleHeadCols = Array.from(headRow.children).filter(
-        (th) => !th.classList.contains('mark-sheet-no-print') && !th.classList.contains('tabulation-print-hide-after-gpa')
+        (th) => !th.classList.contains('mark-sheet-no-print') && th.dataset.colRole !== 'action' && th.dataset.colRole !== 'select'
       ).length;
       if (visibleHeadCols > 0) {
         repeatHeaderTh.setAttribute('colspan', String(visibleHeadCols));
       }
     }
 
-    // Hide .mark-sheet-no-print & .tabulation-print-hide-after-gpa <col> tracks
-    const noPrintCols = Array.from(sheet.querySelectorAll('colgroup col.mark-sheet-no-print, colgroup col.tabulation-print-hide-after-gpa')).map((col) => ({
+    // Hide screen-only .mark-sheet-no-print (ACTION & selection checkbox) <col> tracks
+    const noPrintCols = Array.from(sheet.querySelectorAll('colgroup col.mark-sheet-no-print, colgroup col[data-col-role="action"], colgroup col[data-col-role="select"]')).map((col) => ({
       col,
       display: col.style.display,
       width: col.style.width,
@@ -2935,7 +3098,7 @@ export default function ExamResultView({
 
     // Measure actual text widths using loaded Bengali/English fonts to size each column proportionally
     const visibleCols = Array.from(sheet.querySelectorAll('colgroup col')).filter(
-      (col) => !col.classList.contains('mark-sheet-no-print') && !col.classList.contains('tabulation-print-hide-after-gpa')
+      (col) => !col.classList.contains('mark-sheet-no-print') && col.dataset.colRole !== 'action' && col.dataset.colRole !== 'select'
     );
     const prevColWidths = visibleCols.map((col) => ({ col, width: col.style.width }));
 
@@ -2953,24 +3116,26 @@ export default function ExamResultView({
       const studentFont = '800 10.67px "Noto Serif Bengali", "Times New Roman", system-ui, sans-serif';
       const cellFont = '700 10px "Noto Serif Bengali", "Times New Roman", system-ui, sans-serif';
       const badgeMinPx = measureTextPx('Pending', '800 9.33px system-ui, sans-serif') + 14;
+      const rankMinPx = measureTextPx('RANK', headFont) + 14;
 
       const visibleHeadThs = headRow
         ? Array.from(headRow.children).filter(
-            (th) => !th.classList.contains('mark-sheet-no-print') && !th.classList.contains('tabulation-print-hide-after-gpa')
+            (th) => !th.classList.contains('mark-sheet-no-print') && th.dataset.colRole !== 'action' && th.dataset.colRole !== 'select'
           )
         : [];
       const bodyRows = Array.from(sheet.querySelectorAll('tbody tr'));
 
       const colPxWidths = visibleHeadThs.map((th, colIdx) => {
+        const colRole = th.dataset.colRole || '';
         const headerText = th.textContent?.trim() || '';
-        const isStudentNameCol = colIdx === 1;
+        const isStudentNameCol = colRole === 'student-name' || colIdx === 1;
         let maxW = measureTextPx(headerText, headFont) + 12;
 
         if (isStudentNameCol) {
           maxW = Math.max(maxW, 95);
           bodyRows.forEach((tr) => {
             const visibleTds = Array.from(tr.children).filter(
-              (td) => !td.classList.contains('mark-sheet-no-print') && !td.classList.contains('tabulation-print-hide-after-gpa')
+              (td) => !td.classList.contains('mark-sheet-no-print') && td.dataset.colRole !== 'action' && td.dataset.colRole !== 'select'
             );
             const cell = visibleTds[colIdx];
             if (cell) {
@@ -2978,13 +3143,25 @@ export default function ExamResultView({
               maxW = Math.max(maxW, measureTextPx(nameText, studentFont) + 14);
             }
           });
-        } else if (colIdx >= 5 && colIdx < visibleHeadThs.length - 3) {
+        } else if (colRole === 'subject' || (!colRole && colIdx >= 5 && colIdx < visibleHeadThs.length - 4)) {
           // Subject columns: ensure enough width for complete header AND "Pending" badge
           maxW = Math.max(maxW, badgeMinPx);
+        } else if (colRole === 'rank') {
+          maxW = Math.max(maxW, rankMinPx);
+          bodyRows.forEach((tr) => {
+            const visibleTds = Array.from(tr.children).filter(
+              (td) => !td.classList.contains('mark-sheet-no-print') && td.dataset.colRole !== 'action' && td.dataset.colRole !== 'select'
+            );
+            const cell = visibleTds[colIdx];
+            if (cell) {
+              const txt = cell.textContent?.trim() || '';
+              if (txt) maxW = Math.max(maxW, Math.min(72, measureTextPx(txt, cellFont) + 14));
+            }
+          });
         } else {
           bodyRows.forEach((tr) => {
             const visibleTds = Array.from(tr.children).filter(
-              (td) => !td.classList.contains('mark-sheet-no-print') && !td.classList.contains('tabulation-print-hide-after-gpa')
+              (td) => !td.classList.contains('mark-sheet-no-print') && td.dataset.colRole !== 'action' && td.dataset.colRole !== 'select'
             );
             const cell = visibleTds[colIdx];
             if (cell) {
@@ -3072,7 +3249,10 @@ export default function ExamResultView({
     const pageSizeCss = isA3 ? 'A3 landscape' : 'A4 landscape';
     const pageMarginCss = isA3 ? '6mm 8mm' : '5mm 6mm';
 
-    // Create a targeted print style element for tabulation print
+    // Create a targeted print style element for tabulation print / PDF
+    const existingOverride = document.getElementById('tabulation-print-override');
+    if (existingOverride) existingOverride.remove();
+
     const printStyleEl = document.createElement('style');
     printStyleEl.id = 'tabulation-print-override';
     printStyleEl.textContent = `
@@ -3081,6 +3261,12 @@ export default function ExamResultView({
           size: ${pageSizeCss} !important;
           margin: ${pageMarginCss} !important;
         }
+        ${includeNamedPageOverride ? `
+        @page tabulation-landscape {
+          size: ${pageSizeCss} !important;
+          margin: ${pageMarginCss} !important;
+        }
+        ` : ''}
         html, body {
           width: 100% !important;
           max-width: 100% !important;
@@ -3143,10 +3329,20 @@ export default function ExamResultView({
           break-inside: avoid !important;
           page-break-inside: avoid !important;
         }
-        .results-tabulation-sheet .tabulation-print-hide-after-gpa,
-        .results-tabulation-sheet .mark-sheet-no-print {
+        .results-tabulation-sheet .mark-sheet-no-print,
+        .results-tabulation-sheet [data-col-role="action"],
+        .results-tabulation-sheet [data-col-role="select"] {
           display: none !important;
           width: 0 !important;
+        }
+        .results-tabulation-sheet [data-col-role="rank"] {
+          display: table-cell !important;
+          visibility: visible !important;
+          text-align: center !important;
+          vertical-align: middle !important;
+        }
+        .results-tabulation-sheet col[data-col-role="rank"] {
+          display: table-column !important;
         }
         .results-tabulation-sheet th,
         .results-tabulation-sheet td,
@@ -3178,8 +3374,33 @@ export default function ExamResultView({
         .results-tabulation-sheet .tp-avatar-text {
           display: none !important;
         }
+        .results-tabulation-sheet .tp-badge-rank {
+          background: #d97706 !important;
+          background-image: linear-gradient(135deg, #d97706, #f59e0b) !important;
+          color: #ffffff !important;
+          border: 1px solid #b45309 !important;
+          border-radius: 5px !important;
+          padding: 1px 6px !important;
+          font-size: var(--print-tab-badge-size) !important;
+          font-weight: 800 !important;
+          white-space: nowrap !important;
+          display: inline-flex !important;
+          align-items: center !important;
+          justify-content: center !important;
+          flex-shrink: 0 !important;
+        }
+        .results-tabulation-sheet .tabulation-not-ranked-badge {
+          background: #f1f5f9 !important;
+          color: #475569 !important;
+          border: 1px solid #94a3b8 !important;
+          border-radius: 5px !important;
+          padding: 1px 5px !important;
+          font-size: 6.5pt !important;
+          font-weight: 700 !important;
+          white-space: nowrap !important;
+          display: inline-block !important;
+        }
         .results-tabulation-sheet .tp-badge-light,
-        .results-tabulation-sheet .tp-badge-rank,
         .results-tabulation-sheet .tp-badge-pending,
         .results-tabulation-sheet .grade-badge {
           padding: 1px 5px !important;
@@ -3238,13 +3459,154 @@ export default function ExamResultView({
       prevColWidths.forEach(({ col, width }) => {
         col.style.width = width;
       });
-      window.removeEventListener('afterprint', cleanup);
     };
-    window.addEventListener('afterprint', cleanup);
 
-    // Wait two animation frames so DOM + fonts are settled before print dialog opens
-    requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
+    // Wait two animation frames so DOM + fonts are settled
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    const marginsMm = isA3
+      ? { top: 6, bottom: 6, left: 8, right: 8 }
+      : { top: 5, bottom: 5, left: 6, right: 6 };
+
+    return { cleanup, isA3, pageSize: isA3 ? 'A3' : 'A4', pageSizeCss, pageMarginCss, marginsMm };
   }, [tabulationPaperSize, visibleSubjectColumns.length]);
+
+  /**
+   * handlePrintTabulation
+   * Preserves the existing native print workflow unchanged.
+   */
+  const handlePrintTabulation = useCallback(async () => {
+    if (typeof window === 'undefined') return;
+    const prepared = await prepareTabulationPrint({ includeNamedPageOverride: false });
+    if (!prepared) {
+      setIsPrintingTabulation(false);
+      window.print();
+      return;
+    }
+
+    const onAfterPrint = () => {
+      prepared.cleanup();
+      window.removeEventListener('afterprint', onAfterPrint);
+    };
+    window.addEventListener('afterprint', onAfterPrint);
+    window.print();
+  }, [prepareTabulationPrint]);
+
+  /**
+   * buildTabulationPdfFilename
+   * Generates a meaningful, sanitized Windows PDF filename dynamically.
+   */
+  const buildTabulationPdfFilename = useCallback(() => {
+    const rawClass = searchClass || selectedExamSession?.targetClass || '';
+    const rawGroup = activeExamScope?.examScope === EXAM_SCOPES.CLASS
+      ? ''
+      : (activeExamScope?.groupName || searchGroup || '');
+    const rawExam = selectedExamSession?.name || selectedExamSession?.title || selectedExamSession?.examName || 'Exam';
+    const currentYear = String(new Date().getFullYear());
+
+    const parts = ['Tabulation_Sheet'];
+    if (rawClass) parts.push(`Class_${rawClass}`);
+    if (rawGroup && !isAllGroupsLabel(rawGroup)) parts.push(rawGroup);
+    if (rawExam) parts.push(rawExam);
+    if (!rawExam.includes(currentYear) && !/\b20\d{2}\b/.test(rawExam)) {
+      parts.push(currentYear);
+    }
+
+    const sanitized = parts
+      .join('_')
+      .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[._]+|[._]+$/g, '')
+      .slice(0, 160);
+
+    return `${sanitized || 'Tabulation_Sheet'}.pdf`;
+  }, [searchClass, searchGroup, activeExamScope, selectedExamSession]);
+
+  /**
+   * handleSaveTabulationPDF
+   * Generates a PDF of the exact printable Tabulation Sheet via Electron's printToPDF()
+   * and opens the native Windows Save As dialog immediately (defaulting to Downloads),
+   * or saves directly to Downloads when mode === 'downloads'.
+   */
+  const handleSaveTabulationPDF = useCallback(async (mode = 'custom') => {
+    if (typeof window === 'undefined') return;
+    if (isSavingTabulationPdf || isPrintingTabulation) return;
+
+    setShowSavePdfMenu(false);
+    setTabulationPdfFeedback(null);
+
+    const hasElectronPdf =
+      typeof window.electronAPI?.saveTabulationPDFToDownloads === 'function' &&
+      typeof window.electronAPI?.saveTabulationPDFCustom === 'function';
+
+    // Non-Electron web fallback: open browser print-to-PDF workflow
+    if (!hasElectronPdf) {
+      await handlePrintTabulation();
+      return;
+    }
+
+    setIsSavingTabulationPdf(true);
+    let prepared = null;
+    try {
+      prepared = await prepareTabulationPrint({ includeNamedPageOverride: true });
+      if (!prepared) {
+        throw new Error('Tabulation sheet content is not ready to export.');
+      }
+
+      const filename = buildTabulationPdfFilename();
+      const options = {
+        filename,
+        dialogTitle: 'Save Tabulation Sheet as PDF',
+        pageSize: prepared.pageSize,
+        landscape: true,
+        printBackground: true,
+        preferCSSPageSize: true,
+        marginsMm: prepared.marginsMm,
+      };
+
+      const result = mode === 'custom'
+        ? await window.electronAPI.saveTabulationPDFCustom(options)
+        : await window.electronAPI.saveTabulationPDFToDownloads(options);
+
+      if (result?.cancelled) {
+        return;
+      }
+
+      if (result?.ok) {
+        setTabulationPdfFeedback({
+          type: 'success',
+          fileName: result.fileName || filename,
+          filePath: result.filePath || '',
+          message: mode === 'downloads'
+            ? `Saved to Downloads: ${result.fileName || filename}`
+            : `Saved PDF: ${result.fileName || filename}`,
+        });
+      } else {
+        const errMsg = result?.reason || 'Could not save the PDF file. Please try again.';
+        setTabulationPdfFeedback({ type: 'error', message: errMsg });
+        showAlert(errMsg, 'Save PDF Failed', 'error');
+      }
+    } catch (err) {
+      const errMsg = err?.message || 'An unexpected error occurred while generating the PDF.';
+      setTabulationPdfFeedback({ type: 'error', message: errMsg });
+      showAlert(errMsg, 'Save PDF Failed', 'error');
+    } finally {
+      if (prepared && typeof prepared.cleanup === 'function') {
+        prepared.cleanup();
+      } else {
+        setIsPrintingTabulation(false);
+      }
+      setIsSavingTabulationPdf(false);
+    }
+  }, [
+    isSavingTabulationPdf,
+    isPrintingTabulation,
+    prepareTabulationPrint,
+    buildTabulationPdfFilename,
+    handlePrintTabulation,
+    showAlert,
+  ]);
 
   const selectedStudent = useMemo(() => {
     const student = rankedFilteredResults.find(student => student.key === selectedStudentKey) || null;
@@ -3944,20 +4306,20 @@ export default function ExamResultView({
               const subPct = Math.max(3, (100 - fixedPct) / subCount);
               return (
                 <colgroup>
-                  {!readOnly && selectionMode && <col className="mark-sheet-no-print" style={{ width: '3%' }} />}
-                  <col style={{ width: '3.2%' }} />
-                  <col style={{ width: `${namePct}%` }} />
-                  <col style={{ width: '6%' }} />
-                  <col style={{ width: '4%' }} />
-                  <col style={{ width: '6.3%' }} />
+                  {!readOnly && selectionMode && <col className="mark-sheet-no-print" data-col-role="select" style={{ width: '3%' }} />}
+                  <col data-col-role="sl" style={{ width: '3.2%' }} />
+                  <col data-col-role="student-name" style={{ width: `${namePct}%` }} />
+                  <col data-col-role="class" style={{ width: '6%' }} />
+                  <col data-col-role="roll" style={{ width: '4%' }} />
+                  <col data-col-role="group" style={{ width: '6.3%' }} />
                   {visibleSubjectColumns.map((sub) => (
-                    <col key={sub} style={{ width: `${subPct.toFixed(2)}%` }} />
+                    <col key={sub} data-col-role="subject" style={{ width: `${subPct.toFixed(2)}%` }} />
                   ))}
-                  <col style={{ width: '5.2%' }} />
-                  <col style={{ width: '4.8%' }} />
-                  <col style={{ width: '5.2%' }} />
-                  <col className="tabulation-print-hide-after-gpa" style={{ width: '4.3%' }} />
-                  <col className="mark-sheet-no-print tabulation-print-hide-after-gpa" style={{ width: '6%' }} />
+                  <col data-col-role="total" style={{ width: '5.2%' }} />
+                  <col data-col-role="average" style={{ width: '4.8%' }} />
+                  <col data-col-role="gpa" style={{ width: '5.2%' }} />
+                  <col data-col-role="rank" style={{ width: '4.3%' }} />
+                  <col className="mark-sheet-no-print" data-col-role="action" style={{ width: '6%' }} />
                 </colgroup>
               );
             })()}
@@ -4024,20 +4386,20 @@ export default function ExamResultView({
               </tr>
 
               <tr className="tabulation-table-head-row" style={{ background: 'linear-gradient(135deg, #1a2e4a, #1e3a8a)', borderBottom: 'none' }}>
-                {!readOnly && selectionMode && <th style={{ padding: '14px 12px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.select')}</th>}
-                <th style={{ padding: '14px 10px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap', width: '36px' }}>SL</th>
-                <th style={{ padding: '14px 18px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.studentName')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.class')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.roll')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.group')}</th>
+                {!readOnly && selectionMode && <th className="mark-sheet-no-print" data-col-role="select" style={{ padding: '14px 12px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.select')}</th>}
+                <th data-col-role="sl" style={{ padding: '14px 10px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap', width: '36px' }}>SL</th>
+                <th data-col-role="student-name" style={{ padding: '14px 18px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.studentName')}</th>
+                <th data-col-role="class" style={{ padding: '14px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.class')}</th>
+                <th data-col-role="roll" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.roll')}</th>
+                <th data-col-role="group" style={{ padding: '14px 16px', textAlign: 'left', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.group')}</th>
                 {visibleSubjectColumns.map((subject) => (
-                  <th key={subject} style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{subject}</th>
+                  <th key={subject} data-col-role="subject" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{subject}</th>
                 ))}
-                <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.total')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.avg')}</th>
-                <th style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.gpa')}</th>
-                <th className="tabulation-print-hide-after-gpa" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.rank')}</th>
-                <th className="mark-sheet-no-print tabulation-print-hide-after-gpa" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.action')}</th>
+                <th data-col-role="total" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.total')}</th>
+                <th data-col-role="average" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.avg')}</th>
+                <th data-col-role="gpa" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.gpa')}</th>
+                <th data-col-role="rank" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#fde68a', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.rank')}</th>
+                <th className="mark-sheet-no-print" data-col-role="action" style={{ padding: '14px 16px', textAlign: 'center', fontSize: '11px', fontWeight: '700', color: '#93c5fd', textTransform: 'uppercase', letterSpacing: '.06em', whiteSpace: 'nowrap' }}>{t('results.action')}</th>
               </tr>
             </thead>
             <tbody>
@@ -4047,9 +4409,27 @@ export default function ExamResultView({
                     {isLoadingExamData ? (
                       <span>⏳ Loading examination results...</span>
                     ) : examDataError ? (
-                      <span style={{ color: '#b91c1c' }}>⚠️ {examDataError}</span>
-                    ) : activeExamScope?.examScope === EXAM_SCOPES.INVALID ? (
-                      <span style={{ color: '#b91c1c' }}>⚠️ {activeExamScope.error || 'This examination has an invalid class or group configuration.'}</span>
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+                        <span style={{ color: '#b91c1c' }}>⚠️ {examDataError}</span>
+                        <button
+                          type="button"
+                          onClick={() => setExamDataReloadTick((tick) => tick + 1)}
+                          style={{
+                            padding: '6px 14px',
+                            borderRadius: '8px',
+                            border: '1px solid #fca5a5',
+                            background: '#fef2f2',
+                            color: '#b91c1c',
+                            fontWeight: '700',
+                            fontSize: '12.5px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : activeExamScope && !activeExamScope.isValid ? (
+                      <span style={{ color: '#b91c1c' }}>⚠️ {activeExamScope.configErrorMessage || 'This examination has an invalid class or group configuration.'}</span>
                     ) : studentResults.length > 0 ? (
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
                         <span>{t('results.noResultFound')}</span>
@@ -4092,7 +4472,7 @@ export default function ExamResultView({
                     onMouseLeave={e => e.currentTarget.style.backgroundColor = rowIdx % 2 === 0 ? '#fff' : '#f8fafc'}
                   >
                     {!readOnly && selectionMode && (
-                      <td style={{ padding: '12px 14px', textAlign: 'center' }}>
+                      <td className="mark-sheet-no-print" data-col-role="select" style={{ padding: '12px 14px', textAlign: 'center' }}>
                         <input
                           type="checkbox"
                           checked={isStudentSelected(row.selectableSubjects)}
@@ -4204,25 +4584,28 @@ export default function ExamResultView({
                         <span className="tp-badge-pending" style={{ background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5' }}>{t('results.fail')}</span>
                       )}
                     </td>
-                    <td className="tp-cell-nowrap tp-cell-center tabulation-print-hide-after-gpa" style={{ padding: '12px 14px' }}>
+                    <td data-col-role="rank" className="tp-cell-nowrap tp-cell-center" style={{ padding: '12px 14px' }}>
                       {row.position ? (
                         <span className="tp-badge-rank">#{row.position}</span>
                       ) : (
-                        <span style={{
-                          display: 'inline-block',
-                          padding: '3px 8px',
-                          borderRadius: '10px',
-                          background: '#f1f5f9',
-                          color: '#64748b',
-                          fontSize: '11px',
-                          fontWeight: '700',
-                          border: '1px solid #cbd5e1'
-                        }}>
+                        <span
+                          className="tabulation-not-ranked-badge"
+                          style={{
+                            display: 'inline-block',
+                            padding: '3px 8px',
+                            borderRadius: '10px',
+                            background: '#f1f5f9',
+                            color: '#64748b',
+                            fontSize: '11px',
+                            fontWeight: '700',
+                            border: '1px solid #cbd5e1'
+                          }}
+                        >
                           {t('common.notRanked')}
                         </span>
                       )}
                     </td>
-                    <td className="mark-sheet-no-print tabulation-print-hide-after-gpa tp-cell-center" style={{ padding: '12px 14px' }}>
+                    <td data-col-role="action" className="mark-sheet-no-print tp-cell-center" style={{ padding: '12px 14px' }}>
                       <button
                         type="button"
                         onClick={(event) => {
@@ -4366,10 +4749,75 @@ export default function ExamResultView({
           <span>Date of Publication: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
         </div>
 
+        {/* ── Screen-Only Save PDF Feedback Banner ── */}
+        {tabulationPdfFeedback && (
+          <div
+            className="mark-sheet-no-print"
+            role={tabulationPdfFeedback.type === 'error' ? 'alert' : 'status'}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+              padding: '10px 16px',
+              marginTop: '12px',
+              borderRadius: '10px',
+              border: tabulationPdfFeedback.type === 'success' ? '1.5px solid #86efac' : '1.5px solid #fca5a5',
+              background: tabulationPdfFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
+              color: tabulationPdfFeedback.type === 'success' ? '#166534' : '#991b1b',
+              fontSize: '13px',
+              fontWeight: '700',
+            }}
+          >
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span>{tabulationPdfFeedback.type === 'success' ? '✅' : '⚠️'}</span>
+              <span>{tabulationPdfFeedback.message}</span>
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              {tabulationPdfFeedback.type === 'success' && tabulationPdfFeedback.filePath && window.electronAPI?.openSavedPDFFolder && (
+                <button
+                  type="button"
+                  onClick={() => window.electronAPI.openSavedPDFFolder(tabulationPdfFeedback.filePath)}
+                  style={{
+                    padding: '5px 12px',
+                    borderRadius: '7px',
+                    border: '1px solid #16a34a',
+                    background: '#ffffff',
+                    color: '#15803d',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    fontWeight: '700',
+                  }}
+                >
+                  Open Folder
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setTabulationPdfFeedback(null)}
+                aria-label="Dismiss notification"
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  fontSize: '15px',
+                  fontWeight: '800',
+                  padding: '2px 6px',
+                  lineHeight: 1,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ── Screen-Only Bottom Action Toolbar ── */}
         <div className="results-list-actions mark-sheet-no-print" style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '10px', padding: '14px 18px', background: '#f8fafc', border: '1.5px solid #e2e8f0', borderTop: '1px solid #e2e8f0', flexWrap: 'wrap', borderRadius: '14px', marginTop: '16px' }}>
           {selectionMode && <span style={{ marginRight: 'auto', color: '#1a2e4a', fontSize: '13px', fontWeight: '700' }}>{selectedResultKeys.length} selected</span>}
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <label htmlFor="tabulation-paper-select" style={{ fontSize: 12, fontWeight: 700, color: '#475569' }}>
               Paper:
             </label>
@@ -4377,6 +4825,7 @@ export default function ExamResultView({
               id="tabulation-paper-select"
               value={tabulationPaperSize}
               onChange={(e) => setTabulationPaperSize(e.target.value)}
+              disabled={isSavingTabulationPdf}
               style={{
                 padding: '7px 10px',
                 borderRadius: 8,
@@ -4399,13 +4848,162 @@ export default function ExamResultView({
           <button
             type="button"
             onClick={handlePrintTabulation}
-            style={{ padding: '9px 18px', borderRadius: '9px', border: 'none', background: '#0284c7', color: '#fff', cursor: 'pointer', fontWeight: '700', fontSize: '13px', boxShadow: '0 2px 8px rgba(2,132,199,0.25)' }}
+            disabled={isSavingTabulationPdf}
+            style={{ padding: '9px 18px', borderRadius: '9px', border: 'none', background: '#0284c7', color: '#fff', cursor: isSavingTabulationPdf ? 'not-allowed' : 'pointer', opacity: isSavingTabulationPdf ? 0.65 : 1, fontWeight: '700', fontSize: '13px', boxShadow: '0 2px 8px rgba(2,132,199,0.25)', whiteSpace: 'nowrap' }}
           >
             🖨️ Print Tabulation Sheet
           </button>
-          <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: '600' }}>
-            💡 Enable &ldquo;Background graphics&rdquo; in Chrome Print to keep all colors in PDF.
-          </span>
+
+          {/* ── Dedicated Save PDF Split Button (Native Save As dialog default + Quick Downloads option) ── */}
+          <div ref={savePdfMenuRef} style={{ position: 'relative', display: 'inline-flex', alignItems: 'stretch' }}>
+            <button
+              type="button"
+              onClick={() => handleSaveTabulationPDF('custom')}
+              disabled={isSavingTabulationPdf || isPrintingTabulation}
+              title="Choose where to save the Tabulation Sheet PDF"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '7px',
+                padding: '9px 16px',
+                borderRadius: '9px 0 0 9px',
+                border: 'none',
+                background: isSavingTabulationPdf ? '#047857' : '#059669',
+                color: '#ffffff',
+                cursor: (isSavingTabulationPdf || isPrintingTabulation) ? 'not-allowed' : 'pointer',
+                opacity: (isSavingTabulationPdf || isPrintingTabulation) ? 0.8 : 1,
+                fontWeight: '700',
+                fontSize: '13px',
+                boxShadow: '0 2px 8px rgba(5,150,105,0.28)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {isSavingTabulationPdf ? (
+                <span aria-hidden="true" style={{ fontSize: '13px' }}>⏳</span>
+              ) : (
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              )}
+              <span>{isSavingTabulationPdf ? 'Generating PDF...' : 'Save PDF'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSavePdfMenu((prev) => !prev)}
+              disabled={isSavingTabulationPdf || isPrintingTabulation}
+              aria-label="More Save PDF options"
+              aria-haspopup="menu"
+              aria-expanded={showSavePdfMenu}
+              title="More save options"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: '9px 10px',
+                borderRadius: '0 9px 9px 0',
+                border: 'none',
+                borderLeft: '1px solid rgba(255,255,255,0.32)',
+                background: isSavingTabulationPdf ? '#065f46' : '#047857',
+                color: '#ffffff',
+                cursor: (isSavingTabulationPdf || isPrintingTabulation) ? 'not-allowed' : 'pointer',
+                opacity: (isSavingTabulationPdf || isPrintingTabulation) ? 0.8 : 1,
+                fontWeight: '700',
+                fontSize: '11px',
+                boxShadow: '0 2px 8px rgba(5,150,105,0.28)',
+              }}
+            >
+              ▾
+            </button>
+            {showSavePdfMenu && (
+              <div
+                role="menu"
+                style={{
+                  position: 'absolute',
+                  bottom: 'calc(100% + 6px)',
+                  right: 0,
+                  minWidth: '215px',
+                  background: '#ffffff',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '10px',
+                  boxShadow: '0 10px 25px rgba(15,23,42,0.16)',
+                  padding: '5px',
+                  zIndex: 60,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '2px',
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleSaveTabulationPDF('custom')}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    width: '100%',
+                    padding: '9px 12px',
+                    borderRadius: '7px',
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#0f172a',
+                    fontSize: '12.5px',
+                    fontWeight: '700',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = '#eff6ff'; e.currentTarget.style.color = '#1e40af'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#0f172a'; }}
+                >
+                  <span>📁</span>
+                  <span>Choose Save Location...</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleSaveTabulationPDF('downloads')}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    width: '100%',
+                    padding: '9px 12px',
+                    borderRadius: '7px',
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#0f172a',
+                    fontSize: '12.5px',
+                    fontWeight: '700',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = '#ecfdf5'; e.currentTarget.style.color = '#065f46'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#0f172a'; }}
+                >
+                  <span>📥</span>
+                  <span>Save to Downloads</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {!window.electronAPI?.isElectron && (
+            <span style={{ fontSize: '11.5px', color: '#475569', fontWeight: '600' }}>
+              💡 Enable &ldquo;Background graphics&rdquo; in Chrome Print to keep all colors in PDF.
+            </span>
+          )}
           {!readOnly && selectionMode && (
             <button
               type="button"
@@ -6395,10 +6993,15 @@ export default function ExamResultView({
                     </div>
                   `;
                 }).join('');
-                const win = window.open('', '_blank');
-                if (win) {
-                  win.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(examTitle)} - ${escapeHtml(scopeGroup)} Marksheets</title><style>@page{size:A4 portrait;margin:10mm;}body{font-family:'Times New Roman',Georgia,serif;margin:0;padding:12px;}.batch-marksheet-page:last-child{page-break-after:auto;}@media print{.no-print{display:none!important;}body{padding:0;}}</style></head><body><div class="no-print" style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;margin-bottom:16px;font-family:system-ui,sans-serif;"><strong>${escapeHtml(examTitle)} (${escapeHtml(selectedExamSession.targetClass)} · ${escapeHtml(scopeGroup)}) — ${overviewRows.length} Marksheets</strong><button onclick="window.print()" style="background:#1d4ed8;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;">🖨️ Print / Save PDF</button></div>${pagesHtml}</body></html>`);
-                  win.document.close();
+                const batchHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(examTitle)} - ${escapeHtml(scopeGroup)} Marksheets</title><style>@font-face{font-family:'Noto Serif Bengali';src:url('/fonts/NotoSerifBengali-Regular.ttf') format('truetype');font-weight:400;unicode-range:U+0980-09FF,U+200C-200D,U+25CC;}@font-face{font-family:'Noto Serif Bengali';src:url('/fonts/NotoSerifBengali-Bold.ttf') format('truetype');font-weight:700;unicode-range:U+0980-09FF,U+200C-200D,U+25CC;}@page{size:A4 portrait;margin:10mm;}body{font-family:'Times New Roman',Georgia,'Noto Serif Bengali',serif;margin:0;padding:12px;-webkit-print-color-adjust:exact;print-color-adjust:exact;}.batch-marksheet-page:last-child{page-break-after:auto;}@media print{.no-print{display:none!important;}body{padding:0;}}</style></head><body><div class="no-print" style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;margin-bottom:16px;font-family:system-ui,sans-serif;"><strong>${escapeHtml(examTitle)} (${escapeHtml(selectedExamSession.targetClass)} · ${escapeHtml(scopeGroup)}) — ${overviewRows.length} Marksheets</strong><div style="display:flex;gap:8px;"><button onclick="if(window.electronAPI&&window.electronAPI.savePDF){window.electronAPI.savePDF({filename:'${escapeHtml(examTitle)}_Marksheets.pdf',pageSize:'A4',landscape:false});}else{window.print();}" style="background:#0f766e;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;">💾 Save PDF</button><button onclick="if(window.electronAPI&&window.electronAPI.print){window.electronAPI.print({printBackground:true,pageSize:'A4',landscape:false});}else{window.print();}" style="background:#1d4ed8;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;">🖨️ Print All</button></div></div>${pagesHtml}</body></html>`;
+                if (window.electronAPI?.printHtmlWindow) {
+                  window.electronAPI.printHtmlWindow(batchHtml, `${examTitle} - ${scopeGroup} Marksheets`);
+                } else {
+                  const win = window.open('', '_blank');
+                  if (win) {
+                    win.document.write(batchHtml);
+                    win.document.close();
+                  }
                 }
               }}
             >
@@ -6578,6 +7181,77 @@ export default function ExamResultView({
                   🔒 Published (v{selectedExamSession.marksheetVersion || 1})
                 </span>
               )}
+              {(() => {
+                const postCfg = normalizePostExamConfig(selectedExamSession);
+                const rollSt = deriveOperationStatus(selectedExamSession, POST_EXAM_OPERATION_TYPES.ROLL_REARRANGEMENT, examStats);
+                const classSt = deriveOperationStatus(selectedExamSession, POST_EXAM_OPERATION_TYPES.CLASS_PROMOTION, examStats);
+                const rollMeta = POST_EXAM_STATUS_META[rollSt] || POST_EXAM_STATUS_META[POST_EXAM_STATUSES.NOT_CONFIGURED];
+                const classMeta = POST_EXAM_STATUS_META[classSt] || POST_EXAM_STATUS_META[POST_EXAM_STATUSES.NOT_CONFIGURED];
+                const callerRole = String(effectiveUser?.role || user?.role || '').toLowerCase();
+                const canRunPromotion = !readOnly && Boolean(
+                  effectiveUser?.isSuperAdmin ||
+                  user?.isSuperAdmin ||
+                  ['admin', 'superadmin', 'principal', 'headmaster'].includes(callerRole)
+                );
+                if (!canRunPromotion && !postCfg.rankPromotionEnabled && !postCfg.classPromotionEnabled) return null;
+                return (
+                  <>
+                    {(postCfg.rankPromotionEnabled || rollSt === POST_EXAM_STATUSES.COMPLETED || rollSt === POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS) && (
+                      <span
+                        title={`Roll Rearrangement: ${rollMeta.label}`}
+                        style={{
+                          background: rollMeta.bg,
+                          color: rollMeta.color,
+                          border: `1px solid ${rollMeta.border}`,
+                          fontSize: '11px',
+                          fontWeight: '800',
+                          padding: '4px 9px',
+                          borderRadius: '8px',
+                        }}
+                      >
+                        🔢 Roll: {rollMeta.label}
+                      </span>
+                    )}
+                    {(postCfg.classPromotionEnabled || classSt === POST_EXAM_STATUSES.COMPLETED || classSt === POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS) && (
+                      <span
+                        title={`Class Promotion: ${classMeta.label}`}
+                        style={{
+                          background: classMeta.bg,
+                          color: classMeta.color,
+                          border: `1px solid ${classMeta.border}`,
+                          fontSize: '11px',
+                          fontWeight: '800',
+                          padding: '4px 9px',
+                          borderRadius: '8px',
+                        }}
+                      >
+                        🎓 Promo: {classMeta.label}
+                      </span>
+                    )}
+                    {canRunPromotion && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPromotionModalTab('actions');
+                          setShowPromotionModal(true);
+                        }}
+                        style={{
+                          background: '#eff6ff',
+                          border: '1.5px solid #3b82f6',
+                          color: '#1d4ed8',
+                          padding: '5px 12px',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                          fontWeight: '700',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Post-Exam Actions
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
               {!readOnly && (
                 <button
                   type="button"
@@ -6773,6 +7447,32 @@ export default function ExamResultView({
                     });
                     setSelectedExamSession(updatedExam);
                     showAlert(nextPublished ? 'Results published and locked.' : 'Results unlocked for correction.', 'Success', 'success');
+                    if (nextPublished) {
+                      const postCfg = normalizePostExamConfig(updatedExam);
+                      const callerRole = String(effectiveUser?.role || user?.role || '').toLowerCase();
+                      const isAdminLike = Boolean(
+                        effectiveUser?.isSuperAdmin ||
+                        user?.isSuperAdmin ||
+                        ['admin', 'superadmin', 'principal', 'headmaster'].includes(callerRole)
+                      );
+                      if (
+                        isAdminLike &&
+                        (postCfg.rankPromotionEnabled || postCfg.classPromotionEnabled) &&
+                        postCfg.status !== POST_EXAM_STATUSES.COMPLETED &&
+                        postCfg.status !== POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS
+                      ) {
+                        const openPreview = await confirm({
+                          title: 'Review Post-Exam Academic Actions?',
+                          message: 'This examination has Rank/Class Promotion enabled. Would you like to open the Post-Exam Actions Preview now to review and confirm student changes?',
+                          confirmText: 'Open Preview',
+                          cancelText: 'Later',
+                        });
+                        if (openPreview) {
+                          setPromotionModalTab('actions');
+                          setShowPromotionModal(true);
+                        }
+                      }
+                    }
                   }}
                   style={{
                     background: selectedExamSession.isPublished ? '#f1f5f9' : '#16a34a',
@@ -6819,8 +7519,29 @@ export default function ExamResultView({
               color: '#991b1b',
               fontSize: '13px',
               fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
             }}>
-              ⚠️ {examDataError}
+              <span>⚠️ {examDataError}</span>
+              <button
+                type="button"
+                onClick={() => setExamDataReloadTick((tick) => tick + 1)}
+                style={{
+                  padding: '4px 12px',
+                  borderRadius: '7px',
+                  border: '1px solid #fca5a5',
+                  background: '#ffffff',
+                  color: '#991b1b',
+                  fontSize: '12px',
+                  fontWeight: '700',
+                  cursor: 'pointer',
+                }}
+              >
+                Retry
+              </button>
             </div>
           )}
 
@@ -6884,6 +7605,31 @@ export default function ExamResultView({
             {selectedStudent ? renderStudentDetails() : renderStudentList()}
           </div>
         </div>
+      )}
+
+      {showPromotionModal && selectedExamSession && (
+        <PostExamPromotionModal
+          exam={selectedExamSession}
+          evaluatedParticipants={allEvaluatedParticipants}
+          classes={classes}
+          schoolProfile={schoolProfile}
+          schoolId={activeSchoolId || 'PROGGA_DEFAULT'}
+          actorId={user?.userId || user?.id || 'admin'}
+          actorName={user?.name || user?.userId || 'Administrator'}
+          initialTab={promotionModalTab}
+          onClose={() => setShowPromotionModal(false)}
+          onCompleted={(result) => {
+            if (result?.exam) {
+              setExamSessions((prev) => {
+                const targetId = result.exam.examId || result.exam.id;
+                const next = prev.map((ex) => ((ex.examId || ex.id) === targetId ? result.exam : ex));
+                saveStoredExamSessions(next, activeSchoolId);
+                return next;
+              });
+              setSelectedExamSession(result.exam);
+            }
+          }}
+        />
       )}
     </div>
   );

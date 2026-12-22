@@ -487,7 +487,8 @@ function buildFirestoreQuery(collectionName, constraints = []) {
 /**
  * Fetch documents matching targeted Firestore query constraints (avoids full collection reads)
  */
-export async function queryDocs(collection, constraints = [], schoolId = 'PROGGA_DEFAULT') {
+export async function queryDocs(collection, constraints = [], schoolId = 'PROGGA_DEFAULT', options = {}) {
+  const { throwOnError = false } = options || {};
   if (!collection || !isFirebaseActive) return [];
   const constraintKey = JSON.stringify(constraints || []);
   const cacheKey = `docs:${collection}:${schoolId}:q:${constraintKey}`;
@@ -497,42 +498,45 @@ export async function queryDocs(collection, constraints = [], schoolId = 'PROGGA
     return cached.data;
   }
 
-  if (inFlightRequests.has(cacheKey)) {
-    return inFlightRequests.get(cacheKey);
+  let fetchPromise = inFlightRequests.get(cacheKey);
+  if (!fetchPromise) {
+    fetchPromise = (async () => {
+      try {
+        await ensureFirebaseAnonymousAuth();
+        const targetQuery = buildFirestoreQuery(collection, constraints);
+        let snap;
+        try {
+          snap = await fsGetDocsFromServer(targetQuery);
+        } catch (serverErr) {
+          const code = String(serverErr?.code || '').toLowerCase();
+          if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+            snap = await fsGetDocs(targetQuery);
+          } else {
+            throw serverErr;
+          }
+        }
+        reportDbSyncHealthy();
+        const list = snap.docs
+          .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
+          .filter((item) => matchesSchoolScope(collection, item, schoolId));
+        readCache.set(cacheKey, { data: list, time: Date.now() });
+        return list;
+      } catch (err) {
+        reportDbSyncError(err, `queryDocs(${collection})`, { collection });
+        console.warn(`[Firebase Firestore queryDocs warning (${collection})]:`, err);
+        throw err;
+      } finally {
+        inFlightRequests.delete(cacheKey);
+      }
+    })();
+
+    inFlightRequests.set(cacheKey, fetchPromise);
   }
 
-  const fetchPromise = (async () => {
-    try {
-      await ensureFirebaseAnonymousAuth();
-      const targetQuery = buildFirestoreQuery(collection, constraints);
-      let snap;
-      try {
-        snap = await fsGetDocsFromServer(targetQuery);
-      } catch (serverErr) {
-        const code = String(serverErr?.code || '').toLowerCase();
-        if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-          snap = await fsGetDocs(targetQuery);
-        } else {
-          throw serverErr;
-        }
-      }
-      reportDbSyncHealthy();
-      const list = snap.docs
-        .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
-        .filter((item) => matchesSchoolScope(collection, item, schoolId));
-      readCache.set(cacheKey, { data: list, time: Date.now() });
-      return list;
-    } catch (err) {
-      reportDbSyncError(err, `queryDocs(${collection})`, { collection });
-      console.warn(`[Firebase Firestore queryDocs warning (${collection})]:`, err);
-      return [];
-    } finally {
-      inFlightRequests.delete(cacheKey);
-    }
-  })();
-
-  inFlightRequests.set(cacheKey, fetchPromise);
-  return fetchPromise;
+  if (throwOnError) {
+    return fetchPromise;
+  }
+  return fetchPromise.catch(() => []);
 }
 
 /**
@@ -623,7 +627,8 @@ export async function deleteBatchDocs(collection, docIds = [], schoolId = null) 
 /**
  * Fetch all documents in a collection directly from Firebase Firestore server (with offline fallback only)
  */
-export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
+export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT', options = {}) {
+  const { throwOnError = false } = options || {};
   if (!collection || !isFirebaseActive) return [];
   const cacheKey = `docs:${collection}:${schoolId}`;
 
@@ -632,42 +637,45 @@ export async function getDocs(collection, schoolId = 'PROGGA_DEFAULT') {
     return cached.data;
   }
 
-  if (inFlightRequests.has(cacheKey)) {
-    return inFlightRequests.get(cacheKey);
+  let fetchPromise = inFlightRequests.get(cacheKey);
+  if (!fetchPromise) {
+    fetchPromise = (async () => {
+      try {
+        await ensureFirebaseAnonymousAuth();
+        const colRef = fsCollection(firestoreDb, collection);
+        let snap;
+        try {
+          snap = await fsGetDocsFromServer(colRef);
+        } catch (serverErr) {
+          const code = String(serverErr?.code || '').toLowerCase();
+          if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+            snap = await fsGetDocs(colRef);
+          } else {
+            throw serverErr;
+          }
+        }
+        reportDbSyncHealthy();
+        const list = snap.docs
+          .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
+          .filter((item) => matchesSchoolScope(collection, item, schoolId));
+        readCache.set(cacheKey, { data: list, time: Date.now() });
+        return list;
+      } catch (err) {
+        reportDbSyncError(err, `getDocs(${collection})`, { collection });
+        console.warn(`[Firebase Firestore getDocs warning (${collection})]:`, err);
+        throw err;
+      } finally {
+        inFlightRequests.delete(cacheKey);
+      }
+    })();
+
+    inFlightRequests.set(cacheKey, fetchPromise);
   }
 
-  const fetchPromise = (async () => {
-    try {
-      await ensureFirebaseAnonymousAuth();
-      const colRef = fsCollection(firestoreDb, collection);
-      let snap;
-      try {
-        snap = await fsGetDocsFromServer(colRef);
-      } catch (serverErr) {
-        const code = String(serverErr?.code || '').toLowerCase();
-        if (code.includes('unavailable') || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-          snap = await fsGetDocs(colRef);
-        } else {
-          throw serverErr;
-        }
-      }
-      reportDbSyncHealthy();
-      const list = snap.docs
-        .map((d) => ({ id: d.id, _docId: d.id, ...d.data() }))
-        .filter((item) => matchesSchoolScope(collection, item, schoolId));
-      readCache.set(cacheKey, { data: list, time: Date.now() });
-      return list;
-    } catch (err) {
-      reportDbSyncError(err, `getDocs(${collection})`, { collection });
-      console.warn(`[Firebase Firestore getDocs warning (${collection})]:`, err);
-      return [];
-    } finally {
-      inFlightRequests.delete(cacheKey);
-    }
-  })();
-
-  inFlightRequests.set(cacheKey, fetchPromise);
-  return fetchPromise;
+  if (throwOnError) {
+    return fetchPromise;
+  }
+  return fetchPromise.catch(() => []);
 }
 
 /**

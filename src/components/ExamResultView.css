@@ -1343,10 +1343,28 @@
     display: table-row-group !important;
   }
 
-  /* Exclude columns positioned after GPA from print (Rank & Action) */
-  .results-tabulation-sheet .tabulation-print-hide-after-gpa {
+  /* Exclude screen-only ACTION column from print while keeping RANK visible */
+  .results-tabulation-sheet .mark-sheet-no-print,
+  .results-tabulation-sheet [data-col-role="action"],
+  .results-tabulation-sheet [data-col-role="select"] {
     display: none !important;
     width: 0 !important;
+  }
+
+  /* Ensure RANK column is always visible and neatly styled in print/PDF */
+  .results-tabulation-sheet [data-col-role="rank"] {
+    display: table-cell !important;
+    visibility: visible !important;
+    text-align: center !important;
+    vertical-align: middle !important;
+  }
+
+  .results-tabulation-sheet col[data-col-role="rank"] {
+    display: table-column !important;
+  }
+
+  .results-tabulation-sheet thead th[data-col-role="rank"] {
+    color: #fde68a !important;
   }
 
   /* Table Header Row — Fixed typography, no-wrap, navy gradient preserved */
@@ -1437,6 +1455,40 @@
     justify-content: center !important;
     white-space: nowrap !important;
     flex-shrink: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .results-tabulation-sheet .tp-badge-rank {
+    background: #d97706 !important;
+    background-image: linear-gradient(135deg, #d97706, #f59e0b) !important;
+    color: #ffffff !important;
+    border: 1px solid #b45309 !important;
+    padding: 1px 6px !important;
+    border-radius: 5px !important;
+    font-size: var(--print-tab-badge-size) !important;
+    font-weight: 800 !important;
+    line-height: 1.25 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .results-tabulation-sheet .tabulation-not-ranked-badge {
+    display: inline-block !important;
+    padding: 1px 5px !important;
+    border-radius: 5px !important;
+    background: #f1f5f9 !important;
+    color: #475569 !important;
+    border: 1px solid #94a3b8 !important;
+    font-size: 6.5pt !important;
+    font-weight: 700 !important;
+    white-space: nowrap !important;
+    line-height: 1.25 !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }

@@ -483,7 +483,8 @@ export const getExamParticipants = async (examId, schoolId, scope = null) => {
   const docs = await dbQueryDocs(
     COLLECTIONS.examParticipants,
     [{ field: 'examId', op: '==', value: cleanExamId }],
-    schoolId
+    schoolId,
+    { throwOnError: true }
   );
   const filtered = docs.filter((p) => {
     if (!p || p.enrollmentStatus === PARTICIPANT_STATUS.WITHDRAWN) return false;
@@ -594,8 +595,8 @@ export const syncExamParticipants = async ({
   };
 };
 
-export const getAllResults = async (schoolId) => {
-  return dbGetDocs(COLLECTIONS.results, schoolId);
+export const getAllResults = async (schoolId, options = {}) => {
+  return dbGetDocs(COLLECTIONS.results, schoolId, options);
 };
 
 function mergeDocsById(lists = []) {
@@ -652,17 +653,24 @@ export const getResultsForExam = async (examIdOrObj, schoolId) => {
   if (!cleanPrimary && candidates.length === 0) return [];
 
   const primaryId = cleanPrimary || candidates[0];
-  const primaryResults = await dbQueryDocs(
-    COLLECTIONS.results,
-    [{ field: 'examId', op: '==', value: primaryId }],
-    schoolId
-  );
+  let primaryResults = [];
+  let primaryError = null;
+  try {
+    primaryResults = await dbQueryDocs(
+      COLLECTIONS.results,
+      [{ field: 'examId', op: '==', value: primaryId }],
+      schoolId,
+      { throwOnError: true }
+    );
+  } catch (err) {
+    primaryError = err;
+  }
 
   const isLegacyCandidate =
     Boolean(examIdOrObj && typeof examIdOrObj === 'object' && (examIdOrObj.isLegacy || examIdOrObj.participantsInitialized === false)) ||
     primaryResults.length === 0;
 
-  if (!isLegacyCandidate) {
+  if (!isLegacyCandidate && !primaryError) {
     return primaryResults;
   }
 
@@ -688,11 +696,12 @@ export const getResultsForExam = async (examIdOrObj, schoolId) => {
 
   // Last-resort fallback for legacy records using nested exam.id, DocumentReference, or title strings
   try {
-    const allDocs = await dbGetDocs(COLLECTIONS.results, schoolId);
+    const allDocs = await dbGetDocs(COLLECTIONS.results, schoolId, { throwOnError: true });
     const targetMatcher = typeof examIdOrObj === 'object' ? examIdOrObj : primaryId;
     return allDocs.filter((doc) => doesExamIdMatch(doc, targetMatcher));
-  } catch {
-    return [];
+  } catch (fallbackErr) {
+    if (primaryError) throw primaryError;
+    throw fallbackErr;
   }
 };
 

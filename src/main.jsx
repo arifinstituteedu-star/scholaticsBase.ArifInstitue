@@ -4,7 +4,9 @@ import { BrowserRouter, HashRouter } from 'react-router-dom';
 
 const isNativeApp = typeof window !== 'undefined' && (
   window.location.protocol === 'file:' ||
+  window.location.protocol === 'app:' ||
   navigator.userAgent.includes('Electron') ||
+  Boolean(window.electronAPI?.isElectron) ||
   window.Capacitor !== undefined
 );
 const RouterComponent = isNativeApp ? HashRouter : BrowserRouter;
@@ -46,12 +48,85 @@ if (typeof window !== 'undefined') {
   };
 
   // Safe window.print polyfill for Electron Desktop
+  // Ensures beforeprint / afterprint events fire deterministically, fonts & images
+  // finish loading, duplicate calls are suppressed, and errors are logged.
   const nativeWindowPrint = window.print;
+  let electronPrintActive = false;
+
+  const waitForPrintAssets = async () => {
+    try {
+      if (document.fonts && document.fonts.ready) {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
+      const imgs = Array.from(document.querySelectorAll('img')).filter((img) => !img.complete);
+      if (imgs.length > 0) {
+        await Promise.race([
+          Promise.all(
+            imgs.map(
+              (img) =>
+                new Promise((resolve) => {
+                  img.addEventListener('load', resolve, { once: true });
+                  img.addEventListener('error', resolve, { once: true });
+                })
+            )
+          ),
+          new Promise((resolve) => setTimeout(resolve, 2000)),
+        ]);
+      }
+    } catch {
+      // Never block printing if asset check throws
+    }
+  };
+
   window.print = function (...args) {
     if (window.electronAPI && typeof window.electronAPI.print === 'function') {
-      console.log('[Electron Print Engine] Intercepted print call, invoking native Electron printer with printBackground: true');
-      window.electronAPI.print({ printBackground: true });
-    } else if (typeof nativeWindowPrint === 'function') {
+      if (electronPrintActive) {
+        console.warn('[Electron Print Engine] Print already active — ignoring duplicate call');
+        return;
+      }
+      electronPrintActive = true;
+
+      (async () => {
+        try {
+          window.dispatchEvent(new Event('beforeprint'));
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          await waitForPrintAssets();
+
+          const isLandscape =
+            document.body.classList.contains('print-mode-tabulation') ||
+            Boolean(document.querySelector('.print-landscape'));
+          const result = await window.electronAPI.print({
+            printBackground: true,
+            color: true,
+            landscape: isLandscape,
+            pageSize: 'A4',
+          });
+
+          if (result && !result.ok && !result.cancelled) {
+            console.error('[Electron Print Engine] Native print failed:', result.reason);
+            window.electronAPI.log?.('error', 'PrintEngine', 'Native print failed', result.reason);
+          }
+        } catch (err) {
+          console.error('[Electron Print Engine] Unexpected print error:', err);
+          window.electronAPI.log?.('error', 'PrintEngine', 'Unexpected print error', err?.message || String(err));
+        } finally {
+          // Always fire afterprint so ExamResultView / AdminDashboard clean up print CSS & DOM
+          setTimeout(() => {
+            try {
+              window.dispatchEvent(new Event('afterprint'));
+            } finally {
+              electronPrintActive = false;
+            }
+          }, 100);
+        }
+      })();
+      return;
+    }
+
+    if (typeof nativeWindowPrint === 'function') {
       nativeWindowPrint.apply(window, args);
     }
   };

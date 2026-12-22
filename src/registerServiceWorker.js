@@ -7,7 +7,9 @@ const isLocalhostOrigin = () => {
 const isNativeShell = () => (
     typeof window !== 'undefined' && (
         window.location.protocol === 'file:' ||
+        window.location.protocol === 'app:' ||
         navigator.userAgent.includes('Electron') ||
+        Boolean(window.electronAPI?.isElectron) ||
         window.Capacitor !== undefined
     )
 );

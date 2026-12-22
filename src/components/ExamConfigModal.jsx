@@ -21,6 +21,11 @@ import {
   getEligibleGroupSubjectsForExam,
   resolveSubjectId,
 } from '../api/subjectCascadeService.js';
+import {
+  POST_EXAM_STATUSES,
+  POST_EXAM_STATUS_META,
+  normalizePostExamConfig,
+} from '../utils/postExamPromotion.js';
 import useAlert from '../hooks/useAlert.js';
 import useConfirm from '../hooks/useConfirm.js';
 
@@ -80,6 +85,9 @@ export default function ExamConfigModal({
   const [selectedBranch, setSelectedBranch] = useState(initialBranch);
   const [name, setName] = useState(initialExam?.name || initialExam?.title || '');
   const [examDate, setExamDate] = useState(initialExam?.date || '');
+  const initialPostExam = useMemo(() => normalizePostExamConfig(initialExam), [initialExam]);
+  const [rankPromotionEnabled, setRankPromotionEnabled] = useState(initialPostExam.rankPromotionEnabled);
+  const [classPromotionEnabled, setClassPromotionEnabled] = useState(initialPostExam.classPromotionEnabled);
   const [examScope, setExamScope] = useState(() => {
     if (initialScopeInfo?.examScope === EXAM_SCOPES.CLASS) return EXAM_SCOPES.CLASS;
     return EXAM_SCOPES.GROUP;
@@ -345,6 +353,8 @@ export default function ExamConfigModal({
     if (targetClass !== (initialExam?.targetClass || '')) return true;
     if (examScope !== (initialExam?.examScope || (isAllGroupsLabel(initialExam?.targetGroup) ? EXAM_SCOPES.CLASS : EXAM_SCOPES.GROUP))) return true;
     if ((extractGroupLabel(targetGroup) || 'General') !== (extractGroupLabel(initialExam?.targetGroup) || 'General')) return true;
+    if (rankPromotionEnabled !== initialPostExam.rankPromotionEnabled) return true;
+    if (classPromotionEnabled !== initialPostExam.classPromotionEnabled) return true;
     if (subjectDiff.added.length > 0 || subjectDiff.removed.length > 0) return true;
 
     const origOrder = Array.isArray(initialExam?.subjectOrder)
@@ -368,7 +378,7 @@ export default function ExamConfigModal({
       }
     }
     return false;
-  }, [isEditMode, initialExam, name, examDate, selectedBranch, initialBranch, targetClass, examScope, targetGroup, subjectDiff, assignedOrder, rules]);
+  }, [isEditMode, initialExam, name, examDate, selectedBranch, initialBranch, targetClass, examScope, targetGroup, rankPromotionEnabled, classPromotionEnabled, initialPostExam, subjectDiff, assignedOrder, rules]);
 
   const handleRequestClose = async () => {
     if (isSubmitting) return;
@@ -628,6 +638,42 @@ export default function ExamConfigModal({
       extraFields: {
         ...(examDate ? { date: examDate } : { date: '' }),
         subjectOrder: [...assignedOrder],
+        postExamActions: {
+          ...initialPostExam,
+          rankPromotionEnabled,
+          classPromotionEnabled,
+          rollRearrangement: {
+            ...initialPostExam.rollRearrangement,
+            enabled: rankPromotionEnabled,
+            status:
+              initialPostExam.rollRearrangement.status === POST_EXAM_STATUSES.COMPLETED ||
+              initialPostExam.rollRearrangement.status === POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS ||
+              initialPostExam.rollRearrangement.status === POST_EXAM_STATUSES.PROCESSING ||
+              initialPostExam.rollRearrangement.status === POST_EXAM_STATUSES.REVERSED
+                ? initialPostExam.rollRearrangement.status
+                : (rankPromotionEnabled ? POST_EXAM_STATUSES.PENDING_RESULTS : POST_EXAM_STATUSES.NOT_CONFIGURED),
+          },
+          classPromotion: {
+            ...initialPostExam.classPromotion,
+            enabled: classPromotionEnabled,
+            status:
+              initialPostExam.classPromotion.status === POST_EXAM_STATUSES.COMPLETED ||
+              initialPostExam.classPromotion.status === POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS ||
+              initialPostExam.classPromotion.status === POST_EXAM_STATUSES.PROCESSING ||
+              initialPostExam.classPromotion.status === POST_EXAM_STATUSES.REVERSED
+                ? initialPostExam.classPromotion.status
+                : (classPromotionEnabled ? POST_EXAM_STATUSES.PENDING_RESULTS : POST_EXAM_STATUSES.NOT_CONFIGURED),
+          },
+          status:
+            initialPostExam.status === POST_EXAM_STATUSES.COMPLETED ||
+            initialPostExam.status === POST_EXAM_STATUSES.COMPLETED_WITH_EXCEPTIONS ||
+            initialPostExam.status === POST_EXAM_STATUSES.PROCESSING ||
+            initialPostExam.status === POST_EXAM_STATUSES.REVERSED
+              ? initialPostExam.status
+              : (rankPromotionEnabled || classPromotionEnabled
+                ? POST_EXAM_STATUSES.PENDING_RESULTS
+                : POST_EXAM_STATUSES.NOT_CONFIGURED),
+        },
         auditHistory: [auditEntry, ...(Array.isArray(initialExam?.auditHistory) ? initialExam.auditHistory : [])].slice(0, 50),
       },
     });
@@ -818,6 +864,111 @@ export default function ExamConfigModal({
               {classOptSettings.optionalSubjectEnabled && optPreviewStats && (
                 <span>🎯 Optional Engine Active ({groupOptSubjects.length} optional subject{groupOptSubjects.length !== 1 ? 's' : ''})</span>
               )}
+            </div>
+          </div>
+
+          {/* ── POST-EXAM ACADEMIC ACTIONS ── */}
+          <div style={{
+            background: '#f8fafc',
+            border: '1.5px solid #e2e8f0',
+            borderRadius: 12,
+            padding: 14,
+            marginBottom: 16,
+          }}>
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+              marginBottom: 10,
+            }}>
+              <div>
+                <div style={{ fontSize: 11.5, fontWeight: 800, color: '#475569', textTransform: 'uppercase', letterSpacing: '.06em' }}>
+                  POST-EXAM ACADEMIC ACTIONS
+                </div>
+                <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
+                  Both options work independently. No student roll, class, or branch changes happen when saving this exam — changes run only after results are finalized, previewed, and confirmed.
+                </div>
+              </div>
+              {isEditMode && (() => {
+                const stMeta = POST_EXAM_STATUS_META[initialPostExam.status] || POST_EXAM_STATUS_META[POST_EXAM_STATUSES.NOT_CONFIGURED];
+                return (
+                  <span style={{
+                    fontSize: 11,
+                    fontWeight: 800,
+                    padding: '3px 10px',
+                    borderRadius: 999,
+                    background: stMeta.bg,
+                    color: stMeta.color,
+                    border: `1px solid ${stMeta.border}`,
+                  }}>
+                    Status: {stMeta.label}
+                  </span>
+                );
+              })()}
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 }}>
+              <label
+                title="When enabled, after marks entry and ranking are finalized, the administrator can preview and apply new sequential roll numbers based on each eligible student's final examination rank."
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 10,
+                  padding: '12px',
+                  borderRadius: 10,
+                  background: rankPromotionEnabled ? '#eff6ff' : '#ffffff',
+                  border: `1.5px solid ${rankPromotionEnabled ? '#3b82f6' : '#cbd5e1'}`,
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={rankPromotionEnabled}
+                  onChange={(e) => setRankPromotionEnabled(e.target.checked)}
+                  style={{ width: 17, height: 17, marginTop: 2, accentColor: '#2563eb', cursor: 'pointer', flexShrink: 0 }}
+                />
+                <span>
+                  <span style={{ display: 'block', fontSize: 13, fontWeight: 800, color: '#0f172a' }}>
+                    Enable Rank-Based Roll Rearrangement
+                  </span>
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#475569', marginTop: 3, lineHeight: 1.4 }}>
+                    Reassign student roll numbers according to examination rank while keeping students in their existing class. Independent of Class Promotion — no destination mapping required.
+                  </span>
+                </span>
+              </label>
+
+              <label
+                title="When enabled, after marks entry and final results are ready, the administrator can preview and promote eligible students to the next academic class and branch (Primary → High School → College) according to progression rules."
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 10,
+                  padding: '12px',
+                  borderRadius: 10,
+                  background: classPromotionEnabled ? '#f0fdf4' : '#ffffff',
+                  border: `1.5px solid ${classPromotionEnabled ? '#16a34a' : '#cbd5e1'}`,
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={classPromotionEnabled}
+                  onChange={(e) => setClassPromotionEnabled(e.target.checked)}
+                  style={{ width: 17, height: 17, marginTop: 2, accentColor: '#16a34a', cursor: 'pointer', flexShrink: 0 }}
+                />
+                <span>
+                  <span style={{ display: 'block', fontSize: 13, fontWeight: 800, color: '#0f172a' }}>
+                    Enable Class Promotion
+                  </span>
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#475569', marginTop: 3, lineHeight: 1.4 }}>
+                    Promote eligible students to the next academic class and branch according to progression rules. Independent of Roll Rearrangement.
+                  </span>
+                </span>
+              </label>
             </div>
           </div>
 

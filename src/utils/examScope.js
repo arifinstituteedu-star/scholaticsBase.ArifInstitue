@@ -935,7 +935,7 @@ export const resolveScopedExamStudents = ({
   const validStoredParticipants = (Array.isArray(participants) ? participants : []).filter((p) => {
     if (!p || p.enrollmentStatus === PARTICIPANT_STATUS.WITHDRAWN) return false;
     if (!matchesSchoolId(p.schoolId, schoolId)) return false;
-    if (p.examId && String(p.examId).trim().toLowerCase() !== scope.examId.toLowerCase()) return false;
+    if (p.examId && !doesExamIdMatch(p.examId, scope)) return false;
     if (p.branchId && normalizeBranchId(p.branchId) !== scope.branchId) return false;
     if (p.classId && scope.classId && cleanSlug(p.classId, '') !== cleanSlug(scope.classId, '')) return false;
     if (scope.examScope === EXAM_SCOPES.GROUP) {
@@ -943,12 +943,21 @@ export const resolveScopedExamStudents = ({
       const pGrpSlug = cleanSlug(p.groupName, '');
       const sGrpId = String(scope.groupId || '').trim().toLowerCase();
       const sGrpSlug = cleanSlug(scope.groupName, '');
-      return (pGrpId && pGrpId === sGrpId) || (pGrpSlug && pGrpSlug === sGrpSlug);
+      return (
+        (pGrpId && pGrpId === sGrpId) ||
+        (pGrpSlug && pGrpSlug === sGrpSlug) ||
+        (pGrpId && sGrpSlug && cleanSlug(pGrpId, '') === sGrpSlug) ||
+        (pGrpSlug && sGrpId && pGrpSlug === cleanSlug(sGrpId, ''))
+      );
     }
     return true;
   });
 
-  const usesExplicitParticipants = validStoredParticipants.length > 0 || Boolean(exam?.participantsInitialized);
+  const hasExplicitlyZeroParticipants =
+    Boolean(exam?.participantsInitialized) &&
+    exam?.participantCount === 0 &&
+    (!Array.isArray(examResults) || examResults.length === 0);
+  const usesExplicitParticipants = validStoredParticipants.length > 0 || hasExplicitlyZeroParticipants;
   const participantRecords = usesExplicitParticipants
     ? validStoredParticipants
     : selectEligibleParticipantsForExam({ exam, classObj, schoolId });
