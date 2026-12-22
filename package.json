@@ -11,7 +11,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "electron:dev": "vite",
-    "electron:build": "vite build --base=./ && electron-builder --win",
+    "electron:start": "vite build && electron .",
+    "electron:build": "vite build && electron-builder --win",
+    "electron:installer": "vite build && electron-builder --win nsis",
     "package": "vite build --base=./ && electron-packager . ScholasticBase --platform=win32 --arch=x64 --out=release --overwrite",
     "cap:build": "vite build && npx cap sync android",
     "cap:sync": "npx cap sync android",
@@ -24,6 +26,7 @@
   "dependencies": {
     "@capacitor/core": "^8.4.2",
     "firebase": "^13.4.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-loading-skeleton": "^3.5.0",
@@ -58,7 +61,8 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "public/**/*"
+      "public/appicon.ico",
+      "public/appicon.png"
     ],
     "win": {
       "target": [
